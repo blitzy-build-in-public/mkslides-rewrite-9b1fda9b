@@ -17,8 +17,10 @@
 //!   exposes in a comparable form (`PF-7`), so `#[cfg(target_os = "linux")]` keeps it out of the
 //!   macOS and Windows builds entirely.
 //! * **Neither case can pass without measuring.** A preview that died before the first sample is
-//!   not an idle preview, a build that failed is not a fast build, and an absent `getconf` or a
-//!   missing display is a failure with the platform's own text — never a skip.
+//!   not an idle preview, a build that failed is not a fast build, and a missing display is a
+//!   failure with the platform's own text — never a skip. An absent `getconf` is not one: the tick
+//!   rate falls back to the documented 100 Hz inside `clock_ticks_per_second`, so the case still
+//!   measures rather than skipping.
 //!
 //! The throughput case calls the library, because a build's cost is a property of the pipeline. The
 //! CPU case spawns the compiled binary, because idle CPU is a property of the process: the event
@@ -85,8 +87,11 @@ on the state of the page cache rather than on the work the build performs.";
 /// The corpus, the site dir and the loaded config are created once and reused by all ten timed runs,
 /// which is the shape `serve` gives a rebuild too; the first build is untimed because a cold
 /// filesystem is not what the threshold is about (`AAP` 0.12.6).
+///
+/// Needs a wall clock nothing else is competing for, so it is `#[ignore]`: run it with
+/// `cargo test --test perf -- --ignored` on an otherwise idle host.
 #[test]
-#[ignore = "measures wall-clock build time (NFR-1); run with --ignored on an otherwise idle host"]
+#[ignore]
 fn build_50_decks_under_2s_p95() {
     let workspace = TempDir::new().expect("a temporary directory for the corpus and the site");
     let corpus = workspace.path().join("corpus");
@@ -289,7 +294,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// directory survives the case whether it passes or fails.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "opens a real window and measures its process's idle CPU (NFR-2); run under xvfb-run"]
+#[ignore]
 fn serve_idle_cpu_under_1_percent() {
     // A copy, so the preview's watcher and the fixture's own files cannot interfere with any other
     // suite, and so nothing this case does can write into the repository.

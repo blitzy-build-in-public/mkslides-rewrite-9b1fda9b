@@ -1,10 +1,11 @@
 //! Integration tests for the `mkslides` custom protocol (AAP 0.12.3, Layer 2).
 //!
 //! These tests drive `mkslides::preview::protocol::{resolve, handle}` directly, so the whole
-//! request-path contract of AAP 0.9.3 — the mapping, the `Content-Type` a response carries and
-//! every confinement rejection behind NFR-4 — is proved with no window, no display and no Webview
-//! runtime. The mapping is asserted through `resolve`; the status, headers and body are asserted
-//! through `handle`, which is how the preview window reaches both.
+//! request-path contract of AAP 0.9.3 — the mapping, the `Content-Type` a response carries, the
+//! byte-range handling `handle` honours for a media element, and every confinement rejection
+//! behind NFR-4 — is proved with no window, no display and no Webview runtime. The mapping is
+//! asserted through `resolve`; the status, headers and body are asserted through `handle`, which
+//! is how the preview window reaches both.
 //!
 //! Every tree these tests resolve against is built inside a `tempfile::TempDir`, so nothing is
 //! written into the repository and no two test binaries share a directory.
@@ -20,6 +21,10 @@ use wry::http::{Request, Response, StatusCode};
 
 /// Bytes of the fixture's PNG. Only the round trip through the protocol matters, not the image.
 const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+
+/// Bytes of the fixture whose name carries two consecutive dots. That name is one `Normal` path
+/// component the builder copies into the site tree, not a traversal, so the protocol serves it.
+const DOUBLE_DOT_PNG_BYTES: &[u8] = b"double-dot png bytes";
 
 /// Characters an href leaves unencoded: the unreserved set of RFC 3986 plus `/`, because the
 /// segments of a site-relative path are joined by a separator that is not data itself.
@@ -39,7 +44,8 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
 ///
 /// `empty/` holds no `index.html`, which covers the "directory without an index page" row, and
 /// `pic one.png` and `naïve/café.html` carry the space and non-ASCII names whose hrefs the index
-/// builder percent-encodes.
+/// builder percent-encodes. `a..b.png` carries two consecutive dots inside one name — a single
+/// path component the builder copies, which the resolver must serve rather than refuse.
 fn site() -> TempDir {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = site_root(&dir);
@@ -48,6 +54,7 @@ fn site() -> TempDir {
     write(&root, "a/b/deck.html", b"DECK");
     write(&root, "a/b/note.txt", b"TEXT");
     write(&root, "pic one.png", PNG_BYTES);
+    write(&root, "a..b.png", DOUBLE_DOT_PNG_BYTES);
     write(&root, "naïve/café.html", b"NON-ASCII");
     write(&root, "style.css", b"body {}");
     write(&root, "app.js", b"void 0;");
@@ -88,6 +95,23 @@ fn serve(root: &Path, request_path: &str) -> Response<Cow<'static, [u8]>> {
     handle(root, request)
 }
 
+/// Sends one request carrying a `Range` header, the way a media element asks for a span.
+fn serve_range(root: &Path, request_path: &str, range: &str) -> Response<Cow<'static, [u8]>> {
+    let request = Request::builder()
+        .uri(request_path)
+        .header("range", range)
+        .body(Vec::new())
+        .expect("request path is a valid URI and the range is a valid header value");
+    handle(root, request)
+}
+
+/// One response header's value, or the empty string when the response carries no such header.
+fn header_value<'a>(response: &'a Response<Cow<'static, [u8]>>, name: &str) -> &'a str {
+    response.headers().get(name).map_or("", |value| {
+        value.to_str().expect("the header value is ASCII")
+    })
+}
+
 /// The status code `handle` answers with for one request path.
 fn status(root: &Path, request_path: &str) -> u16 {
     serve(root, request_path).status().as_u16()
@@ -112,7 +136,7 @@ fn content_type(root: &Path, request_path: &str) -> String {
 ///
 /// The unreserved characters of RFC 3986 plus `/` are left alone and everything else — spaces,
 /// non-ASCII bytes — is encoded, which is the other half of the rule `resolve` decodes (AAP
-/// 0.3.2). Encoding here with the same crate the handler decodes with keeps the two sides of the
+/// 0.1.1). Encoding here with the same crate the handler decodes with keeps the two sides of the
 /// contract checked against one implementation rather than against a hand-copied string.
 fn encoded_href(relative: &str) -> String {
     format!("/{}", utf8_percent_encode(relative, UNRESERVED))
@@ -227,7 +251,13 @@ fn parent_traversal_is_not_found() {
     let outsider = dir.path().join("secret.txt");
     assert!(outsider.is_file(), "the outside fixture file must exist");
 
-    for request_path in ["/../secret.txt", "/%2e%2e/secret.txt", "/a/..%2fb"] {
+    for request_path in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/a/..%2fb",
+        "/a/../index.html",
+        "/a/..%2Findex.html",
+    ] {
         assert_eq!(
             resolve(&root, request_path),
             Resolution::NotFound,
@@ -239,6 +269,25 @@ fn parent_traversal_is_not_found() {
             "{request_path} must be a 404"
         );
     }
+}
+
+#[test]
+fn double_dot_file_name_is_served() {
+    // `a..b.png` is one `Normal` component, not a traversal: `src/builder/assets_copy.rs` copies
+    // such an asset into the site tree and the generated page links it, so the protocol must serve
+    // it exactly as `file://` serves it (AAP 0.4.6). Only a `..` component is refused.
+    let dir = site();
+    let root = site_root(&dir);
+    let expected = Resolution::File {
+        path: root.join("a..b.png"),
+        mime: "image/png",
+    };
+    for request_path in ["/a..b.png", "/a%2E%2Eb.png"] {
+        assert_eq!(resolve(&root, request_path), expected, "{request_path}");
+    }
+    let response = serve(&root, "/a..b.png");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.body().as_ref(), DOUBLE_DOT_PNG_BYTES);
 }
 
 #[test]
@@ -347,6 +396,59 @@ fn no_cache_headers() {
             "{header} must not be set, so a reload re-reads the file"
         );
     }
+}
+
+#[test]
+fn byte_range_returns_partial_content() {
+    let dir = site();
+    let root = site_root(&dir);
+    // `a/b/note.txt` holds "TEXT": four bytes, so `bytes=1-2` is the two in the middle.
+    let response = serve_range(&root, "/a/b/note.txt", "bytes=1-2");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.body().as_ref(), b"EX".as_slice());
+    // The media type follows the extension on a `206` exactly as it does on a `200`.
+    assert_eq!(
+        content_type_of(&response),
+        mime_guess::from_path("x.txt")
+            .first_or_octet_stream()
+            .to_string()
+    );
+    assert_eq!(header_value(&response, "content-range"), "bytes 1-2/4");
+    // `Accept-Ranges` is what tells a media element it may seek instead of downloading the file,
+    // and it rides on the whole-file answer as well.
+    let whole = serve(&root, "/a/b/note.txt");
+    assert_eq!(whole.status(), StatusCode::OK);
+    assert_eq!(whole.body().as_ref(), b"TEXT".as_slice());
+    assert_eq!(header_value(&whole, "accept-ranges"), "bytes");
+    assert_eq!(header_value(&response, "accept-ranges"), "bytes");
+    // Neither answer carries a cache header: a reload, ranged or not, re-reads the file.
+    for response in [&response, &whole] {
+        for name in ["cache-control", "expires", "etag", "last-modified"] {
+            assert!(
+                response.headers().get(name).is_none(),
+                "{name} must not be set on a ranged answer either"
+            );
+        }
+    }
+}
+
+#[test]
+fn unsatisfiable_range_returns_416() {
+    let dir = site();
+    let root = site_root(&dir);
+    // The file is four bytes long, so byte four does not exist.
+    let response = serve_range(&root, "/a/b/note.txt", "bytes=4-");
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    // `bytes */<len>` tells the client how long the file is, so it can ask for a span inside it.
+    assert_eq!(header_value(&response, "content-range"), "bytes */4");
+    assert_eq!(
+        response.body().as_ref(),
+        b"416 Range Not Satisfiable".as_slice()
+    );
+    // A range this handler cannot read is ignored instead, so the whole file answers 200.
+    let ignored = serve_range(&root, "/a/b/note.txt", "bytes=0-1,3-3");
+    assert_eq!(ignored.status(), StatusCode::OK);
+    assert_eq!(ignored.body().as_ref(), b"TEXT".as_slice());
 }
 
 #[test]

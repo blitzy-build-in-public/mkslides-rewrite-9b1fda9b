@@ -45,8 +45,10 @@ pub const ALLOWED_PLUGINS: &str = "markdown, highlight, notes, search, zoom, mat
 /// terminal or a log reader may treat as line breaks. Everything else is left exactly as the user
 /// wrote it — non-ASCII text, the `\` of a Windows path, quotes and `/` all print unchanged, as
 /// "paths appear as given by the user" requires. A value with nothing to escape is borrowed, so
-/// the ordinary diagnostic allocates nothing.
-fn escaped(value: &str) -> Cow<'_, str> {
+/// the ordinary diagnostic allocates nothing. `preview::window` prints the one line it builds itself
+/// — the rebuild-failure message — through this too, so every diagnostic the crate prints is escaped
+/// by one rule.
+pub(crate) fn escaped(value: &str) -> Cow<'_, str> {
     if !value.chars().any(splits_a_line) {
         return Cow::Borrowed(value);
     }
@@ -473,8 +475,8 @@ impl Diagnostics {
 
     /// How many warnings the run has reported, escalated ones included.
     ///
-    /// `serve` rebuilds reuse the count to tell the user how much was wrong (AAP 0.9.2's
-    /// `BuildOutcome::warnings_emitted`).
+    /// The count reaches the caller as `BuildOutcome::warnings_emitted` (AAP 0.9.2), which
+    /// records how many warnings one build raised; nothing prints it.
     pub const fn warnings_emitted(&self) -> usize {
         self.warnings_emitted
     }

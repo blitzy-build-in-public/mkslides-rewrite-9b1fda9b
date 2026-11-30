@@ -97,7 +97,7 @@ use wry::{WebView, WebViewBuilder};
 use crate::builder::index::encode_path;
 use crate::builder::{build_site, BuildOptions, BuildOutcome};
 use crate::config::{load, report_unknown_keys};
-use crate::error::{report_error, Diagnostics, MkslidesError, Warning};
+use crate::error::{escaped, report_error, Diagnostics, MkslidesError, Warning};
 use crate::preview::protocol;
 use crate::watcher::{TrackedSet, WatchHandle};
 
@@ -119,6 +119,13 @@ const PROTOCOL_SCHEME: &str = "mkslides";
 
 /// The URL the window opens on; `/` is the site's `index.html` (AAP 0.9.3).
 const ENTRY_URL: &str = "mkslides://localhost/";
+
+/// The host Windows spells the site's own URL with (AAP 0.9.3).
+///
+/// `wry` rewrites `mkslides://localhost/…` to `http://mkslides.localhost/…` on WebView2, where the
+/// custom scheme is registered under an `http` URL, so a navigation policy has to accept both
+/// spellings to serve one rule on all three platforms (`NFR-5`).
+const WINDOWS_PROTOCOL_HOST: &str = "mkslides.localhost";
 
 /// Clears the in-window error overlay; defined by `templates/live.js` (`FR-10`).
 const CLEAR_SCRIPT: &str = "window.__mkslidesClear()";
@@ -492,12 +499,69 @@ fn build_window(event_loop: &EventLoop<CustomEvent>) -> Result<Window, MkslidesE
         .map_err(|error| no_webview_runtime(error.to_string()))
 }
 
+/// Whether the window may follow a navigation to `target` (`NFR-4`, AAP 0.3.2, 0.9.3).
+///
+/// A deck's Markdown can carry any link, and following one would replace the page the custom
+/// protocol served with a document it never produced: `file:` reaches the build user's filesystem,
+/// `http(s):` the network, and either loads inside the one WebView that holds the `mkslides`
+/// protocol. The window would then show content whose requests the confined surface of
+/// [`crate::preview::protocol::handle`] no longer describes, so the policy accepts the site's own
+/// spellings and refuses everything else:
+///
+/// * any `mkslides:` target, because every request on that scheme is served by the protocol handler,
+///   which confines it to the site root;
+/// * an `http`/`https` target naming [`WINDOWS_PROTOCOL_HOST`] on its default port, which is how the
+///   same requests arrive on Windows (AAP 0.9.3, `NFR-5`). That spelling is accepted there alone:
+///   WebView2 is the one backend that rewrites the custom scheme, while WebKitGTK and WKWebView
+///   always present the site as a `mkslides:` URL, so on those platforms an `http`/`https` target
+///   naming that host could only reach whatever answers on the loopback interface rather than this
+///   crate's handler, which is the confinement the policy exists to keep (`NFR-4`, AAP 0.3.2,
+///   0.9.3, `NFR-5`).
+///
+/// A target that does not parse as a URL is refused as well: nothing says what it would load, so it
+/// cannot be shown to stay inside the site. `wry` asks this for every top-level navigation the page
+/// starts, and a refusal leaves the document it started from in place, so a link on a slide cannot
+/// take the window off the preview AAP 0.9.4 describes.
+pub fn allows_navigation(target: &str) -> bool {
+    let Ok(uri) = wry::http::Uri::try_from(target) else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+
+    if scheme.eq_ignore_ascii_case(PROTOCOL_SCHEME) {
+        return true;
+    }
+
+    // Only WebView2 hands the window the site's URL in an `http(s)` spelling; on the other two
+    // backends the site is always a `mkslides:` URL, so accepting this spelling there could only
+    // reach a socket the crate never opened.
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+
+    // Only the Windows spelling of the site's own URL, and only without a port: with any other
+    // authority the request would leave the custom protocol for a socket nothing here opened.
+    let windows_spelling =
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    windows_spelling
+        && uri.port_u16().is_none()
+        && uri
+            .host()
+            .is_some_and(|host| host.eq_ignore_ascii_case(WINDOWS_PROTOCOL_HOST))
+}
+
 /// Creates the WebView that serves the built site over the `mkslides` scheme (`FR-2`, `FR-11`).
 ///
 /// The protocol handler captures the site root by value, so it is `'static` and captures nothing
 /// else. The entry URL is passed as a string because `wry` 0.53.5 re-exports no URL type, and
 /// because the handler reads only the request path, Windows' rewrite of that URL to
 /// `http://mkslides.localhost/…` needs no second code path (AAP 0.9.3, `NFR-4`).
+///
+/// [`allows_navigation`] is registered below as the navigation policy, so the window stays on the
+/// surface this handler serves: a link in a deck can name any URL, and one the protocol would not
+/// answer must not load at all (AAP 0.3.2, 0.9.4).
 ///
 /// On Linux the WebView is created inside the window's own GTK box instead of through the generic
 /// `build(&window)`, which `wry` documents as X11-only; going through the box is what makes Wayland
@@ -518,6 +582,8 @@ fn build_webview(window: &Rc<Window>, site_dir: &Path) -> Result<WebView, Mkslid
         .with_custom_protocol(PROTOCOL_SCHEME.to_owned(), move |_webview_id, request| {
             protocol::handle(root.as_path(), request)
         })
+        // `wry` hands the policy an owned URL, so the borrowing rule is called through a closure.
+        .with_navigation_handler(|target: String| allows_navigation(&target))
         .with_url(ENTRY_URL)
         .with_document_title_changed_handler(move |title: String| {
             // A page that carries no `<title>` reports the empty string; the window then keeps the
@@ -1026,7 +1092,12 @@ impl Shell {
                     tracked.retarget(&outcome.watch_paths);
                 }
             }
-            Err(message) => report_error(message),
+            // One diagnostic is one line (`AAP` 0.4.7): the message is a build error's or a panic
+            // payload's own text, so a newline inside it would print a second, forged `warning:` or
+            // `error:` line. The overlay below takes the message unescaped, because `overlay_script`
+            // carries it as a `serde_json` literal and the reader there should see what actually
+            // happened (`AAP` 0.9.3).
+            Err(message) => report_error(escaped(message)),
         }
 
         // A payload the platform refuses is dropped rather than allowed to stop the ones after it:
@@ -1139,6 +1210,46 @@ mod tests {
     // window, a display and a process that ends itself, which is `tests/webview_smoke.rs`'s job.
 
     use super::*;
+
+    /// `NFR-4` and AAP 0.3.2: the window follows a link to the site and to nothing else, so a deck
+    /// carrying a `file:`, a `data:` or a foreign-host link cannot leave the confined surface the
+    /// protocol handler serves, while the site's own pages — in either platform spelling — still
+    /// navigate (AAP 0.9.3, 0.9.4, `NFR-5`).
+    #[test]
+    fn allows_navigation_keeps_the_window_on_the_site_scheme() {
+        // The `http(s)` spelling is Windows-only: WebView2 is the backend that rewrites the custom
+        // scheme, while WebKitGTK and WKWebView always present the site as a `mkslides:` URL.
+        let windows = cfg!(target_os = "windows");
+        let cases = [
+            ("mkslides://localhost/", true),
+            ("mkslides://localhost/sub/c.html", true),
+            ("mkslides://localhost/img/pic%20one.png", true),
+            ("Mkslides://localhost/", true),
+            // The same host on the site's own scheme is accepted on every platform, so the gate
+            // reaches the `http(s)` spelling and nothing else.
+            ("mkslides://mkslides.localhost/index.html", true),
+            ("http://mkslides.localhost/index.html", windows),
+            ("https://mkslides.localhost/a.html", windows),
+            ("HTTP://MKSLIDES.LOCALHOST/a.html", windows),
+            ("file:///etc/passwd", false),
+            ("https://example.com/", false),
+            ("http://localhost:8000/", false),
+            ("http://mkslides.localhost:8000/a.html", false),
+            ("data:text/html,<script>alert(1)</script>", false),
+            ("javascript:alert(1)", false),
+            ("about:blank", false),
+            ("not a url", false),
+            ("", false),
+        ];
+
+        for (target, expected) in cases {
+            assert_eq!(
+                allows_navigation(target),
+                expected,
+                "allows_navigation({target:?})"
+            );
+        }
+    }
 
     /// The message a page receives: the argument of the `window.__mkslidesError(…)` call, parsed
     /// back into a string.
@@ -1471,8 +1582,8 @@ mod tests {
     }
 
     /// `FR-12`: every rebuild reads the config file again, so an edit made while the preview runs is
-    /// what the next build sees. The second half of the test is the finding this pins — the startup
-    /// values are not what a rebuild uses.
+    /// what the next build sees. The second half asserts a rebuild uses the reloaded values, not the
+    /// startup ones.
     #[test]
     fn rebuild_options_reloads_the_config_file_on_every_call() {
         let workspace = tempfile::TempDir::new().expect("a temporary directory");
@@ -1676,10 +1787,9 @@ mod tests {
         }
     }
 
-    /// A worker that dies without reporting is the finding this pins: nothing is on the channel, so
-    /// without the handle the rebuild would never be applied and `building` would stay set for the
-    /// life of the loop. The handle yields exactly one failure, and it is taken and joined
-    /// (`FR-12`, AAP 0.4.9).
+    /// A worker that dies without reporting leaves the channel silent, so without the handle the
+    /// rebuild would never be applied and `building` would stay set for the life of the loop. The
+    /// handle yields exactly one failure, and it is taken and joined (`FR-12`, AAP 0.4.9).
     #[test]
     fn take_outcomes_turns_a_worker_that_died_silent_into_one_failure() {
         // The sending half stays alive for the whole test, exactly as `Shell`'s does, so this is the
@@ -1792,6 +1902,32 @@ mod tests {
         assert_eq!(
             rebuild_stopped(None),
             "the rebuild stopped unexpectedly: the worker thread ended without reporting a result"
+        );
+    }
+
+    /// `AAP` 0.4.7: the failure the loop prints is one diagnostic line, so a panic payload carrying a
+    /// newline cannot forge a second `warning:` or `error:` line on the terminal, while the overlay
+    /// still shows the message that payload carried (`AAP` 0.9.3).
+    #[test]
+    fn a_rebuild_failure_prints_on_one_line_and_keeps_its_message_in_the_overlay() {
+        let payload = "boom\nwarning: forged";
+        let message = rebuild_stopped(Some(Box::new(payload)));
+
+        // The terminal line is the one `Shell::apply` builds: the message through `escaped`.
+        let printed = escaped(&message);
+        assert_eq!(printed.lines().count(), 1, "{printed}");
+        assert!(printed.contains("\\n"), "{printed}");
+        assert!(
+            !printed.lines().any(|line| line.starts_with("warning:")),
+            "{printed}"
+        );
+
+        // Nothing is lost for the reader in the window: the overlay receives the real message, one
+        // argument of one `serde_json` literal.
+        assert!(message.contains(payload), "{message}");
+        assert_eq!(
+            decoded(&overlay_script(&message).expect("the failure message encodes")),
+            message
         );
     }
 }

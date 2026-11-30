@@ -484,6 +484,9 @@ UNREADABLE_ROWS = {
     "DR-24": "what upstream's own build does with two producers of one site-relative "
     "path, checked from this side by the collision cases in src/builder/mod.rs and "
     "tests/builder.rs",
+    "DR-29": "the remote @import rules the vendored theme stylesheets ship with, checked "
+    "from this side by src/assets.rs's "
+    "no_embedded_stylesheet_names_a_network_location",
 }
 
 

@@ -5,8 +5,9 @@
 // __mkslidesClear() and then reloads the page, so the reveal.js URL hash and the
 // current slide survive; after a failed one it calls __mkslidesError(<JSON string>).
 // The message is untrusted data and is only ever assigned as text.
-// The single #__mkslides-error rule below is the one styling exception this crate
-// takes (AAP 0.8): a diagnostic surface that has to stay readable over any theme.
+// The single #__mkslides-error rule below is the only stylesheet rule this crate
+// authors, and the only place it chooses a colour (AAP 0.8): a diagnostic surface
+// that has to stay readable over any theme.
 (function () {
   "use strict";
 

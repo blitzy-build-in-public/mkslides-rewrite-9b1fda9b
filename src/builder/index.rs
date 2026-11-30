@@ -33,17 +33,19 @@
 //!
 //! # The stylesheets, and where the structure stops
 //!
-//! The page loads the four stylesheets AAP 0.9.3's default template structure fixes — `reset.css`,
-//! `reveal.css`, the theme and the highlight theme, in that order; a deck page carries those same
-//! four plus the face sheet DR-25 adds, and this listing links no sheet the sequence does not name,
-//! because it has no heading for that face to paint. The two names are the site-level
-//! `slides.theme` and `slides.highlight_theme`, since front matter belongs to one deck (AAP 0.4.5).
-//! The rest of that structure does not reach this page: the index variable table defines no
-//! `plugins` or `revealjs_config`, so `reveal.js`, the plugin bundles and `Reveal.initialize` stay
-//! on deck pages. The presentation root those stylesheets need is another matter, and the template
-//! supplies it: `body` carries `reveal-viewport` and the listing sits inside one `div class="reveal"`,
-//! which is what makes the theme's typography, background, list indentation and link states apply
-//! here instead of reset.css's zero padding alone.
+//! The page links `reset.css`, `reveal.css`, the theme and the highlight theme, in that order and
+//! page-relative — the sequence AAP 0.9.3's default template structure sets out, with
+//! [`IndexContext`] arguing both why the two theme links are additions to the index variable set
+//! and why the rest of that structure stops short of the listing. A deck page carries that same
+//! sequence plus the face sheet DR-25 adds; the listing links no sheet the sequence does not name,
+//! because it has no heading for that face to paint.
+//!
+//! The presentation root those stylesheets need is another matter, and the template supplies it:
+//! `body` carries `reveal-viewport` and the listing sits inside one `div class="reveal"`, which is
+//! what makes the theme's typography, background, list indentation and link states apply here
+//! instead of reset.css's zero padding alone. No `reveal.js`, plugin bundle or `Reveal.initialize`
+//! reaches this page: the index variable table defines no `plugins` or `revealjs_config`, so the
+//! bundle stays on deck pages.
 //!
 //! Nothing here touches the filesystem: the page is a `String` handed back to the caller, which
 //! writes it into the site tree. A rendering fault is the template diagnostic `D-12`, produced by
@@ -260,8 +262,8 @@ pub struct IndexContext {
     pub live: bool,
 }
 
-/// Builds the index context from the site's title, its favicon, its two theme names and the ordered
-/// deck entries (`FR-9`).
+/// Builds the index context from the site's title, its favicon, its two theme names, the `live`
+/// switch and the ordered deck entries (`FR-9`, `FR-10`).
 ///
 /// `favicon` arrives **already percent-encoded**, as the caller resolved it from the copied file: the
 /// copy writes the file under its own name and every page links an encoded one, so the encoding is
@@ -269,6 +271,10 @@ pub struct IndexContext {
 ///
 /// `theme` and `highlight_theme` are the config's site-level names, because neither has a front
 /// matter override (AAP 0.4.5).
+///
+/// `live` is `FR-10`'s switch — `true` only under `serve` without `--no-reload` — and it is passed
+/// straight through to the field of the same name; [`IndexContext::live`] gives the reason the
+/// page needs the client at all.
 ///
 /// The entries are taken exactly as given: the caller appends them deck by deck as it walks the
 /// discovery order, and re-ordering them here would break the determinism the listing promises
@@ -706,10 +712,10 @@ mod tests {
         assert!(with.contains("href=\"logo.png\""), "{with}");
     }
 
-    /// The listing carries the stylesheet sequence AAP 0.9.3's default template structure fixes —
-    /// reset, reveal, the theme, the highlight theme — in that order, page-relative, with the names
-    /// the config supplies, and it stops there: no `reveal.js` and no plugin bundle, because the
-    /// index variable set defines no `plugins`.
+    /// The listing links `reset.css`, `reveal.css`, the theme and the highlight theme, in that order
+    /// and page-relative, with the names the config supplies; `IndexContext` argues why the two
+    /// theme names are additions and why the rest of AAP 0.9.3's default template structure —
+    /// `reveal.js` and the plugin bundles included — stops short of this page.
     #[test]
     fn the_stylesheets_follow_the_default_template_structure() {
         let mut config = Config::default();

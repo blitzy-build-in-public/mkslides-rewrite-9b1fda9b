@@ -145,7 +145,7 @@ fn read(path: &Path) -> String {
 ///
 /// The renderer emits every path it composed as a safe string, so the file carries each
 /// site-relative link spelled with plain `/` and no entity reference is decoded here: a case that
-/// asserts on a link is asserting the bytes the build wrote and a browser resolves (`AAP` 0.3.2).
+/// asserts on a link is asserting the bytes the build wrote and a browser resolves (`AAP` 0.1.1).
 fn page(path: &Path) -> String {
     read(path)
 }
@@ -777,40 +777,25 @@ fn math_deck_links_katex_before_plugin_bundle() {
         !plain_deck.contains("RevealMath"),
         "the math global is absent when the plugin is not configured: {plain_deck}"
     );
-
-    // Recorded cross-folder finding, deliberately not worked around here: reveal.js 5.2.1's KaTeX
-    // typesetter computes `baseUrl = options.local || 'https://cdn.jsdelivr.net/npm/katex'` and
-    // injects its own katex.min.css, katex.min.js and contrib/auto-render.min.js, so pre-linking
-    // the vendored files does not by itself prevent a CDN request; only a `katex.local` the plugin
-    // resolves does. The assertions above are exactly what AAP 0.9.3, DR-22 and PF-3 prescribe, so
-    // they are written as prescribed. Whether the emitted page supplies that `katex.local` is a
-    // `src`/`templates` concern, and weakening or skipping this case would hide it rather than fix
-    // it.
 }
 
 /// The listing page is a reveal.js presentation root, so the theme and stylesheets it links can style it.
 ///
-/// The three index-page findings share this one cause, and each needs a different hook. Without
-/// `class="reveal-viewport"` on `<body>` and a `div class="reveal"` around the listing, every rule of
-/// `reveal.css` and of the theme stylesheet is scoped away and reset.css's zero padding is the whole
-/// appearance — markers laid out off-screen and clipped, text flush to the viewport corner
-/// (w039-I1-index-no-theme-hook), and no rule styles or hovers a listing link, so hover changes
-/// nothing but the cursor (w039-I2-index-no-hover-state). The declarations this crate writes are
-/// the other half. `.reveal a { overflow-wrap: anywhere; }` keeps a title with no break opportunity
-/// inside the viewport (w039-I3-unbreakable-title-overflow): the vendored stylesheets break words
-/// only in `.reveal pre` and the headings and stay byte-identical (NFR-3), so the rule cannot live
-/// there. `.reveal ul { padding: var(--r-block-margin) 0; }` gives the list the block margin the
-/// theme gives a paragraph, because the theme's `line-height: 1` makes a link's inline box taller
-/// than its line box: without it the first row sits six pixels above the viewport, its focus ring
-/// losing its top stroke, and the last row's descenders run past the end of the scroll range
-/// (w039-I1). Neither takes a value of its own — the second reads the theme's `--r-block-margin`
-/// token — and neither is a colour, radius or shadow.
+/// Without `class="reveal-viewport"` on `<body>` and a `div class="reveal"` around the listing,
+/// every rule of `reveal.css` and of the theme stylesheet is scoped away and reset.css's zero
+/// padding is the whole appearance: list markers laid out off-screen and clipped, text flush to the
+/// viewport corner, and no rule styles or hovers a listing link, so hover changes nothing but the
+/// cursor. The two hooks are therefore all this page contributes to its own appearance: AAP 0.8
+/// leaves this crate exactly one styling exception — the error overlay in live.js — and the
+/// template authors no rule of its own.
 ///
 /// The hooks are asserted in both states because the two are separate template branches, and the
 /// listing contract of AAP 0.9.4 — every deck link inside the wrapper, the empty-state message in
-/// place of the list — is only meaningful inside the root. The theme itself supplies the typography,
-/// colour, background, list indentation, paragraph spacing and link hover state (AAP 0.8), and the
-/// four stylesheet links stay the sequence AAP 0.9.3 fixes.
+/// place of the list — is only meaningful inside the root. The theme itself supplies the
+/// typography, colour, background, list indentation, paragraph spacing and link hover state
+/// (AAP 0.8), and the four stylesheet links stay the sequence AAP 0.9.3 fixes. The absence of a
+/// `<style` element is asserted for the same reason: a rule authored here would be a styling
+/// surface the plan enumerates no exception for.
 #[test]
 fn index_page_emits_the_reveal_presentation_root_in_both_states() {
     let workspace = TempDir::new().expect("a temporary directory for both states");
@@ -823,12 +808,7 @@ fn index_page_emits_the_reveal_presentation_root_in_both_states() {
     build(&input, &site, false).expect("the populated build succeeds");
     let populated = page(&site.join("index.html"));
 
-    let hooks = [
-        "<body class=\"reveal-viewport\">",
-        "<div class=\"reveal\">",
-        ".reveal a { overflow-wrap: anywhere; }",
-        ".reveal ul { padding: var(--r-block-margin) 0; }",
-    ];
+    let hooks = ["<body class=\"reveal-viewport\">", "<div class=\"reveal\">"];
     for hook in hooks {
         assert!(
             populated.contains(hook),
@@ -884,6 +864,15 @@ fn index_page_emits_the_reveal_presentation_root_in_both_states() {
         !empty.contains("<li>"),
         "the empty state shows the message instead of a list: {empty}"
     );
+
+    // Neither branch may author a rule of its own: AAP 0.8 enumerates one styling surface, and it is
+    // live.js's overlay.
+    for rendered in [populated.as_str(), empty.as_str()] {
+        assert!(
+            !rendered.contains("<style"),
+            "the index page must author no style element of its own: {rendered}"
+        );
+    }
 }
 
 #[test]
@@ -892,7 +881,7 @@ fn every_deck_page_links_the_league_gothic_face_sheet() {
     // `--r-heading-font: League Gothic, Impact, sans-serif` and imports no face for it, where beige,
     // league, moon and solarized import the sheet this build ships. Without a link the headings
     // render in a system fallback although the payload carries the face, so the page links it
-    // itself (DR-25), page-relatively like every other payload file (`AAP` 0.3.2, 0.4.6).
+    // itself (DR-25), page-relatively like every other payload file (`AAP` 0.1.1, 0.4.6).
     const FACE_SHEET: &str = "revealjs/dist/theme/fonts/league-gothic/league-gothic.css";
     let fixture = fixture_copy();
     let workspace = TempDir::new().expect("a temporary directory for the site");

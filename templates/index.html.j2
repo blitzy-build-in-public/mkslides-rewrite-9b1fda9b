@@ -17,21 +17,19 @@
     laid out off-screen and clipped, text flush to the viewport corner, and the theme's link colour and hover
     rule unable to match. With them the theme supplies this page's typography, colours, background, list
     indentation, paragraph spacing and link hover state, so the listing belongs to the same visual system as
-    the deck pages sharing its four stylesheets. The declarations this crate writes are two, and each earns
-    its place. `.reveal a { overflow-wrap: anywhere; }` wraps a title that has no break opportunity: the
-    reveal.js set breaks words only inside `.reveal pre` and `.reveal h1`..`.reveal h6`, so nothing in it
-    breaks such a title inside a listing link, and those stylesheets stay byte-identically vendored (NFR-3);
-    `anywhere` rather than `break-word` is deliberate, because the theme makes `.reveal ul` an inline-block and
-    only `anywhere` also shrinks its min-content width so the list box fits the viewport.
-    `.reveal ul { padding: var(--r-block-margin) 0; }` gives the list the block margin the theme already gives
-    a paragraph: the theme's `line-height: 1` makes each link's inline box taller than its line box, so without
-    it the first row sits six pixels above the viewport and its focus ring loses its top stroke, while the last
-    row's descenders run past the end of the scroll range — the definitions of "a rendered element outside the
-    viewport" this page exists to avoid. Neither declaration writes a colour, spacing, radius, shadow or
-    typography value of its own (AAP 0.8): the second takes its amount from the theme's own `--r-block-margin`
-    token, the same value the theme applies to `.reveal p`, so both listings share one spacing scale. The rest
-    of that structure still stops here: the index variable table defines no `plugins` or `revealjs_config`, so
-    no reveal.js bundle, no plugin script and no Reveal.initialize call is emitted on the listing.
+    the deck pages sharing its four stylesheets. The page authors no rule of its own: AAP 0.8 leaves
+    this crate exactly one styling surface, the `#__mkslides-error` overlay in live.js, because a diagnostic
+    has to stay readable over any theme, and a further surface belongs in a new sub-section of 0.8 rather than
+    in a quiet change to a template. Relying on the theme alone has two consequences, both the theme's own
+    behaviour, and correcting either would mean authoring a rule this page may not have. The vendored
+    reveal.js set breaks words only inside `.reveal pre` and the headings, and it is carried rather than edited
+    apart from the remote `@import` lines DR-29 records (NFR-3), so a deck title with no break opportunity does
+    not wrap inside a listing link. And
+    `.reveal-viewport`'s `line-height: 1`, which vendor/revealjs/dist/reveal.css sets rather than any theme
+    stylesheet, makes a link's inline box taller than its line box, so the first row's inline box can extend a
+    few pixels above the top of the viewport. The rest of that structure still stops here: the index variable
+    table defines no `plugins` or `revealjs_config`, so no reveal.js bundle, no plugin script and no
+    Reveal.initialize call is emitted on the listing.
     Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs under minijinja with those
     strict-undefined lookups and the environment's auto-escaping, and replaced wholesale by the user template
     named in index.template. The path values the build composes — `base` and each entry's `url` — arrive from
@@ -48,7 +46,6 @@
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
     <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
     <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
-    <style>.reveal a { overflow-wrap: anywhere; } .reveal ul { padding: var(--r-block-margin) 0; }</style>
 </head>
 <body class="reveal-viewport">
     <div class="reveal">{% if slideshows %}

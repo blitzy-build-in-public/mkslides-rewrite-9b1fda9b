@@ -251,7 +251,7 @@ pub enum FaviconTarget {
 /// The function reads no file and cannot fail.
 pub fn referenced_assets(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
-    let mut references: Vec<String> = Vec::new();
+    let mut references = Distinct::default();
     let mut index = 0;
     while index < bytes.len() {
         if let Some(after_code) = code_skip_at(body, index) {
@@ -262,13 +262,19 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
             markdown_reference_at(body, index).or_else(|| attribute_reference_at(body, index));
         match found {
             Some((raw, next)) => {
-                push_reference(&mut references, raw);
+                // What the scanner matched is raw — it still carries the surrounding `<>` and any
+                // title the deck wrote — so it is normalised before it is tested or deduplicated,
+                // and one target spelled two ways is recorded once (AAP 0.9.1).
+                let target = normalise_reference(raw);
+                if is_asset_reference(&target) {
+                    references.push(target);
+                }
                 index = next;
             }
             None => index += 1,
         }
     }
-    references
+    references.into_ordered()
 }
 
 /// Resolves one raw target against the deck's directory and the input root (AAP 0.9.1, `FR-8`).
@@ -343,6 +349,10 @@ fn resolve_normalised_reference(deck: &Path, reference: &str, root: &Path) -> As
 pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
     let mut assets = DeckAssets::default();
     let mut destinations: HashSet<PathBuf> = HashSet::new();
+    // One accumulator per finding list, so a repeated path costs one set lookup rather than a walk
+    // over the list built so far.
+    let mut missing = Distinct::default();
+    let mut outside_root = Distinct::default();
     for reference in referenced_assets(body) {
         // [`referenced_assets`] returns normalised targets, so they are resolved without going
         // through `normalise_reference` a second time (see `resolve_normalised_reference`).
@@ -352,13 +362,13 @@ pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
                     assets.jobs.push(CopyJob { source, dest_rel });
                 }
             }
-            AssetTarget::Missing { dest_rel } => push_unique(&mut assets.missing, dest_rel),
-            AssetTarget::OutsideRoot { dest_rel } => {
-                push_unique(&mut assets.outside_root, dest_rel)
-            }
+            AssetTarget::Missing { dest_rel } => missing.push(dest_rel),
+            AssetTarget::OutsideRoot { dest_rel } => outside_root.push(dest_rel),
             AssetTarget::NotAnAsset => {}
         }
     }
+    assets.missing = missing.into_ordered();
+    assets.outside_root = outside_root.into_ordered();
     assets
 }
 
@@ -469,21 +479,50 @@ impl std::error::Error for CopyError {
 /// name that is not valid UTF-8 is copied to the name it really carries — never by formatting a
 /// path onto the site root (AAP 0.16.1), and a component that is not a plain name is refused, so
 /// even a destination this module did not produce itself can only name a file inside the site dir.
+/// `dest_rel` is the asset's own path relative to `root` (AAP 0.4.6), so the copy lands where the
+/// page referring to it will look.
+///
+/// The source is confined to `root`, the input root the plan resolved the reference against
+/// (`D-11`, DR-23), and the copy asks that question twice: once before it opens the source and once
+/// more with the source's handle held, which is the handle the bytes are then read from. The plan
+/// made the same decision when it was made, but a plan and a commit are two moments — a path inside
+/// the root then can be a link leading out of it now — so asking once is a window, not a rule.
 ///
 /// # Errors
 ///
 /// The failure says which side of the copy it came from, because the two are different diagnostics
-/// (`NFR-8`): [`CopyError::Source`] is a file in the input tree that cannot be read, and
-/// [`CopyError::Destination`] is the site dir refusing a file — a `dest_rel` this module will not
-/// assemble included. The source is opened before anything is created, so a read-side failure is
-/// classified as one even when the site dir is writable as well.
-pub fn copy(job: &CopyJob, site_dir: &Path) -> Result<(), CopyError> {
+/// (`NFR-8`): [`CopyError::Source`] is a file in the input tree that cannot be read — or one that
+/// no longer resolves inside `root` — and [`CopyError::Destination`] is the site dir refusing a
+/// file, a `dest_rel` this module will not assemble included. The source is opened, and its
+/// containment asked, before anything is created, so a read-side failure is classified as one even
+/// when the site dir is writable as well, and it leaves nothing behind in the site dir.
+pub fn copy(job: &CopyJob, root: &Path, site_dir: &Path) -> Result<(), CopyError> {
+    // The plan answered this of the same path (`found_at`); the copy answers it again, because the
+    // plan's own build stands between the two.
+    require_inside_root(job, root)?;
     // Opening the source is what separates the two sides: this failure belongs to the input tree.
-    // The copy below reopens it through `fs::copy`, which also carries the file's permissions over.
-    fs::File::open(&job.source).map_err(|error| CopyError::Source {
+    let mut source = fs::File::open(&job.source).map_err(|error| CopyError::Source {
         source: job.source.clone(),
         error,
     })?;
+    // With the handle open, the path is asked once more, and it is this answer that the bytes below
+    // are read under: a link planted between the plan and the `open` above is refused here, before
+    // anything has been created. Copying through the handle instead of reopening the path is what
+    // leaves no second resolution for a link to answer.
+    require_inside_root(job, root)?;
+    // Only a regular file is an asset. A directory, a device or a fifo inside the root is not
+    // something a reference can publish, and `io::copy` would fail over the last two or wait on
+    // them forever.
+    let metadata = source.metadata().map_err(|error| CopyError::Source {
+        source: job.source.clone(),
+        error,
+    })?;
+    if !metadata.is_file() {
+        return Err(CopyError::Source {
+            source: job.source.clone(),
+            error: io::Error::new(ErrorKind::InvalidInput, "it is not a regular file"),
+        });
+    }
     let destination =
         copy_destination(site_dir, &job.dest_rel).map_err(|error| CopyError::Destination {
             destination: site_dir.join(&job.dest_rel),
@@ -495,9 +534,45 @@ pub fn copy(job: &CopyJob, site_dir: &Path) -> Result<(), CopyError> {
             error,
         })?;
     }
-    fs::copy(&job.source, &destination)
+    let mut file = fs::File::create(&destination).map_err(|error| CopyError::Destination {
+        destination: destination.clone(),
+        error,
+    })?;
+    io::copy(&mut source, &mut file).map_err(|error| CopyError::Destination {
+        destination: destination.clone(),
+        error,
+    })?;
+    // The mode comes over with the bytes, as the `fs::copy` this replaced carried it: an asset in
+    // the site tree is the file the input tree holds, not whatever the creating call left behind.
+    fs::set_permissions(&destination, metadata.permissions())
         .map_err(|error| CopyError::Destination { destination, error })?;
     Ok(())
+}
+
+/// Requires `job`'s source to resolve inside `root`, the tree the site is built from (`D-11`,
+/// DR-23).
+///
+/// The question and the rule are [`is_inside_dir`]'s, which is the crate's one answer to "which
+/// directory does this spelling name" and therefore the answer the plan's own containment check
+/// gives. What differs is when it is asked: the plan asks it of a path, and [`copy`] asks it of the
+/// same path with the source already open, so a path that has become a link out of the tree since
+/// the plan is refused rather than followed. The refusal is a read-side failure because the source
+/// is the file the user has to put back, and its cause says where the path now leads and that
+/// nothing was copied.
+fn require_inside_root(job: &CopyJob, root: &Path) -> Result<(), CopyError> {
+    if is_inside_dir(root, &job.source) {
+        return Ok(());
+    }
+    Err(CopyError::Source {
+        source: job.source.clone(),
+        error: io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "it now resolves outside {} and was not copied",
+                root.display()
+            ),
+        ),
+    })
 }
 
 /// One resolved candidate path, and where it lands relative to the root.
@@ -620,19 +695,33 @@ fn percent_decoded(target: &str) -> Option<String> {
     Some(decoded.into_owned())
 }
 
-/// Records one raw target if it names a local file, once, in first-appearance order.
-fn push_reference(references: &mut Vec<String>, raw: &str) {
-    let target = normalise_reference(raw);
-    if !is_asset_reference(&target) || references.iter().any(|known| known == &target) {
-        return;
-    }
-    references.push(target);
+/// Distinct strings in first-appearance order, with a set behind the membership test.
+///
+/// [`referenced_assets`]' result and the two finding lists of [`DeckAssets`] are ordered by first
+/// appearance and hold one entry per distinct value, so this is the one place that deduplicates
+/// them: `ordered` is what the caller receives, and `seen` answers "already recorded?" without
+/// walking it. Searching `ordered` for each new value instead made extraction quadratic in the
+/// number of references — n distinct targets cost n(n-1)/2 string comparisons, which is seconds for
+/// a deck of 10^5 references — and every `serve` rebuild paid that again.
+#[derive(Default)]
+struct Distinct {
+    /// The values in first-appearance order: the result the caller gets.
+    ordered: Vec<String>,
+    /// The same values, for a constant-time membership test.
+    seen: HashSet<String>,
 }
 
-/// Appends `value` unless an equal one is already recorded, keeping one diagnostic per path.
-fn push_unique(values: &mut Vec<String>, value: String) {
-    if !values.contains(&value) {
-        values.push(value);
+impl Distinct {
+    /// Records `value` unless an equal one is already recorded, keeping one entry per value.
+    fn push(&mut self, value: String) {
+        if self.seen.insert(value.clone()) {
+            self.ordered.push(value);
+        }
+    }
+
+    /// The recorded values, in first-appearance order.
+    fn into_ordered(self) -> Vec<String> {
+        self.ordered
     }
 }
 
@@ -1420,6 +1509,42 @@ mod tests {
         );
     }
 
+    /// The scale the extraction is judged at: a deck of 10^5 references is scanned once and yields
+    /// each distinct target once, in first-appearance order.
+    ///
+    /// One entry per distinct target is the property at any size; a deck this large is what
+    /// separates a membership test from a walk of the list built so far, whose cost grows with
+    /// every reference already recorded. The expected result is sampled at its first, middle and
+    /// last entry rather than materialised, because the 10^5 strings are the input and not the
+    /// point.
+    #[test]
+    fn a_hundred_thousand_references_stay_ordered_and_distinct() {
+        let mut distinct = String::new();
+        for index in 0..100_000 {
+            distinct.push_str(&format!("![p{index}](x{index}/../img/pic.png)\n"));
+        }
+        let found = referenced_assets(&distinct);
+        assert_eq!(found.len(), 100_000);
+        assert_eq!(found.first().map(String::as_str), Some("x0/../img/pic.png"));
+        assert_eq!(
+            found.get(50_000).map(String::as_str),
+            Some("x50000/../img/pic.png")
+        );
+        assert_eq!(
+            found.last().map(String::as_str),
+            Some("x99999/../img/pic.png")
+        );
+
+        let mut repeated = String::new();
+        for _ in 0..50_000 {
+            repeated.push_str("![a](img/pic.png)\n![b](img/other.png)\n");
+        }
+        assert_eq!(
+            referenced_assets(&repeated),
+            vec!["img/pic.png", "img/other.png"]
+        );
+    }
+
     #[test]
     fn a_reference_resolves_against_its_own_deck_directory() {
         let (_directory, root) = fixture();
@@ -1697,7 +1822,7 @@ mod tests {
             dest_rel: PathBuf::from("assets/img/pic.png"),
         };
 
-        copy(&job, &site).expect("the asset is copied");
+        copy(&job, directory.path(), &site).expect("the asset is copied");
 
         assert_eq!(
             fs::read(site.join("assets/img/pic.png")).expect("the copied file"),
@@ -1715,7 +1840,8 @@ mod tests {
             dest_rel: PathBuf::from("img/gone.png"),
         };
 
-        let error = copy(&job, &site).expect_err("a missing source cannot be read");
+        let error =
+            copy(&job, directory.path(), &site).expect_err("a missing source cannot be read");
 
         match &error {
             CopyError::Source {
@@ -1748,7 +1874,8 @@ mod tests {
             dest_rel: PathBuf::from("img/pic.png"),
         };
 
-        let error = copy(&job, &site).expect_err("a regular file cannot become the site dir");
+        let error = copy(&job, directory.path(), &site)
+            .expect_err("a regular file cannot become the site dir");
 
         let expected = site.join("img/pic.png");
         match &error {
@@ -1773,7 +1900,8 @@ mod tests {
             dest_rel: PathBuf::from("../escape.png"),
         };
 
-        let error = copy(&job, &site).expect_err("a traversing destination is refused");
+        let error =
+            copy(&job, directory.path(), &site).expect_err("a traversing destination is refused");
 
         // A destination this module will not assemble is still the site dir's refusal, not the
         // source's: the file it points at is readable, so only the destination can be at fault.
@@ -1826,10 +1954,94 @@ mod tests {
         );
 
         let site = directory.path().join("site");
-        copy(&assets.jobs[0], &site).expect("the asset is copied");
+        copy(&assets.jobs[0], &root, &site).expect("the asset is copied");
         assert_eq!(
             fs::read(site.join(&expected)).expect("the copied file keeps the raw byte"),
             fs::read(&source).expect("the source file")
         );
+    }
+
+    /// The containment the plan decided is decided again at the copy, under the source's own
+    /// handle: an asset that was a file inside the root when the plan ran and is a link leading out
+    /// of it by the time the copy runs is refused, and no byte of the file it leads to reaches the
+    /// site dir (`D-11`, DR-23). A link that stays inside the root is still copied, because it is
+    /// only the escape the rule refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_becomes_a_link_out_of_the_root_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, root) = fixture();
+        let site = directory.path().join("site");
+        // The job the plan makes: the reference resolved against the deck's own directory and
+        // confined to the root, while the tree still holds the file it names.
+        let assets = collect_deck_assets(&root.join("a.md"), "![pic](img/pic.png)\n", &root);
+        assert_eq!(assets.jobs.len(), 1, "the plan copies the reference");
+        let planned = root.join("img/pic.png");
+
+        // Between the plan and the commit: the planned file is replaced by a link out of the tree.
+        let outside = directory.path().join("secret.png");
+        write(&outside, "outside bytes\n");
+        fs::remove_file(&planned).expect("remove the planned asset");
+        symlink(&outside, &planned).expect("plant a link out of the root");
+
+        let error = copy(&assets.jobs[0], &root, &site).expect_err("the escape is refused");
+
+        match &error {
+            CopyError::Source {
+                source: named,
+                error: cause,
+            } => {
+                assert_eq!(named, &planned, "the failure names the planned asset");
+                assert_eq!(
+                    cause.kind(),
+                    ErrorKind::PermissionDenied,
+                    "the refusal is the copy's, not the filesystem's: {cause}"
+                );
+            }
+            other => panic!("expected a source-side failure, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("resolves outside"), "{text}");
+        assert!(text.contains(&root.display().to_string()), "{text}");
+        assert!(
+            !site.join("img/pic.png").exists(),
+            "a refused copy publishes nothing"
+        );
+        assert!(
+            !published_bytes(&site, "outside bytes"),
+            "the bytes from outside the root appear in no file under the site dir"
+        );
+
+        // A link inside the root that names a file inside the root is the asset it names, so the
+        // same job copies it: the rule refuses leaving the tree, not linking within it.
+        fs::remove_file(&planned).expect("remove the planted link");
+        write(&root.join("sub/img/pic.png"), "inside bytes\n");
+        symlink(root.join("sub/img/pic.png"), &planned).expect("a link inside the root");
+
+        copy(&assets.jobs[0], &root, &site).expect("the asset is copied");
+
+        assert_eq!(
+            fs::read(site.join("img/pic.png")).expect("the copied file"),
+            "inside bytes\n".as_bytes(),
+            "the copy carries the bytes of the file the link names"
+        );
+    }
+
+    /// Whether any file under `dir` holds `needle`, so a test can assert that bytes from outside the
+    /// input root were not published anywhere in the site tree. A directory that is not there holds
+    /// nothing, which is what a site dir the copy never reached looks like.
+    fn published_bytes(dir: &Path, needle: &str) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                published_bytes(&path, needle)
+            } else {
+                fs::read(&path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+            }
+        })
     }
 }

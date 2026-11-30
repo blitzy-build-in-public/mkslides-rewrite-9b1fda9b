@@ -328,17 +328,39 @@ pub struct DeckSettings {
     ///
     /// [`effective_settings`] leaves it empty because only the builder knows how deep the page sits;
     /// [`DeckSettings::with_base`] is how the renderer sets the computed value.
-    pub base: String,
+    base: String,
 }
 
 impl DeckSettings {
+    /// The page-relative prefix every link on this page starts with (AAP 0.9.3), set only through
+    /// [`DeckSettings::with_base`].
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// Returns these settings with `base` replaced by the caller's computed prefix.
     ///
     /// The builder computes it from the page's output path — empty at the site root, one `../` per
     /// directory level otherwise — and passes it here rather than having this module guess at a
     /// layout it does not own.
+    ///
+    /// `base` is private, so outside this module this setter is the only way the value is set, and
+    /// [`effective_settings`] — the one producer inside the module — only ever starts it empty. The
+    /// shape is asserted here in a debug build ([`is_page_prefix`]) and nowhere unconditionally: a
+    /// release build stores whatever it is given.
+    ///
+    /// The shape is load-bearing because the default deck template writes `base` into a JavaScript
+    /// string literal as a safe string, so the auto-escaping that protects every ordinary value on
+    /// a page does not apply to it, and a quote, a backslash, a `<` or a line terminator in the
+    /// value would end that literal and run as script. AAP 0.9.3's shape — `""` at the site root,
+    /// else one `"../"` per directory level, always ending in `/` — is what keeps the emission safe.
     pub fn with_base(mut self, base: impl Into<String>) -> Self {
-        self.base = base.into();
+        let base = base.into();
+        debug_assert!(
+            is_page_prefix(&base),
+            "base must be \"\" or one \"../\" per directory level (AAP 0.9.3): {base:?}"
+        );
+        self.base = base;
         self
     }
 
@@ -377,6 +399,19 @@ impl DeckSettings {
         }
         self
     }
+}
+
+/// Whether `base` is a page prefix of the shape AAP 0.9.3 defines: `""` at the site root, else an
+/// exact repetition of `"../"`.
+///
+/// [`DeckSettings::with_base`] asserts this in a debug build, and its doc states why the shape is
+/// load-bearing for the deck template rather than for this module.
+fn is_page_prefix(base: &str) -> bool {
+    let mut rest = base;
+    while let Some(tail) = rest.strip_prefix("../") {
+        rest = tail;
+    }
+    rest.is_empty()
 }
 
 /// Resolves one deck's `theme`, `highlight_theme`, separators and `revealjs` (AAP 0.4.5).
@@ -988,6 +1023,16 @@ mod tests {
         assert_eq!(settings.base, "");
         assert_eq!(settings.clone().with_base("").base, "");
         assert_eq!(settings.with_base("../../").base, "../../");
+    }
+
+    #[test]
+    fn only_a_repetition_of_the_parent_prefix_is_a_page_prefix() {
+        for accepted in ["", "../", "../../", "../../../"] {
+            assert!(is_page_prefix(accepted), "{accepted:?} was refused");
+        }
+        for refused in ["..", "/", "./", "../..", "../x", "../ ../", "\u{2028}../"] {
+            assert!(!is_page_prefix(refused), "{refused:?} was accepted");
+        }
     }
 
     #[test]

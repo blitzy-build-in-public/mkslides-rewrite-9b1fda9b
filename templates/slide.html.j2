@@ -6,10 +6,6 @@
    from that style-free, semantic page, and it is load-bearing: it is reveal.js's mandatory
    presentation root, without which Reveal.initialize throws rather than initialising a deck. Those
    two are the only class attributes this crate emits.
-   The page links the vendored League Gothic face sheet after the theme stylesheet because a theme
-   supplies its heading family through `--r-heading-font` and the `dracula` sheet, alone among the
-   themes that name League Gothic, imports no face for it — without the link those headings render
-   in a system fallback although the payload carries the face.
    The initialize call supplies `katex.local` because reveal.js 5.2.1's math plugin resolves its
    typesetter from that config key (falling back to cdn.jsdelivr.net) and appends `/dist/…` to it,
    never reusing a pre-linked KaTeX. That base is a default and not a replacement: an author `katex`
@@ -25,13 +21,22 @@
    therefore dropped from the merged options, and reported once on the console, before the plugin
    reads them — so the rest of the author's map still applies and the deck typesets with the
    vendored KaTeX alone.
-   `revealjs_config` is written with `<`, `>` and `&` as the JSON escapes `\u003c`, `\u003e` and
-   `\u0026` because a script body is raw text where HTML auto-escaping cannot apply. That
+   `revealjs_config` is written with `<`, `>`, `&`, U+2028 and U+2029 as the JSON escapes `\u003c`,
+   `\u003e`, `\u0026`, `\u2028` and `\u2029` because a script body is raw text where HTML
+   auto-escaping cannot apply and `serde_json` escapes only `"`, `\` and the C0 controls: `<` is
+   what could close this element, and U+2028 and U+2029 are JavaScript line terminators that a
+   script body should not carry raw. Every replacement writes the escape a JSON parser reads back
+   as the same code point, so the options the page carries are the author's byte for byte. That
    transformation of `revealjs_config` is the whole of this script's raw-text protection: `base`
-   needs none of it, because it arrives from src/builder/render.rs as a safe string, so the
-   auto-escaping leaves it untouched and the value is emitted plainly — a `{% autoescape false %}`
-   region over it would add a second, weaker escaping rule beside the page's own and suppress the
-   only escaping that value would otherwise get.
+   needs none of it, because the crate composes it as `../` repetitions through
+   src/builder/render.rs's `base_for` — the shape AAP 0.9.3 fixes, empty at the site root and one
+   `../` per directory level otherwise — and `DeckSettings::with_base` checks that shape where
+   `base` is set with a debug assertion, not unconditionally. What keeps the emission safe is that
+   the crate produces that shape and no other, so the value carries no quote, backslash, `<` or
+   line terminator, the characters that could end the JavaScript string literal it is emitted in.
+   A safe string only means the auto-escaping leaves it untouched: the page emits it plainly, and a
+   `{% autoescape false %}` region over it would add a second, weaker escaping rule beside the
+   page's own and suppress the only escaping that value would otherwise get.
    The path values the build composes — `base`, each plugin's `script`, its `support_styles` and its
    `support_scripts` — arrive from src/builder/render.rs as safe strings, so every attribute carries
    the path the payload was written at, spelled with plain `/` and with no entity reference left for
@@ -67,7 +72,7 @@
     <script src="{{ base }}{{ plugin.script }}"></script>{% endfor %}
     <script>
       var mkslidesKatexLocal = "{{ base }}revealjs/katex";
-      var mkslidesConfig = {{ revealjs_config|replace("<", "\\u003c")|replace(">", "\\u003e")|replace("&", "\\u0026") }};
+      var mkslidesConfig = {{ revealjs_config|replace("<", "\\u003c")|replace(">", "\\u003e")|replace("&", "\\u0026")|replace("\u2028", "\\u2028")|replace("\u2029", "\\u2029") }};
       var mkslidesAuthorKatex = mkslidesConfig.katex;
       var mkslidesKatex = mkslidesAuthorKatex && typeof mkslidesAuthorKatex === "object" && !Array.isArray(mkslidesAuthorKatex)
         ? Object.assign({ local: mkslidesKatexLocal }, mkslidesAuthorKatex)

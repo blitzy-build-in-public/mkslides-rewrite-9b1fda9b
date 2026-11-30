@@ -98,7 +98,6 @@ struct FileState {
     /// The modification time the filesystem reported, when it reported one at all.
     modified: Option<SystemTime>,
 
-    /// The file's length in bytes.
     len: u64,
 }
 

@@ -23,9 +23,14 @@
 //!   `PATH` — or a directory under it, which may come to hold decks — and no part of its way down
 //!   from the source root is hidden, because discovery prunes hidden entries and a deck the build
 //!   would never read must not trigger it (`FR-12`, `FR-5`). A path in the site dir never is: the
-//!   preview writes there itself. A batch that only reports access is dropped too, and for the same
-//!   reason: a rebuild opens every source it reads, an inotify watch on a directory reports those
-//!   opens for the files inside it, and counting them would make each build start the next one.
+//!   preview writes there itself, and the comparison holds in every spelling the path can take, the
+//!   resolved one included, so a site dir beneath a symbolic link is still excluded. A batch that
+//!   only reports access is dropped too, and for the same reason: a rebuild opens every source it
+//!   reads, an inotify watch on a directory reports those opens for the files inside it, and
+//!   counting them would make each build start the next one. A batch that carries a watcher-level
+//!   error is a change too, and so is one that carries an event flagged for a rescan: the events
+//!   the kernel dropped are lost, and one rebuild is what resynchronises the page instead of
+//!   leaving it stale until an unrelated event arrives.
 //! * **One callback per quiet window, however many batches arrive.** Two windows run in series and
 //!   only the second is the debounce `FR-12` fixes. The debouncer gathers one save burst's raw
 //!   events over a batching window an eighth of the debounce and ticks at that same length;
@@ -430,15 +435,15 @@ pub fn spawn(
     let handler = {
         let filter = Arc::clone(&filter);
         move |result: DebounceEventResult| {
-            // A watcher-level error (a kernel queue overrun, a watch the OS dropped) says nothing
-            // about the sources; it is not a change, and this module has no diagnostic to print. The
-            // next real event still arrives, so the batch is dropped rather than treated as an edit.
-            if let Ok(events) = result {
-                if batch_reports_change(&events, &read_filter(&filter)) {
-                    // The send fails only once the pump has gone, which is when the handle is being
-                    // dropped; there is nobody left to tell then.
-                    let _ = sender.send(());
-                }
+            // A watcher-level error, or a batch flagged for a rescan after a kernel queue
+            // overrun, carries changes this module never saw, and the next unrelated event can
+            // be minutes away, so the batch counts as a change: one rebuild resynchronises the
+            // page, where dropping it would leave `serve` showing a stale page. Nothing is
+            // printed — this module has no diagnostic.
+            if batch_is_a_change(&result, &read_filter(&filter)) {
+                // The send fails only once the pump has gone, which is when the handle is being
+                // dropped; there is nobody left to tell then.
+                let _ = sender.send(());
             }
         }
     };
@@ -597,6 +602,22 @@ fn tracked_paths(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     tracked
 }
 
+/// Every spelling of the site dir a comparison can meet: the lexical form the caller named, and the
+/// canonical form when the path resolves (`FR-12`).
+///
+/// The site dir `serve` names is a temporary directory, and where that path traverses a symbolic link
+/// (`macOS`'s `/var` -> `/private/var`, a symlinked `TMPDIR`) the watcher reports events in the
+/// resolved shape while the caller's spelling keeps the link. Both spellings are resolved once, here,
+/// so [`ChangeFilter::is_in_site_dir`] matches either without a stat of its own on every event.
+fn site_dir_spellings(site_dir: &Path) -> BTreeSet<PathBuf> {
+    let mut spellings = BTreeSet::new();
+    spellings.insert(lexical_absolute(site_dir));
+    if let Ok(canonical) = std::fs::canonicalize(site_dir) {
+        spellings.insert(canonical);
+    }
+    spellings
+}
+
 /// Whether the debounced batch contains at least one change.
 fn batch_reports_change(events: &[DebouncedEvent], filter: &ChangeFilter) -> bool {
     events.iter().any(|event| {
@@ -606,6 +627,25 @@ fn batch_reports_change(events: &[DebouncedEvent], filter: &ChangeFilter) -> boo
             .iter()
             .any(|path| filter.is_change(&event.event.kind, path))
     })
+}
+
+/// Whether one debounced batch is a change `serve` has to rebuild for (`FR-12`).
+///
+/// A batch that reports a watcher-level error is one, and so is a batch that carries an event
+/// flagged for a rescan. The kernel dropped events it had queued (a queue overrun) or the
+/// operating system removed a watch, and the changes those events described reach this module
+/// nowhere else. The overrun arrives in two shapes — through `notify`'s out-of-band error channel
+/// on the platform watchers that report it there, and as a rescan flag on an `inotify` event that
+/// names no path at all — so both count. One rebuild is what resynchronises the page; dropping
+/// either leaves the preview stale until some later, unrelated event arrives.
+fn batch_is_a_change(result: &DebounceEventResult, filter: &ChangeFilter) -> bool {
+    match result {
+        Ok(events) => {
+            events.iter().any(|event| event.event.need_rescan())
+                || batch_reports_change(events, filter)
+        }
+        Err(_) => true,
+    }
 }
 
 /// What makes one filesystem event a change `serve` has to rebuild for (`FR-12`).
@@ -623,8 +663,8 @@ struct ChangeFilter {
     /// The deck source as an absolute, normalised directory, when `PATH` names one.
     source: Option<PathBuf>,
 
-    /// The site dir as an absolute, normalised directory, when `serve` named one.
-    site_dir: Option<PathBuf>,
+    /// The site dir in every spelling an event path can be compared in, when `serve` named one.
+    site_dir: Option<BTreeSet<PathBuf>>,
 }
 
 impl ChangeFilter {
@@ -633,7 +673,7 @@ impl ChangeFilter {
         Self {
             tracked: tracked_paths(&spec.tracked),
             source: source_root(&spec.source),
-            site_dir: spec.site_dir.as_deref().map(lexical_absolute),
+            site_dir: spec.site_dir.as_deref().map(site_dir_spellings),
         }
     }
 
@@ -664,13 +704,21 @@ impl ChangeFilter {
     /// Every rebuild writes the whole site tree, so an event from inside it would make each build
     /// start the next; excluding it here rather than by what is watched is what lets the source root
     /// be watched recursively even when a user's `PATH` happens to contain the site dir's parent.
+    /// Both sides are compared in every spelling they can take, because the watcher reports the path
+    /// it resolved while the caller named the path it spelled: a site dir under a symbolic link, or
+    /// an event path inside one, would otherwise slip past all three comparisons.
     fn is_in_site_dir(&self, path: &Path) -> bool {
         let Some(site_dir) = &self.site_dir else {
             return false;
         };
-        path.starts_with(site_dir)
-            || lexical_absolute(path).starts_with(site_dir)
-            || std::fs::canonicalize(path).is_ok_and(|canonical| canonical.starts_with(site_dir))
+        [
+            Some(path.to_path_buf()),
+            Some(lexical_absolute(path)),
+            std::fs::canonicalize(path).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|spelling| site_dir.iter().any(|site| spelling.starts_with(site)))
     }
 
     /// Whether `path` is a source discovery would read from under a directory `PATH` (`FR-5`).
@@ -1105,6 +1153,47 @@ mod tests {
         assert!(!filter.is_change(&EventKind::Access(AccessKind::Any), &deck));
     }
 
+    /// The site dir is excluded in every spelling the filesystem reports it in (`FR-12`).
+    ///
+    /// `serve` points the watcher at a temporary directory, and where that path traverses a symbolic
+    /// link the watcher reports events in the resolved shape while the caller's spelling keeps the
+    /// link. The site tree here sits inside the source root — the arrangement in which a missed
+    /// exclusion makes each build start the next — and reaches the filter only through a link, so the
+    /// canonical event path is the case that has to match.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_dir_reached_through_a_symlink_is_still_excluded() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("decks");
+        let site_dir = source.join("site");
+        std::fs::create_dir_all(&site_dir).expect("the site dir is creatable");
+        let link = dir.path().join("site-link");
+        std::os::unix::fs::symlink(&site_dir, &link).expect("the link is creatable");
+        let served_deck = site_dir.join("a.md");
+        write_fixture(&served_deck, "# built\n");
+        let authored = source.join("b.md");
+        write_fixture(&authored, "# b\n");
+
+        let filter = ChangeFilter::new(&WatchSpec {
+            tracked: Vec::new(),
+            source: source.clone(),
+            site_dir: Some(link.clone()),
+        });
+
+        assert!(
+            !filter.is_change(&EventKind::Create(CreateKind::File), &served_deck),
+            "a path inside the site dir is not a change, whatever spelling the event arrives in"
+        );
+        assert!(
+            !filter.is_change(&EventKind::Create(CreateKind::File), &link.join("a.md")),
+            "the same path spelled through the link is not a change either"
+        );
+        assert!(
+            filter.is_change(&EventKind::Create(CreateKind::File), &authored),
+            "a deck beside the site dir is still a change"
+        );
+    }
+
     #[test]
     fn the_filter_counts_a_tracked_path_wherever_it_lives() {
         let source = tempfile::tempdir().expect("temp dir");
@@ -1293,5 +1382,58 @@ mod tests {
         );
 
         drop(handle);
+    }
+
+    /// A batch that says the watcher lost events is a change, because they are gone (`FR-12`).
+    ///
+    /// A watch the operating system removed arrives as `Err`, a kernel queue overrun arrives as an
+    /// event flagged for a rescan that names no path at all, and neither reaches this module any
+    /// other way. The other side of the match is pinned here too, so the case cannot pass by
+    /// treating every batch as a change.
+    #[test]
+    fn a_watcher_level_error_batch_is_a_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let deck = dir.path().join("a.md");
+        write_fixture(&deck, "# a\n");
+        let filter = ChangeFilter::new(&spec(std::slice::from_ref(&deck), &deck));
+
+        assert!(
+            batch_is_a_change(
+                &Err(vec![notify::Error::generic("watch limit reached")]),
+                &filter
+            ),
+            "a watcher-level error stands for changes this module never saw"
+        );
+        assert!(
+            !batch_is_a_change(&Ok(Vec::new()), &filter),
+            "an empty batch is not a change"
+        );
+
+        let read = DebouncedEvent::new(
+            notify::Event::new(EventKind::Access(AccessKind::Any)).add_path(deck.clone()),
+            std::time::Instant::now(),
+        );
+        assert!(
+            !batch_is_a_change(&Ok(vec![read]), &filter),
+            "a batch that only reports an access is not a change"
+        );
+
+        let overflow = DebouncedEvent::new(
+            notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
+            std::time::Instant::now(),
+        );
+        assert!(
+            batch_is_a_change(&Ok(vec![overflow]), &filter),
+            "an inotify queue overrun arrives as an event flagged for a rescan, not as an error"
+        );
+
+        let written = DebouncedEvent::new(
+            notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(deck),
+            std::time::Instant::now(),
+        );
+        assert!(
+            batch_is_a_change(&Ok(vec![written]), &filter),
+            "a tracked write is a change"
+        );
     }
 }

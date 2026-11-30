@@ -154,12 +154,10 @@ impl TemplateSource {
         }
     }
 
-    /// The registered name of this template.
     fn name(&self) -> &str {
         self.name.as_ref()
     }
 
-    /// The text of this template.
     fn source(&self) -> &str {
         self.source.as_ref()
     }
@@ -223,7 +221,6 @@ impl Templates {
         self.entry(kind).name()
     }
 
-    /// The resolved source of one template.
     fn entry(&self, kind: TemplateKind) -> &TemplateSource {
         match kind {
             TemplateKind::Slide => &self.slide,
@@ -566,7 +563,7 @@ pub fn slide_context(
         "favicon",
         favicon.map_or_else(|| Value::from(()), Value::from),
     );
-    context.insert("base", Value::from_safe_string(settings.base.clone()));
+    context.insert("base", Value::from_safe_string(settings.base().to_owned()));
     context.insert("plugins", plugin_context(&config.plugins));
     context.insert(
         "revealjs_config",
@@ -1376,6 +1373,29 @@ mod tests {
         assert!(
             !page.contains("&#x2f;"),
             "a crate-composed path was escape-encoded: {page}"
+        );
+    }
+
+    #[test]
+    fn a_line_terminator_in_a_reveal_option_reaches_the_script_as_an_escape() {
+        let mut config = Config::default();
+        config
+            .revealjs
+            .insert("transition".to_owned(), json!("fade<\u{2028}>\u{2029}&"));
+        let settings = settings_for(&config, "# Deck\n");
+
+        let page = render_embedded_slide(&config, &settings, None, "# Deck\n", false);
+
+        // The options ride in the script body as JSON, where `<` could close the element and
+        // U+2028 and U+2029 are line terminators, so the guard the template applies writes each of
+        // them as an escape a JSON parser reads back as the character the author wrote.
+        assert!(
+            page.contains(r#""transition":"fade\u003c\u2028\u003e\u2029\u0026""#),
+            "{page}"
+        );
+        assert!(
+            !page.contains('\u{2028}') && !page.contains('\u{2029}'),
+            "a line terminator reached the script body raw: {page}"
         );
     }
 

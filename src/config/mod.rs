@@ -276,7 +276,6 @@ fn without_position(message: &str) -> String {
     stripped.trim_end().to_owned()
 }
 
-/// How many ASCII digits `text` opens with.
 fn count_digits(text: &str) -> usize {
     text.bytes()
         .take_while(|byte| byte.is_ascii_digit())

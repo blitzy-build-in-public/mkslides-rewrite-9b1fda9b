@@ -17,10 +17,11 @@
 //!   or through a different case where the filesystem ignores case, is still recognised: the
 //!   filesystem decides the identity of a location that exists, and the lexical fold answers the
 //!   site dir that does not exist yet, which is exactly when `fs::canonicalize` would fail.
-//! * **Symbolic links are not followed.** A symlinked directory is never descended into, so a link
-//!   cycle terminates instead of turning the walk into an unbounded one. A symlink that names a
-//!   regular `.md` file is accepted as a deck: it cannot cycle, and authors do keep a deck beside
-//!   the source it was generated from.
+//! * **No symbolic link is followed, for a directory or for a file.** A symlinked directory is never
+//!   descended into, so a link cycle terminates instead of turning the walk into an unbounded one,
+//!   and a symlinked file is never a deck: a link's target lies outside the tree the user named, and
+//!   reading it would publish any file the build user can read (AAP 0.1.1). The one path that may be
+//!   a link is a file `PATH`, which the user names explicitly — see [`single_file_deck`].
 //! * **The order is deterministic.** Decks come back sorted by a byte comparison of their
 //!   `/`-joined relative source path (NFR-7), so `B.md` precedes `a.md` (`0x42` before `0x61`) and
 //!   the index page lists decks in the same order on every run and on every platform. Nothing
@@ -201,24 +202,22 @@ fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
 }
 
-/// Whether `entry` is a file this walk treats as a deck: a regular file, or a symlink to one, whose
-/// extension is `md` in any case (FR-5).
+/// Whether `entry` is a file this walk treats as a deck: an entry that is a regular file in its own
+/// right, whose extension is `md` in any case (FR-5).
 fn is_deck_entry(entry: &DirEntry) -> bool {
     has_deck_extension(entry.path()) && is_regular_file(entry)
 }
 
-/// Whether `entry` names a regular file rather than a directory or another special file.
+/// Whether `entry` is a regular file, judged by the entry's own type and never by what it points at.
 ///
-/// `follow_links(false)` reports a symbolic link as a link instead of its target, so a link to a
-/// regular file is resolved explicitly here. A link to a directory is never descended into, which
-/// is what keeps a link cycle terminating (AAP 0.3.2), and a link that resolves to nothing is not a
-/// deck: the walk treats it as absent rather than aborting a build over a dangling link.
+/// `follow_links(false)` reports a symbolic link as a link instead of its target, so a link is not a
+/// regular file here — not even a link to one. That is the rule for the whole walk: a link's target
+/// is outside the tree the user named, and reading it would publish any file the build user can read
+/// into the site (AAP 0.1.1). Judging the entry by itself is also what makes a link cycle harmless,
+/// because nothing a link names is ever entered (AAP 0.3.2), and it needs no case for a dangling
+/// link: a link is not a deck whether or not its target exists.
 fn is_regular_file(entry: &DirEntry) -> bool {
-    let file_type = entry.file_type();
-    if file_type.is_file() {
-        return true;
-    }
-    file_type.is_symlink() && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_file())
+    entry.file_type().is_file()
 }
 
 /// Whether `path` carries the `md` extension, compared case-insensitively.
@@ -612,16 +611,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlink_to_a_deck_file_is_accepted() {
+    fn a_symlink_to_a_deck_file_is_not_discovered() {
         use std::os::unix::fs::symlink;
+
+        // A file outside the walked root, so the link to it names a target the user never gave the
+        // build: publishing it would disclose any file the build user can read (AAP 0.1.1).
+        let outside = workspace();
+        write(outside.path(), "secret.md", "# Outside the walked root");
 
         let root = workspace();
         write(root.path(), "a.md", "# A");
-        symlink("a.md", root.path().join("linked.md")).expect("symlink file");
+        symlink("a.md", root.path().join("linked.md")).expect("symlink file inside the tree");
+        symlink(
+            outside.path().join("secret.md"),
+            root.path().join("outside.md"),
+        )
+        .expect("symlink file outside the tree");
 
         let decks = discover(root.path(), &root.path().join("site")).expect("discover");
 
-        assert_eq!(pages(&decks), ["a.html", "linked.html"]);
+        // Neither link is a deck, whether it stays in the tree or leaves it: the walk judges an entry
+        // by its own type, so only the file the user actually holds there is discovered.
+        assert_eq!(pages(&decks), ["a.html"]);
+        let sources: Vec<&Path> = decks.iter().map(|deck| deck.source.as_path()).collect();
+        assert!(
+            !sources
+                .iter()
+                .any(|source| source.ends_with("linked.md") || source.ends_with("outside.md")),
+            "no discovered page may name a link: {sources:?}"
+        );
     }
 
     #[test]

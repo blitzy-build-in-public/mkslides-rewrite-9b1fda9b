@@ -264,6 +264,50 @@ mod tests {
         String::from_utf8_lossy(&file.data).into_owned()
     }
 
+    /// The target of one stylesheet reference starting at `from`, and the index a scan resumes at.
+    ///
+    /// A reference target is the argument of `url(…)` — quoted or bare — or the string an `@import`
+    /// names. Reading only the target is what keeps prose out of the scan: a licence header names its
+    /// author's site (`http://hakim.se`) without the page ever requesting it. The index returned is
+    /// past the closing quote or parenthesis, or the end of the text, so no scan reads a target twice.
+    fn reference_target(text: &str, from: usize) -> (&str, usize) {
+        let rest = &text[from..];
+        let trimmed = rest.trim_start();
+        let start = from + (rest.len() - trimmed.len());
+        match trimmed.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let body = start + quote.len_utf8();
+                match text[body..].find(quote) {
+                    Some(len) => (&text[body..body + len], body + len + 1),
+                    None => (&text[body..], text.len()),
+                }
+            }
+            _ => {
+                let end = trimmed
+                    .find(|c: char| c == ')' || c == ';' || c.is_whitespace())
+                    .map_or(text.len(), |len| start + len);
+                (&text[start..end], end)
+            }
+        }
+    }
+
+    /// Every network location a stylesheet makes the page request, in the order it names them.
+    fn remote_css_targets(css: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        for marker in ["url(", "@import"] {
+            let mut cursor = 0;
+            while let Some(offset) = css[cursor..].find(marker) {
+                let after = cursor + offset + marker.len();
+                let (target, next) = reference_target(css, after);
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    targets.push(target.to_string());
+                }
+                cursor = next.max(after);
+            }
+        }
+        targets
+    }
+
     /// Every file under `root`, recursively, sorted so assertions are order-independent.
     fn files_under(root: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -370,6 +414,48 @@ mod tests {
             assert!(
                 !file.data.is_empty(),
                 "KaTeX payload file {rel_path} is empty"
+            );
+        }
+    }
+
+    #[test]
+    fn no_embedded_stylesheet_names_a_network_location() {
+        // Both embedded trees, because a stylesheet either one ships is written into every site and
+        // loaded by the preview window or by the reader's browser. Eight of the fifteen themes arrived
+        // with a remote `@import` and are carried without one (`DR-29`), so a release that brings one
+        // back has to fail here rather than at the reader's network log.
+        let mut stylesheets: Vec<(String, String)> = Vec::new();
+        for rel_path in RevealJs::iter() {
+            if rel_path.ends_with(".css") {
+                stylesheets.push((rel_path.to_string(), revealjs_text(rel_path.as_ref())));
+            }
+        }
+        for rel_path in Katex::iter() {
+            if rel_path.ends_with(".css") {
+                let file = Katex::get(rel_path.as_ref()).expect("iterated path resolves");
+                stylesheets.push((
+                    rel_path.to_string(),
+                    String::from_utf8_lossy(&file.data).into_owned(),
+                ));
+            }
+        }
+        // One stylesheet from each tree, or the scan means nothing: `beige` is one of the eight themes
+        // that lost a remote import, and the KaTeX sheet reaches its fonts through relative `url()`s.
+        for required in ["dist/theme/beige.css", "dist/katex.min.css"] {
+            assert!(
+                stylesheets.iter().any(|(rel_path, _)| rel_path == required),
+                "{required} was not scanned, so this check proves nothing about that tree"
+            );
+        }
+
+        for (rel_path, css) in &stylesheets {
+            let targets = remote_css_targets(css);
+            assert!(
+                targets.is_empty(),
+                "embedded payload stylesheet {rel_path} names {}, which a preview window and a \
+                 browser viewing a built site would request at page load; no stylesheet the payload \
+                 ships may name a network location (NFR-3, DR-29)",
+                targets.join(", ")
             );
         }
     }

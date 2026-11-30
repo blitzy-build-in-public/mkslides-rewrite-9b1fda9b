@@ -191,7 +191,8 @@ The first slide.
 
 For a directory `PATH`, every `*.md` file beneath it is a deck, discovered recursively and sorted by its
 relative path in byte order; the extension is compared case-insensitively, hidden entries and the site dir are
-skipped, and symlinked directories are not descended into. For a file `PATH`, that file is the only deck.
+skipped, and no symbolic link is followed: a symlinked directory is not descended into and a symlinked file is
+not a deck. For a file `PATH`, that file is the only deck.
 `a/b/deck.md` becomes `a/b/deck.html`, and a deck at the root of a file `PATH` becomes `<name>.html`.
 
 `index.html` is the listing page and is reserved, so a deck whose own page would be that page — a root
@@ -279,11 +280,11 @@ levers are the `revealjs` map in the configuration or in a deck's front matter, 
 
 ## The deck's navigation controls
 
-The arrows in the corner of a deck are reveal.js's own `<button>` elements, drawn by the stylesheet this tool
-ships unchanged. The crate writes no styling for them and every vendored stylesheet is mirrored byte-identically
-to the reveal.js release, so how the controls look and how they report state is upstream's presentation rather
-than a choice made here. The deck's only keyboard-focusable control is one of them, and four things about it are
-worth knowing:
+The arrows in the corner of a deck are reveal.js's own `<button>` elements, drawn by `reveal.css` as that release
+ships it. The crate writes no styling for them, and every vendored stylesheet is mirrored into each site exactly
+as it is committed — the release's own bytes, apart from the remote `@import` lines `DR-29` records — so how the
+controls look and how they report state is upstream's presentation rather than a choice made here. The deck's
+only keyboard-focusable control is one of them, and four things about it are worth knowing:
 
 - **Focus paints nothing.** A control that holds keyboard focus matches `:focus-visible`, and its computed outline
   is still `none` with `outline-width: 0px`, there is no box-shadow, the background stays transparent, and a
@@ -305,10 +306,11 @@ worth knowing:
 
 A built site is self-contained: every file `mkslides` writes lands inside the site directory, and
 every link a generated page carries is relative to the page, so a deck renders from `file://` with
-no network and `mkslides serve` needs no network either. The claim has one exception, inherited
-from the vendored payload rather than produced by the tool: eight of the fifteen bundled theme
-stylesheets carry top-level `@import` rules for `fonts.googleapis.com`, so a deck on one of those
-themes asks the reader's browser for a network resource.
+no network and `mkslides serve` needs no network either. The claim holds without exception on this
+side: no stylesheet the payload ships asks for a network resource, and no markup `mkslides`
+generates links to one, so a deck on any bundled theme renders with nothing requested from outside
+the site directory. The only off-site request a built page can make is an absolute URL the deck's
+own Markdown carries, which the tool passes through untouched.
 
 The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` and the vendored KaTeX
 0.16.47 tree written to `<site>/revealjs/katex/`, each mirrored exactly as it is committed under
@@ -331,14 +333,16 @@ The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` a
   KaTeX alone rather than not at all.
 
 Eight of the fifteen bundled theme stylesheets — `beige`, `blood`, `league`, `moon`, `night`,
-`simple`, `sky` and `solarized` — carry eleven top-level
-`@import url(https://fonts.googleapis.com/…)` rules between them, exactly as upstream reveal.js
-5.2.1 ships them. Every vendored stylesheet is committed byte-identical to that release and
-mirrored byte-identically into each site, so the imports cannot be rewritten without breaking that
-identity. A deck using one of those eight themes therefore asks the reader's browser for Google
-Fonts; with no network the page still renders, and text falls back to the font stack the theme
-itself declares. The other seven bundled themes make no external request, and no other file in a
-built site requests a network location when the shipped plugins are used as configured. The one face
+`simple`, `sky` and `solarized` — ship eleven top-level remote `@import` rules between them upstream,
+exactly as reveal.js 5.2.1 releases them, and this tool removes those eleven lines when it vendors
+the release: the eight are carried as released apart from them, and `DR-29` is the entry that records
+it. Every theme keeps the font stack its `--r-main-font` and `--r-heading-font` declarations name, so
+a deck on one of those eight renders in the fallback those stacks name on the reader's machine —
+`sans-serif` behind Lato, Ubuntu, Open Sans and Quicksand, `Impact` behind Montserrat and News Cycle,
+and League Gothic, which the payload itself delivers, behind the four themes whose headings name it —
+rather than in the Google Fonts faces each stack leads with, which is what the imports fell back to
+offline anyway. No bundled theme therefore makes an external request, and no other file in a built
+site requests a network location when the shipped plugins are used as configured. The one face
 that is delivered from the payload instead of being left to the reader's machine is League Gothic:
 `dracula` names it in `--r-heading-font` and imports no face for it, so every deck page links the
 vendored `revealjs/dist/theme/fonts/league-gothic/league-gothic.css` beside its theme stylesheet — a
@@ -546,11 +550,12 @@ in the browser.
 
 ### Build-tool and pairing notes
 
-DR-20 records the one dependency held below its newest patch, and `notify-debouncer-full` 0.5.0
-depends on `notify ^8.0.0`, so the two move together as a single decision rather than two. The
-committed `Cargo.lock` carries the resolution that builds on the declared MSRV, and it is
-re-checked on 1.85 whenever a pin changes; a pin is never relaxed before the change is
-recorded in the register.
+DR-20 records the dependencies held below their newest patch — `notify` 8.2.1 and the transitive
+`time` 0.3.45, each because the next release of it requires Rust 1.88 — and
+`notify-debouncer-full` 0.5.0 depends on `notify ^8.0.0`, so `notify` and its debouncer move
+together as a single decision rather than two. The committed `Cargo.lock` carries the resolution
+that builds on the declared MSRV, and it is re-checked on 1.85 whenever a pin changes; a pin is
+never relaxed before the change is recorded in the register.
 
 The window pair is `wry` 0.53.5 with `tao` 0.34.8. It resolves through a single
 `raw-window-handle` 0.6 line — `raw-window-handle` 0.6.2 in the committed `Cargo.lock` — so the

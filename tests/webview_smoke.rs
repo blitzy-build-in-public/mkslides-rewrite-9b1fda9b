@@ -1,7 +1,10 @@
 //! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
 //!
-//! The eleven cases here prove **SC-3** — the window opens on the index page, follows a link into a
-//! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
+//! The twelve cases here prove **SC-1**'s browser half — `sc1_reveal_initialises` opens a window on
+//! the built reference site and finds reveal.js initialised with its slides parsed, which is the
+//! in-repo proof that a built deck renders (`AAP` 0.12.4) — and **SC-3** — the window opens on the
+//! index page, follows a link into a deck, stays on the site's own scheme when a deck links outside
+//! it, navigates, opens no listening socket, and the process exits `0` with its temporary site
 //! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
 //! within 2 s at p95 without losing the current slide, a real `serve` picks an edit up in its served
 //! site within the same budget, including one written to a deck — or to a custom template the
@@ -9,8 +12,9 @@
 //! invalid front matter shows the in-window overlay and the fix clears it, and `--no-reload` starts
 //! no watcher — plus `AAP` 0.4.9's row for a deck deleted while serving, whose window must end up on
 //! the index page, and `D-17` of `AAP` 0.4.7: a `serve` whose watcher cannot start still opens its
-//! window and exits `0`, under `--strict` too (0.4.8, `DR-19`). `AAP` 0.12.4 states each case;
-//! 0.12.8 runs this file on the Ubuntu job only:
+//! window and exits `0`, under `--strict` too (0.4.8, `DR-19`) — while a `serve --strict` whose
+//! initial build warns stops at that warning with no window opened at all (`D-6`, `AAP` 0.4.8).
+//! `AAP` 0.12.4 states each case; 0.12.8 runs this file on the Ubuntu job only:
 //! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 //!
 //! # Two mechanisms, because a window cannot be scripted from outside
@@ -213,6 +217,13 @@ const START_UP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// The quiet period the `--no-reload` case waits before it asserts nothing changed (`AAP` 0.12.4).
 const NO_RELOAD_SETTLE: Duration = Duration::from_millis(2_500);
+
+/// How long the navigation case waits before it concludes a refused navigation did not happen.
+///
+/// The interval only has to outlast the click's dispatch and the policy decision behind it, which
+/// are synchronous in the page's own event; a refusal produces nothing to poll for, since the
+/// assertion is that the document and its URL are unchanged.
+const NAVIGATION_SETTLE: Duration = Duration::from_millis(500);
 
 /// The one window the harness opens: its title, and its size in logical pixels.
 const WINDOW_TITLE: &str = "mkslides webview smoke";
@@ -520,9 +531,9 @@ fn serve_temp_dirs_in(root: &Path) -> BTreeSet<String> {
 ///
 /// [`await_serve_window`] and [`served_site_dir`] read the *host's* temp directory, where a sibling
 /// case's `serve` adds an entry of its own: without the guard that entry could satisfy the wait for
-/// this child's directory and the marker search would walk a sibling's site. The teardown case no
-/// longer shares that hazard — its child writes into a namespace of its own (`AAP` 0.12.4) — and
-/// still takes the guard so every case that starts a `serve` child does so in one order, which is
+/// this child's directory and the marker search would walk a sibling's site. The teardown case does
+/// not share that hazard — its child writes into a namespace of its own (`AAP` 0.12.4) — and still
+/// takes the guard so every case that starts a `serve` child does so in one order, which is
 /// what keeps `--test-threads=1` a convention rather than a requirement here.
 fn temp_dir_guard() -> MutexGuard<'static, ()> {
     static GUARD: Mutex<()> = Mutex::new(());
@@ -1402,6 +1413,11 @@ impl Shell {
                 let root = root.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 protocol::handle(root.as_path(), request)
             })
+            // The shipped navigation policy, so a case observes the same refusals the product makes
+            // and the window cannot leave the pages the protocol above serves (`NFR-4`, AAP 0.3.2).
+            .with_navigation_handler(|target: String| {
+                mkslides::preview::window::allows_navigation(&target)
+            })
             .with_url(url)
             .with_on_page_load_handler(move |event, _url| {
                 // Only the finished event is reported: an evaluation issued after `Committed` can
@@ -1639,6 +1655,61 @@ fn sc1_reveal_initialises() {
     assert!(
         total > 0,
         "reveal.js must find the deck's slides in the embedded Markdown, but it reports {total}"
+    );
+}
+
+/// The window stays on the surface the `mkslides` protocol serves, and an in-site link still
+/// navigates (`NFR-4`, `AAP` 0.3.2, 0.9.4).
+///
+/// A deck's Markdown can carry any link, so a `file:` target would load a document the protocol never
+/// served — the build user's own files — inside the one WebView that has the `mkslides` protocol
+/// registered. The case clicks such a link and requires the document and its URL to stay put, then
+/// clicks a link to another page of the site and requires the window to follow it: the policy
+/// refuses what would leave the site and refuses nothing else.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc3_navigation_stays_on_the_site_scheme() {
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    write(
+        &site.join("index.html"),
+        "<!DOCTYPE html>\n<html><body>\
+         <a id=\"outside\" href=\"file:///etc/passwd\">x</a>\
+         <a id=\"inside\" href=\"/inside.html\">y</a>\
+         </body></html>",
+    );
+    write(
+        &site.join("inside.html"),
+        "<!DOCTYPE html>\n<html><body>inside</body></html>",
+    );
+
+    let page = Harness::open(&site);
+    let entry = page.text("location.href");
+
+    // The refused navigation: the page the protocol served is still the one on screen.
+    page.run("document.getElementById('outside').click()");
+    thread::sleep(NAVIGATION_SETTLE);
+    assert_eq!(
+        page.text("location.href"),
+        entry,
+        "a `file:` link must not navigate the window off the site's own scheme"
+    );
+    assert_eq!(
+        page.text("String(!!document.getElementById('outside'))"),
+        "true",
+        "the refused navigation left the document that carried the link in place"
+    );
+
+    // The accepted one: a link to a page of the site still navigates the window.
+    page.run("document.getElementById('inside').click()");
+    page.wait_until(
+        "the in-site page the link names",
+        "location.pathname",
+        READY_TIMEOUT,
+        |value| value == "/inside.html",
     );
 }
 

@@ -8,21 +8,25 @@
 //!
 //! # Plan, then commit
 //!
-//! The pipeline has two halfs. The **plan** half reads and renders everything in memory: every deck
-//! page, the index page, the list of asset copies and the favicon. The **commit** half empties the
-//! site dir and writes what the plan holds. The split is what makes four requirements true at once:
+//! The pipeline has two halves. The **plan** half reads and renders everything in memory: every deck
+//! page, the index page, the list of asset copies and the favicon. The **commit** half stages that
+//! whole tree inside the site dir and then installs it: it removes every entry the new site does not
+//! have and renames each staged file onto its final path, so the site moves from one complete build
+//! to the next and a path it already serves is never truncated, missing or half-written (`PF-2`).
+//! The split is what makes four requirements true at once:
 //!
-//! * A failed rebuild leaves the last good site intact (`FR-12`), because nothing is deleted until
-//!   the whole plan has succeeded. `serve` relies on exactly this: a typo in a deck shows an overlay
-//!   over the page that still works instead of blanking the preview.
+//! * A failed rebuild leaves the last good site intact (`FR-12`), because nothing in the site dir is
+//!   replaced until the whole plan has rendered *and* staged. `serve` relies on exactly this: a typo
+//!   in a deck, a full disk or a denied write shows an overlay over the page that still works instead
+//!   of blanking the preview.
 //! * `build` and a `serve` rebuild share one code path, which is why no `clean` flag, no cache and no
 //!   incremental state exist (AAP 0.9.1).
 //! * No fault in the input reaches the site dir (`PF-2`): every fallible read, parse, merge, render,
-//!   destination collision and source-inside-the-site-dir refusal happens before the first file is
-//!   deleted, so a bad input costs the user the diagnostic and nothing else. What the split cannot
-//!   promise is the filesystem: a failure in the commit half is `D-13` — or, for an asset source that
-//!   cannot be read at commit time, an error naming that source — and may leave the site partially
-//!   written.
+//!   destination collision and source-inside-the-site-dir refusal happens before the first entry is
+//!   removed, so a bad input costs the user the diagnostic and nothing else. The commit half absorbs
+//!   the filesystem on the same terms: a failure while the plan is staged is `D-13` — or, for an
+//!   asset source that cannot be read, an error naming that source — and the previous build stays
+//!   installed, because the staged tree is never the served one.
 //! * One site-relative path has exactly one producer. The listing page (`FR-9`) and the payload
 //!   (`FR-7`) are reserved, so two decks on one page, a deck on the listing page or on a payload
 //!   file, and an asset or a favicon on a page or on the favicon are all refused before the site dir
@@ -36,9 +40,10 @@
 //!
 //! # The guard
 //!
-//! An input path that is the site dir, or inside it, is `D-14`: emptying the site dir would delete
-//! the user's own sources. `src/cli.rs` performs the same check for the command line, and it is
-//! repeated here because `src/preview` and the integration tests call [`build_site`] directly.
+//! An input path that is the site dir, or inside it, is `D-14`: the commit replaces everything the
+//! site dir holds with the new build's output, so it would delete the user's own sources. `src/cli.rs`
+//! performs the same check for the command line, and it is repeated here because `src/preview` and
+//! the integration tests call [`build_site`] directly.
 //!
 //! # Diagnostic ownership
 //!
@@ -70,6 +75,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use walkdir::WalkDir;
 
 use crate::assets;
 use crate::builder::assets_copy::{CopyError, CopyJob, FaviconTarget};
@@ -94,7 +102,8 @@ pub struct BuildOptions {
     /// The input `PATH`: a directory of decks or a single `.md` file.
     pub input: PathBuf,
 
-    /// The site dir: created if absent, emptied if present.
+    /// The site dir: created if absent, and left holding exactly this build's output when the build
+    /// succeeds.
     pub site_dir: PathBuf,
 
     /// The loaded typed config (AAP 0.4.4).
@@ -138,11 +147,12 @@ pub struct BuildOutcome {
 /// deck that cannot be read or is not UTF-8, a destination collision, a planned source inside the
 /// site dir, an asset source that became unreadable during the commit), or
 /// [`MkslidesError::EscalatedWarning`] when `diagnostics` is strict and the input produced a warning
-/// (AAP 0.4.8). No plan-phase failure touches the site dir: every read,
-/// parse, merge, render, destination collision and source-inside-the-site-dir refusal happens before
-/// it, so a bad input never reaches the site it would have replaced. The commit phase is where the
-/// writes happen, and a failure there — `D-13`, or an asset source that cannot be read at commit
-/// time, reported naming that source — may leave the site partially written.
+/// (AAP 0.4.8). No failure touches the last good site: the plan half renders every output before the
+/// site dir is opened, and the commit half stages the whole tree inside it before it prunes what the
+/// new site does not have and renames the staged files into place, so a plan-phase fault, a full disk
+/// or a denied write leaves the previous build installed (`FR-12`, `PF-2`). The commit's own failures
+/// are `D-13` — or, for an asset source that cannot be read at commit time, the generic variant
+/// naming that source.
 pub fn build_site(
     options: &BuildOptions,
     diagnostics: &mut Diagnostics,
@@ -150,7 +160,7 @@ pub fn build_site(
     let warnings_before = diagnostics.warnings_emitted();
 
     // An empty spelling names nothing: `""` joined to the current directory would silently mean
-    // "the current directory" for the input and "the current directory, emptied" for the site dir.
+    // "the current directory" for the input and "the current directory, replaced" for the site dir.
     // Both keep the rows AAP 0.4.3 fixes for them instead.
     let input = checked_input(&options.input)?;
     let site_dir = checked_site_dir(&options.site_dir)?;
@@ -176,13 +186,16 @@ pub fn build_site(
 
 /// Every output of one build, rendered in memory and waiting to be written.
 struct SitePlan {
+    /// The input root every asset reference was resolved against, kept so the commit confines each
+    /// copy to the same tree the plan confined it to (`D-11`, DR-23).
+    root: PathBuf,
     /// The deck pages and the index page, in the order they are written.
     pages: Vec<PlannedPage>,
     /// The referenced assets to copy, deduplicated by destination across all decks.
     assets: Vec<CopyJob>,
     /// The favicon to copy to the site root, when the config names one that exists.
     favicon: Option<FaviconCopy>,
-    /// The paths `serve` watches, in the order AAP 0.9.1's `R9` fixes.
+    /// The paths `serve` watches; [`watch_paths`] fixes which paths and in what order.
     watch_paths: Vec<PathBuf>,
     /// How many decks this build rendered.
     deck_count: usize,
@@ -208,10 +221,10 @@ struct FaviconCopy {
 /// Runs the plan half of the pipeline: everything except the writes.
 ///
 /// Emits `D-4`, `D-6`, `D-8`, `D-9`, `D-10`, `D-11`, `D-12` and `D-15`, refuses a plan that would
-/// give one site-relative path two producers or copy a source the commit's own emptying would delete
-/// (see the module documentation), and returns the pages, the copies and the paths to watch. A `?` on
-/// a warning under `--strict`, like a refusal, leaves the function here, before any file has been
-/// removed or written (AAP 0.9.1, `PF-2`).
+/// give one site-relative path two producers or copy a source the commit's own replacement of the
+/// site tree would delete (see the module documentation), and returns the pages, the copies and the
+/// paths to watch. A `?` on a warning under `--strict`, like a refusal, leaves the function here,
+/// before any file has been removed or replaced (AAP 0.9.1, `PF-2`).
 fn plan_site(
     options: &BuildOptions,
     input: &Path,
@@ -271,6 +284,7 @@ fn plan_site(
     let mut warned_highlight_themes: HashSet<String> = HashSet::new();
 
     let mut plan = SitePlan {
+        root: root.clone(),
         pages: Vec::with_capacity(decks.len() + 1),
         assets: Vec::new(),
         favicon: favicon_copy,
@@ -369,16 +383,17 @@ fn plan_site(
                 )));
             }
             // A source inside the site dir is gone by the time the copy runs, because the commit
-            // empties the site dir before it writes (the reason D-14 keeps its stronger refusal,
-            // AAP 0.4.8): the tool would delete the very file it is about to read. No row of AAP
-            // 0.4.7 covers a source in the site dir, so the plan refuses it as the generic variant,
-            // naming the source, the deck that referenced it and the site dir (`NFR-8`). This runs
-            // before the payload skip below, so a source that is both inside the site dir and on a
-            // payload path is refused rather than warned about.
+            // replaces the site dir's contents with the new build's output (the reason D-14 keeps its
+            // stronger refusal, AAP 0.4.8): the tool would delete the very file it is about to read
+            // unless the build happens to write that same path, and then that output would be what
+            // got copied. No row of AAP 0.4.7 covers a source in the site dir, so the plan refuses it
+            // as the generic variant, naming the source, the deck that referenced it and the site dir
+            // (`NFR-8`). This runs before the payload skip below, so a source that is both inside the
+            // site dir and on a payload path is refused rather than warned about.
             if inside_site_dir(site_dir, &job.source) {
                 return Err(collision(format!(
-                    "asset '{}' referenced from {} is inside the site dir {}, which the build \
-                     empties; move it outside the site dir",
+                    "asset '{}' referenced from {} is inside the site dir {}, whose contents the \
+                     build replaces; move it outside the site dir",
                     job.source.display(),
                     display_deck.display(),
                     options.site_dir.display()
@@ -434,19 +449,19 @@ fn plan_site(
                 favicon.file_name
             )));
         }
-        // The commit empties the site dir before it copies the favicon, so a favicon configured
-        // inside it is deleted before it can be read — the same condition the asset check above
-        // refuses, and for the same reason (AAP 0.4.8). A favicon is named by the config file
-        // rather than by a deck, so the config file is what the diagnostic names, and the resolved
-        // path stands in for it when the config came from the defaults alone (`NFR-8`).
+        // The commit replaces the site dir's contents, so a favicon configured inside it is deleted
+        // before it can be read — the same condition the asset check above refuses, and for the same
+        // reason (AAP 0.4.8). A favicon is named by the config file rather than by a deck, so the
+        // config file is what the diagnostic names, and the resolved path stands in for it when the
+        // config came from the defaults alone (`NFR-8`).
         if inside_site_dir(site_dir, &favicon.source) {
             let named = match &options.config_file {
                 Some(config_file) => format!(" named in {}", config_file.display()),
                 None => String::new(),
             };
             return Err(collision(format!(
-                "favicon {}{named} is inside the site dir {}, which the build empties; move it \
-                 outside the site dir",
+                "favicon {}{named} is inside the site dir {}, whose contents the build replaces; \
+                 move it outside the site dir",
                 favicon.source.display(),
                 options.site_dir.display()
             )));
@@ -621,8 +636,9 @@ fn payload_destinations(live: bool) -> HashSet<String> {
 /// The refusal a plan condition raises.
 ///
 /// No row of AAP 0.4.7 covers two producers of one site-relative path, nor a planned source that
-/// the commit's own emptying would delete, so neither condition carries a D-number and both are
-/// reported as the generic variant, whose message names the paths the user has to change (`NFR-8`).
+/// the commit's own replacement of the site tree would delete, so neither condition carries a
+/// D-number and both are reported as the generic variant, whose message names the paths the user has
+/// to change (`NFR-8`).
 fn collision(message: String) -> MkslidesError {
     MkslidesError::Other(anyhow::Error::msg(message))
 }
@@ -631,26 +647,32 @@ fn collision(message: String) -> MkslidesError {
 ///
 /// [`is_inside_dir`](discover::is_inside_dir) compares both sides in `resolved_location`'s shape, so
 /// the three places that ask this question — the `D-14` guard above, and the two plan refusals for an
-/// asset source and a favicon the commit's emptying would delete — agree with each other and with the
-/// walk's site-dir skip. A source that reaches the site dir through a symlink, or through a
+/// asset source and a favicon the commit's replacement would delete — agree with each other and with
+/// the walk's site-dir skip. A source that reaches the site dir through a symlink, or through a
 /// case-differing spelling of it on a filesystem that ignores case, is therefore refused rather than
 /// deleted before it can be read, and a sibling whose name merely starts the same — `slides/site-2`
 /// beside `slides/site` — is still recognised as the sibling it is.
 ///
-/// The rule is `D-14`'s, which AAP 0.4.8 keeps because the commit empties the site dir: whatever is
-/// inside it at that moment is gone.
+/// The rule is `D-14`'s, which AAP 0.4.8 keeps because the commit replaces the site dir's contents:
+/// whatever the site dir holds and the new build does not write is gone.
 fn inside_site_dir(site_dir: &Path, path: &Path) -> bool {
     discover::is_inside_dir(site_dir, path)
 }
 
-/// Runs the commit half: empties the site dir and writes the plan.
+/// Runs the commit half: stages the whole plan inside the site dir, then installs the staged tree.
 ///
-/// A failure here names what the user must change (`NFR-8`). Creating the root, emptying it,
-/// writing a page, copying the favicon and mirroring the embedded payload all write inside one
-/// directory the tool owns, so those are `D-13` `error: site dir not writable: <dir>`, naming the
-/// site dir as the user spelled it. Copying an asset is the one step with two sides: a destination
-/// the site dir refuses is still `D-13`, while a source that cannot be read is reported naming the
-/// asset, because that file — not the site dir — is what the user has to fix.
+/// A failure here names what the user must change (`NFR-8`). Creating the site dir, staging the plan
+/// inside it, pruning it and renaming the staged files all write inside one directory the tool owns,
+/// so those are `D-13` `error: site dir not writable: <dir>`, naming the site dir as the user spelled
+/// it. Copying an asset is the one step with two sides: a destination the site dir refuses is still
+/// `D-13`, while a source that cannot be read is reported naming the asset, because that file — not
+/// the site dir — is what the user has to fix.
+///
+/// Nothing the site dir already serves is touched until the whole plan has been written into
+/// [`BuildStaging`]'s tree, so every failure up to that point — a full disk, a denied write, an asset
+/// source that has gone away — leaves the previous build installed and served (`FR-12`, `PF-2`). The
+/// site dir itself is never removed and re-created, which is what keeps its mode and its permissions
+/// the caller's across a `serve` rebuild and across a `-d` directory its owner narrowed.
 fn commit_site(
     options: &BuildOptions,
     site_dir: &Path,
@@ -658,21 +680,23 @@ fn commit_site(
 ) -> Result<(), MkslidesError> {
     let display = options.site_dir.as_path();
 
-    empty_site_dir(site_dir, display)?;
-    write_pages(site_dir, display, &plan.pages)?;
-    copy_assets(site_dir, display, &plan.assets)?;
+    create_site_dir(site_dir, display)?;
+    let staging = BuildStaging::create(site_dir, display)?;
+    write_pages(staging.root(), display, &plan.pages)?;
+    copy_assets(&plan.root, staging.root(), display, &plan.assets)?;
     if let Some(favicon) = &plan.favicon {
-        copy_favicon(site_dir, display, favicon)?;
+        copy_favicon(staging.root(), display, favicon)?;
     }
 
     // The payload is written unconditionally, whatever the config says: every page links
     // `revealjs/dist/*`, so a site without it is broken (FR-7, AAP 0.4.6).
-    assets::write_payload(site_dir).map_err(|_: anyhow::Error| not_writable(display))?;
+    assets::write_payload(staging.root()).map_err(|_: anyhow::Error| not_writable(display))?;
     if options.live {
-        assets::write_live_client(site_dir).map_err(|_: anyhow::Error| not_writable(display))?;
+        assets::write_live_client(staging.root())
+            .map_err(|_: anyhow::Error| not_writable(display))?;
     }
 
-    Ok(())
+    staging.install(site_dir, display)
 }
 
 /// Resolves the configured favicon once, before any page is rendered.
@@ -733,8 +757,9 @@ fn resolve_favicon(
     }
 }
 
-/// The paths `serve` watches, in the order AAP 0.9.1's `R9` fixes: the deck sources, the config
-/// file, the referenced assets, then the user templates — absolute and deduplicated.
+/// The paths `serve` watches, in the order `FR-12` and AAP 0.9.2's `BuildOutcome` row fix: the deck
+/// sources, the config file, the referenced assets, then the user templates — absolute and
+/// deduplicated.
 ///
 /// A path missing from this list is a file the preview never notices changing; a path on it that the
 /// build does not read would make `serve` rebuild in a loop, which is why nothing else — the site
@@ -804,47 +829,218 @@ fn read_deck(path: &Path, display: &Path) -> Result<String, MkslidesError> {
     })
 }
 
-/// Empties `site_dir` and creates it again, or reports `D-13`.
+/// Creates the site dir when it is absent, or reports `D-13` when the path cannot be a directory.
 ///
-/// The one place the pipeline deletes anything, and it sits after every fallible plan step so that a
-/// build which cannot succeed never destroys the site it would have replaced (FR-12, PF-2).
+/// A path that exists and is not a directory is refused rather than replaced, a symlink to one
+/// included: the site dir is the caller's, and the build rewrites its contents rather than the
+/// directory itself, so the mode and the ownership it was given survive every build and every
+/// rebuild (`FR-12`, `PF-2`).
 ///
-/// The directory that is created again carries the mode of the one it replaced, because the site
-/// dir is the caller's and its permissions are not the build's to change. `serve` builds into a
-/// temporary tree created owner-only, since that tree holds the author's own deck sources and must
-/// stay reachable only by the user running `serve` for as long as it exists (`FR-2`), and this step
-/// runs on the initial build and on every rebuild after it — a mode it widened here would stay
-/// widened for the rest of the preview. A `-d` site dir is the same question in another voice: a
-/// directory its owner narrowed to `0o700`, or gave a set-group bit, keeps it after a build. The
-/// default `0o777` before the umask that `create_dir_all` applies would widen all of them to
-/// `0o755`. The mode is restored before any page is written, so nothing the build emits ever sits
-/// in a tree another account can reach.
-fn empty_site_dir(site_dir: &Path, display: &Path) -> Result<(), MkslidesError> {
-    let replaced_permissions = match fs::metadata(site_dir) {
-        Ok(metadata) if metadata.is_dir() => {
-            let permissions = metadata.permissions();
-            fs::remove_dir_all(site_dir).map_err(|_| not_writable(display))?;
-            Some(permissions)
+/// The directory that is created carries the mode `create_dir_all` gives it. One that already exists
+/// keeps the mode it has, because the site dir is the caller's and its permissions are not the
+/// build's to change: `serve` builds into a temporary tree created owner-only, since that tree holds
+/// the author's own deck sources and must stay reachable only by the user running `serve` for as long
+/// as it exists (`FR-2`), and this step runs on the initial build and on every rebuild after it — a
+/// mode it widened here would stay widened for the rest of the preview. A `-d` site dir is the same
+/// question in another voice: a directory its owner narrowed to `0o700`, or gave a set-group bit,
+/// keeps it after a build.
+fn create_site_dir(site_dir: &Path, display: &Path) -> Result<(), MkslidesError> {
+    match fs::symlink_metadata(site_dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(not_writable(display)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(site_dir).map_err(|_| not_writable(display))
         }
-        Ok(_) => return Err(not_writable(display)),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(_) => return Err(not_writable(display)),
-    };
-    fs::create_dir_all(site_dir).map_err(|_| not_writable(display))?;
-    if let Some(permissions) = replaced_permissions {
-        fs::set_permissions(site_dir, permissions).map_err(|_| not_writable(display))?;
+        Err(_) => Err(not_writable(display)),
     }
+}
+
+/// The prefix every staging directory's name starts with.
+const STAGING_PREFIX: &str = ".mkslides-staging-";
+
+/// The process-wide counter a staging directory's name takes its sequence number from.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The build-owned staging tree inside the site dir, and its removal on the way out.
+///
+/// Every file the commit writes lands here first, so the site dir keeps serving the previous build
+/// while the new one is written and the install step can replace a file with one `rename` instead of
+/// truncating it in place (`FR-12`, `PF-2`). The tree sits inside the site dir rather than beside it
+/// so that every rename stays on one filesystem, and so that neither the site dir's parent nor its
+/// permissions have to be relied on.
+struct BuildStaging {
+    /// The staging directory itself: `<site>/.mkslides-staging-<pid>-<seq>`.
+    root: PathBuf,
+}
+
+impl BuildStaging {
+    /// Reserves an empty staging directory inside `site_dir`, or reports `D-13`.
+    ///
+    /// The name carries the process id and a number from [`STAGING_SEQ`], which is what keeps two
+    /// builds in one process from sharing a tree; a name that is taken anyway — a directory a run
+    /// with this process id left behind — is retried with the next number.
+    fn create(site_dir: &Path, display: &Path) -> Result<Self, MkslidesError> {
+        let name = loop {
+            let sequence = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{STAGING_PREFIX}{}-{sequence}", std::process::id());
+            match fs::create_dir(site_dir.join(&name)) {
+                Ok(()) => break name,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(not_writable(display)),
+            }
+        };
+        Ok(Self {
+            root: site_dir.join(name),
+        })
+    }
+
+    /// The directory the plan is written into.
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Installs the staged tree into `site_dir`: prunes what the new site does not write, creates the
+    /// staged directories, then renames every staged file onto its final path.
+    ///
+    /// The order is what makes the replacement observable only as whole builds, which is what the
+    /// preview's protocol handler reads the same tree for (`FR-12`): creating a directory is
+    /// idempotent, the prune removes only paths the new site does not write, and `rename` replaces a
+    /// file in one step, so a reader of a path both builds carry sees either the previous file or the
+    /// new one, never a missing, truncated or half-written one. Files are renamed rather than copied,
+    /// so the install costs no second pass over the payload (`NFR-1`), and both lists are sorted so
+    /// the sequence does not depend on the filesystem's iteration order (`NFR-7`). The staging
+    /// directory itself goes last, in the [`Drop`] that runs when the commit returns.
+    ///
+    /// A walk, a removal, a directory or a rename the site dir refuses is `D-13` (`NFR-8`). Every
+    /// path this step has not reached still holds the previous build's file, so a failure part-way
+    /// leaves the site readable rather than empty.
+    fn install(&self, site_dir: &Path, display: &Path) -> Result<(), MkslidesError> {
+        let (directories, files) = self.staged_entries(display)?;
+        prune_site_dir(site_dir, &self.root, &directories, &files, display)?;
+        for relative in &directories {
+            fs::create_dir_all(site_dir.join(relative)).map_err(|_| not_writable(display))?;
+        }
+        for relative in &files {
+            fs::rename(self.root.join(relative), site_dir.join(relative))
+                .map_err(|_| not_writable(display))?;
+        }
+        Ok(())
+    }
+
+    /// The staged tree's relative directory paths and relative file paths, each sorted (`NFR-7`).
+    ///
+    /// Links are not followed, and anything that is not a directory is collected with the files: the
+    /// build stages only the entries it wrote, so an entry that is not a directory is one to rename
+    /// rather than one to enter.
+    fn staged_entries(
+        &self,
+        display: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), MkslidesError> {
+        let mut directories: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in WalkDir::new(&self.root).min_depth(1).follow_links(false) {
+            let entry = entry.map_err(|_| not_writable(display))?;
+            let relative = entry
+                .path()
+                .strip_prefix(&self.root)
+                .map_err(|_| not_writable(display))?;
+            if entry.file_type().is_dir() {
+                directories.push(relative.to_path_buf());
+            } else {
+                files.push(relative.to_path_buf());
+            }
+        }
+        directories.sort();
+        files.sort();
+        Ok((directories, files))
+    }
+}
+
+impl Drop for BuildStaging {
+    /// Removes the staging tree best-effort, so a commit that failed leaves no staging entry behind.
+    ///
+    /// After a successful install the tree holds nothing but the directories the renames emptied, so
+    /// removing it is the commit's last step. `Drop` cannot report a failure, and it does not need
+    /// to: a staging directory that survives — because the process was killed between the install and
+    /// this drop, or because the filesystem refused the removal — is an entry the new site does not
+    /// write, so the next build's prune removes it.
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Removes every entry of `site_dir` the new site does not write, skipping the staging tree.
+///
+/// This is the step that keeps the site dir holding exactly one build's output, which is the `-d`
+/// contract of `AAP` 0.4.1: a page whose deck was deleted, a payload file another release shipped and
+/// a directory no page sits in any more are all gone once it has run. The staging tree is skipped by
+/// path, because the files inside it are the ones this build installs; a staging directory another
+/// run left behind is walked and removed like any other entry, which is what cleans up after a build
+/// that was killed.
+///
+/// Files and symbolic links go first, then the directories deepest first, so a directory is removed
+/// only once everything inside it is gone. Both lists are sorted, so the order the entries are removed
+/// in does not depend on the filesystem (`NFR-7`). A walk or a removal the site dir refuses is `D-13`
+/// (`NFR-8`).
+fn prune_site_dir(
+    site_dir: &Path,
+    staging: &Path,
+    directories: &[PathBuf],
+    files: &[PathBuf],
+    display: &Path,
+) -> Result<(), MkslidesError> {
+    let staged_directories: HashSet<&Path> = directories.iter().map(PathBuf::as_path).collect();
+    let staged_files: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+
+    let mut stale_files: Vec<PathBuf> = Vec::new();
+    let mut stale_directories: Vec<PathBuf> = Vec::new();
+    let walk = WalkDir::new(site_dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| entry.path() != staging);
+    for entry in walk {
+        let entry = entry.map_err(|_| not_writable(display))?;
+        let relative = entry
+            .path()
+            .strip_prefix(site_dir)
+            .map_err(|_| not_writable(display))?;
+        if entry.file_type().is_dir() {
+            if !staged_directories.contains(relative) {
+                stale_directories.push(relative.to_path_buf());
+            }
+        } else if !staged_files.contains(relative) {
+            // A symbolic link is collected here rather than with the directories, because the walk
+            // does not follow links: it is removed as the entry it is, never as the path it names.
+            stale_files.push(relative.to_path_buf());
+        }
+    }
+
+    stale_files.sort();
+    for relative in &stale_files {
+        fs::remove_file(site_dir.join(relative)).map_err(|_| not_writable(display))?;
+    }
+
+    // Deepest first, so a directory is empty by the time it is removed; the path breaks a tie between
+    // two directories at the same depth so the order is the same on every platform (`NFR-7`).
+    stale_directories.sort_by(|left, right| {
+        right
+            .components()
+            .count()
+            .cmp(&left.components().count())
+            .then_with(|| right.cmp(left))
+    });
+    for relative in &stale_directories {
+        fs::remove_dir(site_dir.join(relative)).map_err(|_| not_writable(display))?;
+    }
+
     Ok(())
 }
 
-/// Writes the planned pages, creating the directories they sit in.
-fn write_pages(
-    site_dir: &Path,
-    display: &Path,
-    pages: &[PlannedPage],
-) -> Result<(), MkslidesError> {
+/// Writes the planned pages into the staging tree, creating the directories they sit in.
+fn write_pages(stage: &Path, display: &Path, pages: &[PlannedPage]) -> Result<(), MkslidesError> {
     for page in pages {
-        let destination = site_dir.join(&page.dest_rel);
+        let destination = stage.join(&page.dest_rel);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|_| not_writable(display))?;
         }
@@ -853,16 +1049,25 @@ fn write_pages(
     Ok(())
 }
 
-/// Copies every referenced asset to its site-relative destination.
+/// Copies every referenced asset to its site-relative destination in the staging tree.
+///
+/// Every copy is confined to `root`, the input root the plan resolved its references against, and
+/// confined again at the moment of the copy, so a source that leaves the tree between the plan and
+/// the commit is refused rather than published (`D-11`, DR-23).
 ///
 /// The two sides of a copy are reported differently, because only one of them is the site dir's
-/// failure (`NFR-8`): a destination that the site dir will not take is `D-13`
-/// `error: site dir not writable: <dir>` naming the directory as the user spelled it, while a
-/// source that cannot be read is [`MkslidesError::Other`] naming the asset — a condition AAP 0.4.7
-/// has no row for, reported the way [`read_deck`] reports an unreadable deck.
-fn copy_assets(site_dir: &Path, display: &Path, jobs: &[CopyJob]) -> Result<(), MkslidesError> {
+/// failure (`NFR-8`): a destination the staging tree — and so the site dir it lives in — will not
+/// take is `D-13` `error: site dir not writable: <dir>` naming the directory as the user spelled it,
+/// while a source that cannot be read is [`MkslidesError::Other`] naming the asset — a condition AAP
+/// 0.4.7 has no row for, reported the way [`read_deck`] reports an unreadable deck.
+fn copy_assets(
+    root: &Path,
+    stage: &Path,
+    display: &Path,
+    jobs: &[CopyJob],
+) -> Result<(), MkslidesError> {
     for job in jobs {
-        assets_copy::copy(job, site_dir).map_err(|error| match error {
+        assets_copy::copy(job, root, stage).map_err(|error| match error {
             CopyError::Destination { .. } => not_writable(display),
             // The cause this arm attaches is what tells the user whether the file is gone, is a
             // directory, or is denied to them, and it is what `Other`'s `Display` prints after the
@@ -876,18 +1081,14 @@ fn copy_assets(site_dir: &Path, display: &Path, jobs: &[CopyJob]) -> Result<(), 
     Ok(())
 }
 
-/// Copies the favicon to the root of the site, where both templates link it from.
-fn copy_favicon(
-    site_dir: &Path,
-    display: &Path,
-    favicon: &FaviconCopy,
-) -> Result<(), MkslidesError> {
-    fs::copy(&favicon.source, site_dir.join(&favicon.file_name))
+/// Copies the favicon to the root of the staging tree, where both templates link it from.
+fn copy_favicon(stage: &Path, display: &Path, favicon: &FaviconCopy) -> Result<(), MkslidesError> {
+    fs::copy(&favicon.source, stage.join(&favicon.file_name))
         .map(|_| ())
         .map_err(|_| not_writable(display))
 }
 
-/// The `D-13` diagnostic for a site dir that cannot be emptied or written.
+/// The `D-13` diagnostic for a site dir that cannot be created, pruned or written.
 fn not_writable(display: &Path) -> MkslidesError {
     MkslidesError::SiteDirNotWritable {
         dir: display.to_path_buf(),
@@ -907,7 +1108,7 @@ fn checked_input(input: &Path) -> Result<PathBuf, MkslidesError> {
 /// The site dir as an absolute path, or `D-13` when the user spelled it empty (AAP 0.4.3).
 ///
 /// Checked before the path is made absolute: `""` joined to the current directory would name the
-/// current directory, and emptying that is the last thing a mistyped `-d ''` should do.
+/// current directory, and rewriting that is the last thing a mistyped `-d ''` should do.
 fn checked_site_dir(site_dir: &Path) -> Result<PathBuf, MkslidesError> {
     if site_dir.as_os_str().is_empty() {
         return Err(not_writable(site_dir));
@@ -1170,6 +1371,247 @@ mod tests {
         assert!(page.contains("Deck A fixed"), "{page}");
     }
 
+    /// Every file under `dir`, by relative path, with its bytes: the site on disk, as a test can
+    /// compare it byte for byte.
+    fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for entry in WalkDir::new(dir).min_depth(1) {
+            let entry = entry.expect("walk the fixture directory");
+            if entry.file_type().is_file() {
+                let relative = entry
+                    .path()
+                    .strip_prefix(dir)
+                    .expect("a path under the directory")
+                    .to_path_buf();
+                files.push((
+                    relative,
+                    fs::read(entry.path()).expect("read the fixture file"),
+                ));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The names of the entries directly under `dir`, sorted.
+    fn names_under(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read the fixture directory")
+            .map(|entry| {
+                entry
+                    .expect("a directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A commit whose staging fails leaves the last good site byte for byte as it was, and no staging
+    /// entry behind (`FR-12`, `PF-2`).
+    ///
+    /// The asset source does not exist, which is what a file moved away between the plan and the
+    /// commit looks like: the plan has already succeeded, so this is a failure only the commit half
+    /// meets — the class of failure that used to find the site dir already emptied.
+    #[test]
+    fn a_commit_that_fails_while_staging_keeps_the_last_good_site() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+
+        let configured = options(&input, &site);
+        build_site(&configured, &mut Diagnostics::new(false)).expect("the first build");
+        let before = files_under(&site);
+        assert!(!before.is_empty(), "the first build wrote a site");
+
+        let plan = SitePlan {
+            // The workspace, so the asset job below is inside the plan's root: this test is about a
+            // source that is gone by the time the copy runs, not about one that left the tree.
+            root: workspace.path().to_path_buf(),
+            pages: vec![PlannedPage {
+                dest_rel: PathBuf::from(INDEX_PAGE),
+                contents: "<html>the build that never lands</html>".to_string(),
+            }],
+            assets: vec![CopyJob {
+                source: workspace.path().join("img/gone.png"),
+                dest_rel: PathBuf::from("img/gone.png"),
+            }],
+            favicon: None,
+            watch_paths: Vec::new(),
+            deck_count: 0,
+        };
+
+        let error = commit_site(&configured, &site, &plan)
+            .expect_err("an asset source that is not there fails the commit");
+
+        assert!(
+            matches!(error, MkslidesError::Other(_)),
+            "an unreadable source has no AAP 0.4.7 row and is the generic variant: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("gone.png"),
+            "NFR-8: the diagnostic names the file the user must fix: {error}"
+        );
+        // Compared piecewise rather than as one value: a failure has to name the file that changed
+        // instead of printing the payload's fonts.
+        let after = files_under(&site);
+        assert_eq!(
+            after
+                .iter()
+                .map(|(relative, _)| relative)
+                .collect::<Vec<&PathBuf>>(),
+            before
+                .iter()
+                .map(|(relative, _)| relative)
+                .collect::<Vec<&PathBuf>>(),
+            "a commit that failed while staging leaves the last good site's files in place"
+        );
+        for (relative, contents) in &before {
+            let unchanged = after
+                .iter()
+                .find(|(path, _)| path == relative)
+                .is_some_and(|(_, bytes)| bytes == contents);
+            assert!(
+                unchanged,
+                "a commit that failed while staging changed {}",
+                relative.display()
+            );
+        }
+        assert!(
+            !names_under(&site)
+                .iter()
+                .any(|name| name.starts_with(STAGING_PREFIX)),
+            "the failed commit removed its staging tree: {:?}",
+            names_under(&site)
+        );
+    }
+
+    /// A reader of the site dir sees one complete build or the next, never a missing or truncated
+    /// page, while that same dir is being rebuilt (`FR-12`, `PF-2`).
+    ///
+    /// The reader stands where the preview does: `src/preview/protocol.rs` reads the site tree from
+    /// the WebView's thread on every request and answers an IO error with its 404 body, so a commit
+    /// that emptied the tree first or wrote a page in place would hand that request the 404 or a
+    /// prefix of the new page.
+    #[test]
+    fn a_rebuild_never_serves_a_missing_or_partial_file() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        write(&input.join("a.md"), "# Deck A\n");
+
+        // Two builds whose listing page differs, so a reader can tell which one it was handed.
+        let mut first = options(&input, &site);
+        first.config.index.title = "First build".to_string();
+        let mut second = options(&input, &site);
+        second.config.index.title = "Second build".to_string();
+
+        build_site(&first, &mut Diagnostics::new(false)).expect("the first build");
+        let first_page = fs::read(site.join(INDEX_PAGE)).expect("read the first listing page");
+        build_site(&second, &mut Diagnostics::new(false)).expect("the second build");
+        let second_page = fs::read(site.join(INDEX_PAGE)).expect("read the second listing page");
+        assert_ne!(
+            first_page, second_page,
+            "the two builds differ on the page read"
+        );
+        let expected = [first_page, second_page];
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let reader = {
+            let site = site.clone();
+            let stop = Arc::clone(&stop);
+            let failure = Arc::clone(&failure);
+            let expected = expected.clone();
+            std::thread::spawn(move || {
+                let mut seen = [0usize; 2];
+                while !stop.load(Ordering::Relaxed) {
+                    let body = match fs::read(site.join(INDEX_PAGE)) {
+                        Ok(body) => body,
+                        Err(error) => {
+                            *failure.lock().expect("the failure slot") =
+                                Some(format!("the listing page could not be read: {error}"));
+                            return seen;
+                        }
+                    };
+                    match expected.iter().position(|page| page == &body) {
+                        Some(index) => seen[index] += 1,
+                        None => {
+                            *failure.lock().expect("the failure slot") = Some(format!(
+                                "a reader was handed {} bytes of neither build's listing page",
+                                body.len()
+                            ));
+                            return seen;
+                        }
+                    }
+                }
+                seen
+            })
+        };
+
+        for _ in 0..10 {
+            build_site(&first, &mut Diagnostics::new(false)).expect("a rebuild succeeds");
+            build_site(&second, &mut Diagnostics::new(false)).expect("a rebuild succeeds");
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let seen = reader.join().expect("the reader thread to finish");
+        let failure = failure.lock().expect("the failure slot");
+        assert!(
+            failure.is_none(),
+            "a reader saw the site mid-commit: {failure:?}"
+        );
+        assert!(
+            seen.iter().all(|count| *count > 0),
+            "the reader read across a rebuild, so it saw both builds' page: {seen:?}"
+        );
+    }
+
+    /// A rebuild removes every entry the new build does not write, so the site dir holds exactly one
+    /// build's output whatever an earlier one left in it (`AAP` 0.4.1, `FR-12`).
+    ///
+    /// The staging directory is one of those entries: it is planted under the name a killed build
+    /// would leave, and the next build's prune has to take it with the rest.
+    #[test]
+    fn a_rebuild_removes_entries_the_build_does_not_write() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+
+        let configured = options(&input, &site);
+        build_site(&configured, &mut Diagnostics::new(false)).expect("the first build");
+        write(&site.join("stale.html"), "# Stale\n");
+        write(&site.join("stale-dir/keep.txt"), "an older build's asset");
+        write(
+            &site.join(format!("{STAGING_PREFIX}dead-0/file")),
+            "what a killed build left behind",
+        );
+
+        build_site(&configured, &mut Diagnostics::new(false)).expect("the rebuild succeeds");
+
+        for gone in ["stale.html", "stale-dir", "stale-dir/keep.txt"] {
+            assert!(!site.join(gone).exists(), "{gone} survived the rebuild");
+        }
+        assert!(
+            !names_under(&site)
+                .iter()
+                .any(|name| name.starts_with(STAGING_PREFIX)),
+            "the killed build's staging tree is pruned: {:?}",
+            names_under(&site)
+        );
+        assert!(
+            site.join("index.html").is_file() && site.join("a.html").is_file(),
+            "the new build landed in the same directory"
+        );
+    }
+
     #[test]
     fn a_site_dir_that_contains_the_input_is_refused() {
         let workspace = workspace();
@@ -1220,10 +1662,10 @@ mod tests {
         let site = workspace.path().join("alias");
         symlink(&input, &site).expect("a symlink to the deck directory");
 
-        // The two spellings name one directory, so emptying the site dir would delete the decks the
-        // build just discovered: the guard has to see through the link (`D-14`, AAP 0.4.8).
+        // The two spellings name one directory, so replacing the site dir's contents would delete the
+        // decks the build just discovered: the guard has to see through the link (`D-14`, AAP 0.4.8).
         let refusal = build_site(&options(&input, &site), &mut Diagnostics::new(false))
-            .expect_err("a site dir that is the input would be emptied");
+            .expect_err("a site dir that is the input would be rewritten");
         assert!(
             matches!(refusal, MkslidesError::InputInsideSiteDir { .. }),
             "{refusal}"
@@ -1243,11 +1685,11 @@ mod tests {
     }
 
     #[test]
-    fn a_planned_source_inside_the_site_dir_is_refused_before_the_site_is_emptied() {
-        // Both files the plan copies can live inside the site dir, and the commit empties that dir
-        // before it copies either. The plan refuses them while the last good build is still there,
-        // naming the source, the file that named it and the site dir (NFR-8, and D-14's reason for
-        // refusing rather than deleting, AAP 0.4.8).
+    fn a_planned_source_inside_the_site_dir_is_refused_before_the_site_is_replaced() {
+        // Both files the plan copies can live inside the site dir, and the commit replaces that dir's
+        // contents before it copies either. The plan refuses them while the last good build is still
+        // there, naming the source, the file that named it and the site dir (NFR-8, and D-14's reason
+        // for refusing rather than deleting, AAP 0.4.8).
         type Setup = fn(&Path) -> (BuildOptions, PathBuf, Option<PathBuf>);
         let cases: [(&str, Setup, &str); 2] = [
             (
@@ -1293,7 +1735,7 @@ mod tests {
             let index_before = fs::read(site.join("index.html")).expect("read the first build");
 
             let error = build_site(&configured, &mut Diagnostics::new(false))
-                .expect_err("a source the emptying would delete cannot be copied");
+                .expect_err("a source the replacement would delete cannot be copied");
 
             assert!(
                 matches!(error, MkslidesError::Other(_)),
@@ -1307,7 +1749,7 @@ mod tests {
             );
             assert!(
                 text.contains(&site.display().to_string()),
-                "{name}: the site dir that would empty it is named: {text}"
+                "{name}: the site dir whose contents it would replace is named: {text}"
             );
             assert!(
                 text.contains("is inside the site dir") && text.contains("it outside the site dir"),
@@ -1334,7 +1776,7 @@ mod tests {
     #[test]
     fn an_asset_beside_the_site_dir_is_copied_rather_than_refused() {
         // The containment test compares path components, so a directory whose name merely starts
-        // with the site dir's own is beside it, not inside it, and its files survive the emptying.
+        // with the site dir's own is beside it, not inside it, and its files are never pruned.
         let workspace = workspace();
         let input = workspace.path().join("slides");
         let site = input.join("site");
@@ -1374,7 +1816,7 @@ mod tests {
         );
         assert!(
             !site.join("stale.md").exists(),
-            "the site dir is emptied before the pages are written"
+            "the rebuild removes the entries the new build does not write"
         );
     }
 
@@ -1435,13 +1877,14 @@ mod tests {
     fn an_unreadable_asset_source_is_not_reported_as_a_site_dir_failure() {
         let workspace = workspace();
         let site = workspace.path().join("site");
-        let source = workspace.path().join("slides/img/gone.png");
+        let root = workspace.path().join("slides");
+        let source = root.join("img/gone.png");
         let jobs = [CopyJob {
             source: source.clone(),
             dest_rel: PathBuf::from("img/gone.png"),
         }];
 
-        let error = copy_assets(&site, &site, &jobs)
+        let error = copy_assets(&root, &site, &site, &jobs)
             .expect_err("a source that is not there cannot be copied");
 
         assert!(
