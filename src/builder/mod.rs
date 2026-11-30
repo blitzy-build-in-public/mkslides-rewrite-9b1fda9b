@@ -822,16 +822,13 @@ fn copy_assets(site_dir: &Path, display: &Path, jobs: &[CopyJob]) -> Result<(), 
     for job in jobs {
         assets_copy::copy(job, site_dir).map_err(|error| match error {
             CopyError::Destination { .. } => not_writable(display),
-            // The reader's own detail is what tells the user whether the file is gone, a directory,
-            // or unreadable by them, so it rides in the message rather than only in the error chain
-            // that `Display` does not print.
-            CopyError::Source { source, error } => {
-                let detail = error.to_string();
-                MkslidesError::Other(anyhow::Error::new(error).context(format!(
-                    "cannot read the asset {}: {detail}",
-                    source.display()
-                )))
-            }
+            // The cause this arm attaches is what tells the user whether the file is gone, is a
+            // directory, or is denied to them, and it is what `Other`'s `Display` prints after the
+            // context, so the context names only what the tool was doing.
+            CopyError::Source { source, error } => MkslidesError::Other(
+                anyhow::Error::new(error)
+                    .context(format!("cannot read the asset {}", source.display())),
+            ),
         })?;
     }
     Ok(())
@@ -1324,11 +1321,16 @@ mod tests {
             !text.contains("site dir not writable"),
             "the site dir is not what failed, so it must not be named: {text}"
         );
-        // The reader's own detail follows the path: without it the user learns which file failed but
-        // not whether it is gone, a directory, or denied to them.
-        assert!(
-            text.len() > format!("cannot read the asset {}", source.display()).len(),
-            "the operating system's description rides in the message: {text}"
+        // The reader's own detail follows the path exactly once: without it the user learns which
+        // file failed but not whether it is gone, a directory, or denied to them, and twice it is a
+        // stutter the `anyhow` chain and the context would each be responsible for.
+        let description = fs::File::open(&source)
+            .expect_err("the source is not there")
+            .to_string();
+        assert_eq!(
+            text,
+            format!("cannot read the asset {}: {description}", source.display()),
+            "the operating system's description rides in the message once"
         );
     }
 

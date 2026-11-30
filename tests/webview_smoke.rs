@@ -794,7 +794,7 @@ impl Host {
 fn host() -> &'static Host {
     Host::global().unwrap_or_else(|detail| {
         panic!(
-            "error: no WebView runtime: {detail}\nhint: {WEBVIEW_GUIDANCE}\n\
+            "error: no WebView runtime: {detail}\n{WEBVIEW_GUIDANCE}\n\
              note: this suite needs a display and a WebView runtime — on Linux run it as \
              `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`"
         )
@@ -1093,7 +1093,7 @@ impl Harness {
         match answer.recv_timeout(ANSWER_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(detail)) => {
-                panic!("error: no WebView runtime: {detail}\nhint: {WEBVIEW_GUIDANCE}")
+                panic!("error: no WebView runtime: {detail}\n{WEBVIEW_GUIDANCE}")
             }
             Err(error) => panic!("the preview page never opened: {error}"),
         }

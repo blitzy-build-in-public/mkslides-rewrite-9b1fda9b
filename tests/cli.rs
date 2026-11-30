@@ -1035,7 +1035,9 @@ fn build_site_dir_unwritable_exits_1() {
 ///
 /// The row is reached through the preview's own debug-build hook, which makes it assertable on a
 /// machine that has a runtime and needs no display. `build` is unaffected by the switch, which is
-/// why this is the only case that sets it.
+/// why this is the only case that sets it. `D-16` is the one diagnostic covering two lines, and
+/// AAP 0.4.7 gives the second — the platform guidance sentence — no label of its own, so the shape
+/// is pinned here too, at the binary boundary.
 #[test]
 fn serve_no_webview_runtime_exits_1() {
     let workspace = fixture_copy();
@@ -1046,5 +1048,13 @@ fn serve_no_webview_runtime_exits_1() {
         .code(1)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with("error: no WebView runtime: "))
-        .stderr(predicate::str::contains(WEBVIEW_GUIDANCE));
+        .stderr(predicate::str::contains(WEBVIEW_GUIDANCE))
+        .stderr(predicate::function(|stderr: &str| {
+            let mut lines = stderr.lines();
+            let first = lines.next();
+            let second = lines.next();
+            first.is_some_and(|line| line.starts_with("error: no WebView runtime: "))
+                && second == Some(WEBVIEW_GUIDANCE)
+                && lines.next().is_none()
+        }));
 }

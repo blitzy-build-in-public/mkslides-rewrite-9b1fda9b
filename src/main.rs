@@ -11,13 +11,14 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use mkslides::cli::{run, Cli};
+use mkslides::error::report_error;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            report_error(&error);
             // Every row of AAP 0.4.7 exits `1`; the tool's other code, `2`, belongs to `clap`'s
             // argument errors and never reaches this arm.
             ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1))

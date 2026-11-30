@@ -80,7 +80,7 @@ use wry::{WebView, WebViewBuilder};
 use crate::builder::index::encode_path;
 use crate::builder::{build_site, BuildOptions, BuildOutcome};
 use crate::config::{load, report_unknown_keys};
-use crate::error::{Diagnostics, MkslidesError, Warning};
+use crate::error::{report_error, Diagnostics, MkslidesError, Warning};
 use crate::preview::protocol;
 use crate::watcher::TrackedSet;
 
@@ -438,9 +438,9 @@ fn event_loop_or_d16<T>(built: std::thread::Result<T>) -> Result<T, MkslidesErro
 
 /// Builds the one diagnostic this module raises (`D-16`).
 ///
-/// The per-platform `hint:` line AAP 0.6.1 fixes lives in `src/error.rs`; this function only picks
-/// which of the three applies. It does not add an `error: ` prefix either — the process boundary
-/// prints that, so a diagnostic can never end up with two.
+/// The per-platform guidance sentence AAP 0.6.1 fixes lives in `src/error.rs`; this function only
+/// picks which of the three applies. It does not add an `error: ` prefix either — the process
+/// boundary prints that, so a diagnostic can never end up with two.
 fn no_webview_runtime(detail: impl Into<String>) -> MkslidesError {
     MkslidesError::NoWebviewRuntime {
         detail: detail.into(),
@@ -838,7 +838,7 @@ impl Shell {
                 let _ = webview.evaluate_script(&reload_script(&self.site_dir));
             }
             Err(message) => {
-                eprintln!("error: {message}");
+                report_error(&message);
                 if let Some(script) = overlay_script(&message) {
                     let _ = webview.evaluate_script(&script);
                 }
@@ -1065,8 +1065,8 @@ mod tests {
 
     #[test]
     fn platform_guidance_names_something_to_install() {
-        // Whatever this host is, the hint must be one of the three sentences `src/error.rs` owns —
-        // the one place AAP 0.6.1's wording lives.
+        // Whatever this host is, the guidance sentence must be one of the three `src/error.rs`
+        // owns — the one place AAP 0.6.1's wording lives.
         assert!([
             crate::error::WEBVIEW_GUIDANCE_LINUX,
             crate::error::WEBVIEW_GUIDANCE_MACOS,
@@ -1076,12 +1076,12 @@ mod tests {
     }
 
     #[test]
-    fn a_webview_failure_is_d16_with_the_platform_hint() {
+    fn a_webview_failure_is_d16_with_the_platform_guidance() {
         let error = no_webview_runtime("cannot open display");
         assert!(matches!(error, MkslidesError::NoWebviewRuntime { .. }));
         assert_eq!(
             error.to_string(),
-            format!("no WebView runtime: cannot open display\nhint: {PLATFORM_GUIDANCE}")
+            format!("no WebView runtime: cannot open display\n{PLATFORM_GUIDANCE}")
         );
         assert_eq!(error.exit_code(), 1);
     }
@@ -1118,7 +1118,7 @@ mod tests {
     /// `D-16` (`FR-2`): the caught panic becomes a fixed detail plus the platform guidance line, so
     /// no cargo-registry path from the panic reaches the user (`NFR-8`).
     #[test]
-    fn a_caught_display_backend_abort_is_d16_with_the_platform_hint() {
+    fn a_caught_display_backend_abort_is_d16_with_the_platform_guidance() {
         let caught: std::thread::Result<()> = Err(Box::new(
             "Failed to initialize gtk backend!: BoolError { message: \"Failed to initialize GTK\" }",
         ));
@@ -1131,8 +1131,7 @@ mod tests {
         let first = lines.next().unwrap_or_default();
         assert!(first.starts_with("no WebView runtime: "), "{first}");
         assert!(!first.contains("cargo/registry"), "{first}");
-        let expected_hint = format!("hint: {PLATFORM_GUIDANCE}");
-        assert_eq!(lines.next(), Some(expected_hint.as_str()));
+        assert_eq!(lines.next(), Some(PLATFORM_GUIDANCE));
         assert_eq!(lines.next(), None, "{message}");
         assert_eq!(error.exit_code(), 1);
 

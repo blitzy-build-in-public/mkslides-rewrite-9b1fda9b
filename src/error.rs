@@ -15,11 +15,11 @@
 //!   warning aborts the run on the caller's one existing error path (AAP 0.16.1).
 //! * Values taken from the user's files or command line are escaped as they are rendered, so a
 //!   diagnostic always occupies one line (AAP 0.4.7, 0.4.2) and the user's own text cannot forge
-//!   an `error: ` or `warning: ` line. The one second line in the crate is `D-16`'s `hint: `
-//!   guidance, which the tool writes itself.
+//!   an `error: ` or `warning: ` line. The one diagnostic that covers two lines is `D-16`, whose
+//!   second line is the platform guidance sentence of AAP 0.6.1, which the tool writes itself.
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -95,7 +95,8 @@ fn joined(names: &[&str]) -> String {
 /// A fatal, user-facing error: one variant per error row of AAP 0.4.7.
 ///
 /// Every variant prints on one line as `error: <Display>`, except
-/// [`MkslidesError::NoWebviewRuntime`], whose second line is the platform guidance `hint: …`.
+/// [`MkslidesError::NoWebviewRuntime`], whose second line is the platform guidance sentence of
+/// AAP 0.6.1.
 /// Paths render through `escaped_path` and free text through `escaped`, so a path that is not
 /// valid UTF-8 is printed lossily instead of failing the diagnostic, and no value the user
 /// supplied can add a line of its own.
@@ -204,10 +205,11 @@ pub enum MkslidesError {
 
     /// `D-16`: the Webview runtime could not be initialised.
     ///
-    /// Printed as the `error:` line followed by the platform guidance sentence from AAP 0.6.1 on a
-    /// `hint:` line, so the reader learns what to install rather than only what failed. The line
-    /// break before `hint: ` is the tool's own, which is why only `detail` is escaped here.
-    #[error("no WebView runtime: {}\nhint: {guidance}", escaped(.detail))]
+    /// AAP 0.4.7 fixes the row as the `error:` line followed by the platform guidance sentence
+    /// from AAP 0.6.1 on a line of its own, so the reader learns what to install rather than only
+    /// what failed; the sentence carries no label of its own. The line break before it is the
+    /// tool's own, which is why only `detail` is escaped here.
+    #[error("no WebView runtime: {}\n{guidance}", escaped(.detail))]
     NoWebviewRuntime {
         /// The runtime's own failure description.
         detail: String,
@@ -227,10 +229,15 @@ pub enum MkslidesError {
     /// An unexpected I/O or library failure with no row in AAP 0.4.7.
     ///
     /// The build pipeline carries `anyhow` context through its stages and converts at the
-    /// boundary, so this variant is the seam between `anyhow` and the typed user-facing set. Its
-    /// description is escaped like any other text the pipeline assembled from what it read on
-    /// disk, and nothing in the crate reaches the inner error through `Error::source()`.
-    #[error("{}", escaped(&.0.to_string()))]
+    /// boundary, so this variant is the seam between `anyhow` and the typed user-facing set. The
+    /// user is the one who has to change something (`NFR-8`), so the description renders the whole
+    /// context chain on one line: the alternate form joins the links with `: `, which states what
+    /// the tool was doing and then why it stopped, and only the last link names the underlying OS
+    /// or decoder error. A failure with no context attached renders exactly as its own message.
+    ///
+    /// The joined text is escaped like any other text the pipeline assembled from what it read on
+    /// disk, so a multi-line cause cannot split the diagnostic either.
+    #[error("{}", escaped(&format!("{:#}", .0)))]
     Other(#[from] anyhow::Error),
 }
 
@@ -349,8 +356,10 @@ pub enum Warning {
     /// every build and no page could stand in for it, while the site renders without the user's copy
     /// at that path. `--strict` escalates it like any other warning.
     #[error(
-        "asset '{asset}' referenced from {} collides with the payload file '{payload}' and was not copied",
-        .deck.display()
+        "asset '{}' referenced from {} collides with the payload file '{}' and was not copied",
+        escaped(.asset),
+        escaped_path(.deck),
+        escaped(.payload)
     )]
     AssetOnPayloadPath {
         /// The asset's path relative to `PATH`, which is also the site path it would have taken.
@@ -406,6 +415,41 @@ impl Warning {
     }
 }
 
+/// Writes one `error: …` diagnostic line to `stderr` (AAP 0.4.2, 0.4.7).
+///
+/// The prefix belongs to this module, so every `error: ` line the tool prints is spelled once,
+/// here and in [`report_warning`]; that is what lets `--strict` reuse a warning's own text
+/// unchanged (AAP 0.4.8). A write that fails — a closed descriptor, a full disk, a broken pipe — is
+/// ignored rather than fatal. No diagnostic is worth more than the run printing it: a panicking
+/// macro here would turn a failed rebuild into an unwind out of the preview's event loop (`FR-12`,
+/// AAP 0.4.9) and a `build` diagnostic into exit `101`, where AAP 0.4.2 fixes `1`.
+pub fn report_error(message: impl Display) {
+    emit("error: ", &message);
+}
+
+/// Writes one `warning: …` diagnostic line to `stderr` (AAP 0.4.2, 0.4.7).
+///
+/// The warning counterpart of [`report_error`], tolerating a failed write on the same terms. Which
+/// warnings print and which escalate is [`Diagnostics::warn`]'s decision (AAP 0.4.8); this function
+/// only writes the line it is handed.
+pub fn report_warning(message: impl Display) {
+    emit("warning: ", &message);
+}
+
+/// Writes `prefix` and one diagnostic to `stderr`, ignoring a write that fails (AAP 0.4.2, `FR-12`).
+///
+/// [`report_error`] and [`report_warning`] differ only in their prefix, so the write itself lives
+/// here once. A failed write has nowhere left to be reported: the stream that would carry the
+/// report is the one that failed. It degrades to a silent no-op, which is all the callers need —
+/// the overlay and the exit code are set beside this call, never by it.
+fn emit(prefix: &str, message: &dyn Display) {
+    // Imported here rather than at module scope: `std::fmt::Write` above is for building strings,
+    // and this is the one place the module writes to a stream.
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{prefix}{message}");
+}
+
 /// The strict-mode switch and the warning counter for a single run.
 ///
 /// Every pipeline stage reports through [`Diagnostics::warn`] and applies `?` to its result, so
@@ -455,7 +499,7 @@ impl Diagnostics {
         if self.strict && !warning.is_strict_exempt() {
             return Err(MkslidesError::EscalatedWarning(warning.to_string()));
         }
-        eprintln!("warning: {warning}");
+        report_warning(&warning);
         Ok(())
     }
 }
@@ -537,7 +581,7 @@ mod tests {
                     detail: "cannot open display".to_string(),
                     guidance: WEBVIEW_GUIDANCE_LINUX,
                 },
-                "no WebView runtime: cannot open display\nhint: install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)",
+                "no WebView runtime: cannot open display\ninstall libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)",
             ),
             (
                 MkslidesError::EscalatedWarning("theme 'nope' is not bundled".to_string()),
@@ -652,6 +696,39 @@ mod tests {
         assert!(!other.is_strict_warning());
     }
 
+    /// The catch-all is the diagnostic AAP 0.4.7 has no row for, so it has to carry the cause the
+    /// pipeline attached: a chain renders every link on its one line, ending in the OS or decoder
+    /// error the user must act on (`NFR-8`, AAP 0.4.7).
+    #[test]
+    fn unexpected_failure_renders_the_whole_context_chain_on_one_line() {
+        // The shape the builder produces for a deck it cannot read
+        // (`builder::read_deck`): the operation as `anyhow` context, the OS error as its cause.
+        let unreadable =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        let other = MkslidesError::from(
+            anyhow::Error::new(unreadable).context("cannot read the deck a.md"),
+        );
+        let text = other.to_string();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(text, "cannot read the deck a.md: permission denied");
+
+        // A cause that carries line breaks of its own is escaped like every other user-facing
+        // value, so the chain still occupies one line and forges no `error: ` line (AAP 0.4.2).
+        let multi_line = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8\nerror: forged line",
+        );
+        let other = MkslidesError::from(
+            anyhow::Error::new(multi_line).context("the deck b.md\ncannot be decoded"),
+        );
+        let text = other.to_string();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(
+            text,
+            "the deck b.md\\ncannot be decoded: stream did not contain valid UTF-8\\nerror: forged line"
+        );
+    }
+
     #[test]
     fn no_webview_runtime_puts_guidance_on_its_second_line() {
         let error = MkslidesError::NoWebviewRuntime {
@@ -663,7 +740,7 @@ mod tests {
         assert_eq!(lines.next(), Some("no WebView runtime: not found"));
         assert_eq!(
             lines.next(),
-            Some("hint: install the Microsoft Edge WebView2 Evergreen Runtime")
+            Some("install the Microsoft Edge WebView2 Evergreen Runtime")
         );
         assert_eq!(lines.next(), None);
     }
@@ -776,6 +853,20 @@ mod tests {
         assert_eq!(
             warning_text,
             "unknown config key 'bogus\\nwarning: forged line' in mkslides.yml"
+        );
+
+        // The asset-versus-payload warning carries three user-supplied values — the reference, the
+        // deck and the payload path — and escapes all three on the same terms as `D-11`.
+        let collision = Warning::AssetOnPayloadPath {
+            asset: "revealjs/\nwarning: forged line".to_string(),
+            deck: PathBuf::from("b.md\nwarning: forged line"),
+            payload: "revealjs/x\nwarning: forged line".to_string(),
+        };
+        let collision_text = collision.to_string();
+        assert_eq!(collision_text.lines().count(), 1, "{collision_text:?}");
+        assert_eq!(
+            collision_text,
+            "asset 'revealjs/\\nwarning: forged line' referenced from b.md\\nwarning: forged line collides with the payload file 'revealjs/x\\nwarning: forged line' and was not copied"
         );
 
         let error = MkslidesError::PathNotFound {
