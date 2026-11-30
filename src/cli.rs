@@ -43,11 +43,12 @@
 //! relationship (`D-14`) last, immediately before the build that would empty it.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use clap::builder::TypedValueParser;
 use clap::{Args, Parser, Subcommand};
 
+use crate::builder::discover::lexical_absolute;
 use crate::builder::{build_site, BuildOptions};
 use crate::config::{load, resolve_config_file, Config};
 use crate::error::{Diagnostics, MkslidesError, Warning};
@@ -339,66 +340,30 @@ fn report_unknown_keys(
 /// reported as "inside the site dir" — a directory the user never spelled. Only a site dir the user
 /// actually named can be collided with.
 fn input_inside_site_dir(input: &Path, site_dir: &Path) -> bool {
-    !site_dir.as_os_str().is_empty() && is_inside(&absolute(input), &absolute(site_dir))
+    !site_dir.as_os_str().is_empty() && is_inside(input, site_dir)
 }
 
 /// Whether `input` is the site dir itself or lies inside it (`D-14`).
 ///
 /// The row exists because `build` empties the site dir before it writes: an input inside it would
-/// take the user's own sources with it. Both sides are folded lexically first, so `site/../site`
-/// and `site` compare equal without the filesystem being touched — the site dir usually does not
-/// exist on a first build, so canonicalising would fail exactly where the answer is needed.
+/// take the user's own sources with it. Both sides go through
+/// [`lexical_absolute`](crate::builder::discover::lexical_absolute), the crate's one
+/// lexical-normalisation helper, so the guard agrees with the builder's own `D-14` check and with
+/// the walk's site-dir skip: `site/../site` and `site` compare equal without the filesystem being
+/// touched, which matters because the site dir usually does not exist on a first build.
 /// Comparison is component-wise ([`Path::starts_with`]) rather than by string prefix, so
 /// `site-archive` is a sibling and not a child. A site dir that is merely *inside* the input is
 /// allowed: discovery skips it (AAP 0.4.8).
 ///
-/// The two paths are compared as given, so callers pass the results of [`absolute`]. An empty site
-/// dir names nothing and therefore contains nothing: `-d ''` is `D-13`, which the builder raises,
-/// not this guard ([`input_inside_site_dir`] keeps that spelling away from it).
+/// An empty site dir names nothing and therefore contains nothing: `-d ''` is `D-13`, which the
+/// builder raises, not this guard ([`input_inside_site_dir`] keeps that spelling away from it).
 fn is_inside(input: &Path, site_dir: &Path) -> bool {
     if site_dir.as_os_str().is_empty() {
         return false;
     }
-    let site_dir = fold(site_dir);
+    let site_dir = lexical_absolute(site_dir);
     // `..` alone folds to the empty path, which `starts_with` treats as a prefix of everything.
-    !site_dir.as_os_str().is_empty() && fold(input).starts_with(&site_dir)
-}
-
-/// Resolves `path` against the current directory and folds its `.` and `..` components.
-///
-/// Not `fs::canonicalize`: the site dir usually does not exist yet, and following links would
-/// compare a path as resolved against an entry as spelled. Folding puts two spellings of one
-/// location into one shape without touching the filesystem. If the current directory cannot be
-/// read, the path is folded as given, which still compares two relative paths correctly.
-fn absolute(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(current) => current.join(path),
-            Err(_) => path.to_path_buf(),
-        }
-    };
-    fold(&joined)
-}
-
-/// Folds `.` and `..` out of `path` component by component, leaving the filesystem alone.
-fn fold(path: &Path) -> PathBuf {
-    let mut folded = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => folded.push(prefix.as_os_str()),
-            Component::RootDir => folded.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            // A `..` that climbs above the root names the root itself, so a failed pop is the
-            // correct result: it keeps `/..` folded to `/`.
-            Component::ParentDir => {
-                folded.pop();
-            }
-            Component::Normal(part) => folded.push(part),
-        }
-    }
-    folded
+    !site_dir.as_os_str().is_empty() && lexical_absolute(input).starts_with(&site_dir)
 }
 
 #[cfg(test)]

@@ -759,6 +759,61 @@ fn build_unknown_highlight_theme_warns() {
         ));
 }
 
+/// `D-8`/`D-9` for a path-shaped name: the warning still names the value as the author wrote it, and
+/// the page links the bundled defaults instead of a stylesheet outside the vendored payload.
+#[test]
+fn build_path_shaped_theme_names_warn_and_link_the_bundled_defaults() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        r#"slides:
+  theme: ../../x
+  highlight_theme: ../y
+"#,
+    );
+    write(
+        &workspace.path().join("themed.md"),
+        "---\ntheme: ../../z\n---\n# Themed\n",
+    );
+
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "warning: theme '../../x' is not bundled; available: beige, black, black-contrast, \
+             blood, dracula, league, moon, night, serif, simple, sky, solarized, white, \
+             white-contrast, white_contrast_compact_verbatim_headers",
+        ))
+        .stderr(predicate::str::contains(
+            "warning: theme '../../z' is not bundled",
+        ))
+        .stderr(predicate::str::contains(
+            "warning: highlight theme '../y' is not bundled; available: monokai, zenburn",
+        ));
+
+    // `themed.html` overrides the theme in its own front matter, `a.html` inherits the config value:
+    // both pages must carry a link that stays inside the payload. The value's `/` is escaped as
+    // `&#x2f;` in the emitted attribute — the template's own `revealjs/dist/theme/` is not — so an
+    // escaped separator after the directory is a name that climbed out of it.
+    for deck in ["themed.html", "a.html"] {
+        let page = read(&workspace.path().join("site").join(deck));
+        assert!(
+            page.contains(r#"href="revealjs/dist/theme/black.css""#),
+            "{deck} links the built-in theme rather than a path: {page}"
+        );
+        assert!(
+            page.contains(r#"href="revealjs/plugin/highlight/monokai.css""#),
+            "{deck} links the built-in highlight theme rather than a path: {page}"
+        );
+        assert!(
+            !page.contains("theme/..&#x2f;") && !page.contains("highlight/..&#x2f;"),
+            "{deck} carries no theme href that leaves the payload: {page}"
+        );
+    }
+}
+
 /// `D-10`: a referenced asset that does not exist warns, naming the asset and the deck.
 #[test]
 fn build_missing_asset_warns() {

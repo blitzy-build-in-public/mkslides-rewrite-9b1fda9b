@@ -131,6 +131,10 @@ pub fn live_js() -> &'static str {
 /// `<site>/revealjs/katex/<path minus dist/>`, so both the pre-linked support paths and the math
 /// plugin's `katex.local`-relative `/dist/…` requests resolve (see the module documentation).
 ///
+/// It writes exactly the paths [`payload_paths`] lists, in that order, and nothing else: the plan
+/// phase refuses a deck that would take one of their places and skips a referenced asset that would,
+/// so the two functions have to agree file for file.
+///
 /// Existing files are overwritten and missing parent directories are created, so the call is
 /// idempotent and a rebuild needs no cleanup step first.
 ///
@@ -158,6 +162,25 @@ pub fn write_payload(site_dir: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Every site-relative path [`write_payload`] writes, in the order it writes them (`FR-7`).
+///
+/// The list is derived from the two embedded trees by the same arithmetic [`write_payload`] uses
+/// rather than spelled out again, so it describes whatever release is embedded. The plan phase
+/// gives the tool ownership of these paths: a deck that would write over one is refused, and a user
+/// asset that would replace one is reported and skipped (see `builder`'s module documentation).
+pub fn payload_paths() -> Vec<String> {
+    let mut paths: Vec<String> = RevealJs::iter()
+        .map(|rel_path| format!("{PAYLOAD_DIR}/{rel_path}"))
+        .collect();
+    for rel_path in Katex::iter() {
+        paths.push(format!("{KATEX_DIR}/{rel_path}"));
+        if let Some(flattened) = rel_path.strip_prefix("dist/") {
+            paths.push(format!("{KATEX_DIR}/{flattened}"));
+        }
+    }
+    paths
 }
 
 /// Writes the live-reload client to `<site>/__mkslides/live.js` (`FR-10`, `AAP` 0.4.6, 0.9.3).
@@ -225,6 +248,7 @@ fn write_site_file(site_dir: &Path, site_rel_path: &str, contents: &[u8]) -> Res
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
@@ -462,6 +486,34 @@ mod tests {
             fs::read(site.path().join("revealjs/dist/theme/black.css")).expect("theme is readable");
         let embedded = RevealJs::get("dist/theme/black.css").expect("theme is embedded");
         assert_eq!(written, embedded.data.as_ref());
+    }
+
+    #[test]
+    fn payload_paths_lists_exactly_what_write_payload_writes() {
+        let site = site();
+        write_payload(site.path()).expect("payload is written");
+
+        // Every path the plan treats as the tool's own was written, and the payload write produced
+        // nothing else under the payload directory: the two lists cannot drift apart.
+        for rel_path in payload_paths() {
+            assert!(
+                site.path().join(&rel_path).is_file(),
+                "{rel_path} is listed but was not written"
+            );
+        }
+        let written: HashSet<PathBuf> = files_under(&site.path().join(PAYLOAD_DIR))
+            .into_iter()
+            .map(|path| {
+                path.strip_prefix(site.path())
+                    .expect("the file is inside the site")
+                    .to_path_buf()
+            })
+            .collect();
+        let listed: HashSet<PathBuf> = payload_paths().into_iter().map(PathBuf::from).collect();
+        assert_eq!(
+            listed, written,
+            "payload_paths() and write_payload must name the same files"
+        );
     }
 
     #[test]

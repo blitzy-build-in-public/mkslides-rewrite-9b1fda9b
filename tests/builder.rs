@@ -13,6 +13,12 @@
 //! registration `PF-3` names, because a bare `RevealMath` would hand `Reveal.initialize` the plugin
 //! factory instead of a plugin.
 //!
+//! Two cases pin the reserved destinations of `DR-24` end to end:
+//! [`a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives`] and
+//! [`two_decks_that_map_to_one_page_are_refused`]. Both start from a real directory of decks rather
+//! than from a hand-built [`BuildOptions`], which is what makes them worth repeating here: they
+//! check that discovery's own output is what collides.
+//!
 //! Two conventions hold throughout. Every input deck and every site tree lives inside a
 //! [`tempfile::TempDir`], so no case writes into the repository. And every site-relative link is
 //! compared after [`page`] decodes `minijinja`'s `&#x2f;` escape, so no assertion depends on the
@@ -577,6 +583,65 @@ fn single_file_path_maps_to_name_html() {
         !index.contains("data-markdown") && !index.contains("revealjs/dist/reveal.js"),
         "the index page is the listing, not the deck page: {index}"
     );
+}
+
+#[test]
+fn a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives() {
+    // `index.md` is an ordinary deck name, and the listing page is reserved (FR-9, DR-8, DR-24). The
+    // build therefore has to refuse the deck, naming it, instead of writing it and then overwriting
+    // it with the index — and the refusal belongs to the plan phase, so the site the previous build
+    // produced is still there afterwards (PF-2).
+    let fixture = fixture_copy();
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+    build(fixture.path(), &site, false).expect("the first build succeeds");
+    let index_before = read(&site.join("index.html"));
+
+    let deck = fixture.path().join("index.md");
+    write(&deck, "# Deck called index\n\nbody index\n");
+    let error = build(fixture.path(), &site, false).expect_err("the listing page is reserved");
+
+    assert!(
+        matches!(error, MkslidesError::Other(_)),
+        "no AAP 0.4.7 row covers two producers of one path: {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "deck {} would be written to the page 'index.html', which is the site's listing page; \
+             rename the deck",
+            deck.display()
+        )
+    );
+    assert_eq!(
+        read(&site.join("index.html")),
+        index_before,
+        "the last good site is untouched"
+    );
+    assert!(
+        !page(&site.join("index.html")).contains("Deck called index"),
+        "the deck was not written over the listing page"
+    );
+}
+
+#[test]
+fn two_decks_that_map_to_one_page_are_refused() {
+    // `a.md` and `a.MD` are both decks — FR-5 compares the extension case-insensitively — and both
+    // become `a.html`, so one of them would be lost and the index would list one URL twice.
+    let workspace = TempDir::new().expect("a temporary directory for the decks");
+    let site = workspace.path().join("site");
+    write(&workspace.path().join("a.md"), "# Lower case\n");
+    write(&workspace.path().join("a.MD"), "# Upper case\n");
+
+    let error = build(workspace.path(), &site, false).expect_err("one page, two producers");
+
+    let text = error.to_string();
+    assert!(text.contains("both map to the page 'a.html'"), "{text}");
+    assert!(
+        text.contains("a.MD") && text.contains("a.md"),
+        "both sources are named: {text}"
+    );
+    assert!(!exists(&site), "a refused plan writes nothing");
 }
 
 #[test]

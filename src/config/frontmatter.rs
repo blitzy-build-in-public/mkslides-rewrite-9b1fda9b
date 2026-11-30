@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::config::schema::{
-    merge_revealjs, spell_value, strict_optional_string, Config, RevealjsMap,
+    self, merge_revealjs, spell_value, strict_optional_string, Config, RevealjsMap,
 };
 use crate::error::MkslidesError;
 
@@ -63,9 +63,11 @@ pub const FRONT_MATTER_KEYS: [&str; 7] = [
 /// The YAML block a deck may carry above its Markdown (AAP 0.4.4, FR-4).
 ///
 /// Every field is optional, and `None` — or an empty `revealjs` map — means "inherit the config"
-/// (AAP 0.4.5). An empty string behaves like an absent field wherever the value is a name: the
-/// title chain of [`deck_title`] falls through a blank `title`, and a blank `theme` reaches the
-/// deck page as it was written, which is what lets a user template decide what a blank means.
+/// (AAP 0.4.5). A value that is present is the value used: the title chain of [`deck_title`] takes a
+/// blank `title` as the title, and a blank `theme` reaches the deck page as it was written, which is
+/// what lets a user template decide what a blank means. The one value not passed on as written is a
+/// `theme` or `highlight_theme` that could name a file outside the vendored payload, which
+/// [`DeckSettings::with_payload_safe_themes`] replaces with the built-in default.
 ///
 /// A field the block writes with a value of another type is D-4 rather than a coerced value: the
 /// six string fields go through `schema::strict_optional_string`, so `theme: 5` names the field and
@@ -238,28 +240,25 @@ pub fn split_front_matter_in(
 
 /// Returns the deck's title: front matter, then first heading, then file stem (FR-6, AAP 0.4.5).
 ///
-/// The chain is exactly the one FR-6 states. A `title` in the front matter wins when it is not blank
-/// after trimming; otherwise the first line of `body` that starts with `# ` supplies the heading
-/// text, trimmed, and a `# ` line with nothing after it falls through to the next one; otherwise the
-/// deck's file name without its extension (`sub/deck.md` gives `deck`). `body` must be the body
-/// [`split_front_matter`] returned, so the heading search never sees the block.
+/// The chain is exactly the one AAP 0.4.5 states, and each step is taken literally. A `title` in
+/// the front matter is the title whenever the key is present, used as written: it is not trimmed,
+/// and a blank value ends the chain with that blank value instead of falling through. Otherwise the
+/// first line of `body` that starts with `# ` ends the chain, its text after the marker trimmed —
+/// so a `# ` line with nothing after it gives the empty string and a later heading is never
+/// considered. Otherwise the deck's file name without its extension (`sub/deck.md` gives `deck`).
+/// `body` must be the body [`split_front_matter`] returned, so the heading search never sees the
+/// block.
 ///
 /// A path with no file stem — it names a root, or ends in `..` — yields the empty string rather than
 /// a panic, and the leading `# ` marker is never part of the result.
 pub fn deck_title(front_matter: &FrontMatter, body: &str, deck: &Path) -> String {
     if let Some(title) = front_matter.title.as_deref() {
-        let title = title.trim();
-        if !title.is_empty() {
-            return title.to_owned();
-        }
+        return title.to_owned();
     }
 
     for line in body.lines() {
         if let Some(heading) = line.strip_prefix("# ") {
-            let heading = heading.trim();
-            if !heading.is_empty() {
-                return heading.to_owned();
-            }
+            return heading.trim().to_owned();
         }
     }
 
@@ -318,6 +317,50 @@ impl DeckSettings {
         self.base = base.into();
         self
     }
+
+    /// Returns these settings with a `theme` or `highlight_theme` that could name a file outside the
+    /// payload replaced by its built-in default (AAP 0.4.4, 0.4.6).
+    ///
+    /// Both names are interpolated into page-relative URLs that sit inside the vendored payload —
+    /// `revealjs/dist/theme/<theme>.css` and `revealjs/plugin/highlight/<highlight_theme>.css` — so
+    /// a value carrying a path separator, a NUL byte or a percent escape (which some file-URL
+    /// implementations decode into a separator before they resolve the reference) names something
+    /// outside those directories the moment a browser resolves it, and a `file://` site has no
+    /// resolver to refuse it (AAP 0.4.6 keeps every link relative to the page). Such a value is not a
+    /// theme name of the 0.4.4 contract, and the author has already been told about it by D-8 or D-9,
+    /// which report the value as written; the page therefore links the built-in default rather than a
+    /// name that leaves the payload.
+    ///
+    /// Every other value is left exactly as resolved: an unbundled plain name keeps its value,
+    /// because D-8/D-9 are warnings of the contract rather than errors, and so does a blank one,
+    /// because a blank value cannot leave the payload and a front matter value that is present stays
+    /// present (AAP 0.4.5).
+    pub fn with_payload_safe_themes(mut self) -> Self {
+        if escapes_payload(&self.theme) {
+            self.theme = schema::DEFAULT_THEME.to_owned();
+        }
+        if escapes_payload(&self.highlight_theme) {
+            self.highlight_theme = schema::DEFAULT_HIGHLIGHT_THEME.to_owned();
+        }
+        self
+    }
+}
+
+/// Whether `name` could resolve to a stylesheet outside the payload directory that links it.
+///
+/// A theme name becomes the last segment of a page-relative URL — the value in
+/// `revealjs/dist/theme/<name>.css` or `revealjs/plugin/highlight/<name>.css` — so a `/` or a `\`
+/// climbs out of that directory on both a URL and a filesystem reading (a browser decodes the
+/// escaped separator before it resolves the reference), and a NUL byte has no place in a URL at all.
+///
+/// A `%` is refused for the separator's reason: a file-URL-to-path conversion that decodes a percent
+/// escape before it resolves the reference turns `%2f` into a `/` and `%5c` into a `\`, so a value
+/// such as `%2e%2e%2f%2e%2e%2fx` or `a%5cb` names a file outside the directory without carrying a
+/// separator itself. Decoding nothing, this module cannot prove such a value stays inside, so it is
+/// treated as leaving. No bundled theme name carries one, and D-8 or D-9 has already named the value
+/// as the author wrote it.
+fn escapes_payload(name: &str) -> bool {
+    name.contains(['/', '\\', '\0', '%'])
 }
 
 /// Resolves one deck's `theme`, `highlight_theme`, separators and `revealjs` (AAP 0.4.5).
@@ -778,12 +821,14 @@ mod tests {
     #[test]
     fn deck_title_prefers_the_front_matter_then_the_heading_then_the_file_stem() {
         let deck = Path::new("sub/deck.md");
-        let cases: [(Option<&str>, &str, &str); 5] = [
+        let cases: [(Option<&str>, &str, &str); 7] = [
             (Some("Front matter"), "# Heading\n", "Front matter"),
             (None, "intro\n\n# Heading\n\n# Second\n", "Heading"),
             (None, "no heading at all\n", "deck"),
-            (None, "# \n\n# Real\n", "Real"),
-            (Some("   "), "no heading at all\n", "deck"),
+            (None, "# \n\n# Real\n", ""),
+            (Some("   "), "no heading at all\n", "   "),
+            (Some("  padded  "), "# Heading\n", "  padded  "),
+            (None, "# \n", ""),
         ];
 
         for (title, body, expected) in cases {
@@ -905,5 +950,75 @@ mod tests {
         assert_eq!(settings.base, "");
         assert_eq!(settings.clone().with_base("").base, "");
         assert_eq!(settings.with_base("../../").base, "../../");
+    }
+
+    #[test]
+    fn a_theme_name_that_could_leave_the_payload_falls_back_to_the_built_in_default() {
+        // `true` marks a value carrying a path separator, a NUL byte or a percent escape (which a
+        // file-URL-to-path conversion may decode into a separator): once a browser resolves the
+        // page-relative `revealjs/dist/theme/<name>.css`, such a value names a stylesheet outside the
+        // payload, so it is replaced by the built-in default. `false` keeps the value byte for byte —
+        // an unbundled plain name keeps it because D-8/D-9 only warn, and a blank one because a blank
+        // value cannot leave the payload (AAP 0.4.5).
+        let cases: [(&str, bool); 14] = [
+            ("../../x", true),
+            ("../x", true),
+            ("a/b", true),
+            (r"\etc\x", true),
+            ("x\0y", true),
+            ("%2e%2e%2f%2e%2e%2fx", true),
+            ("..%2f", true),
+            ("a%5cb", true),
+            ("moon", false),
+            ("black", false),
+            ("notatheme", false),
+            ("", false),
+            (".", false),
+            ("..", false),
+        ];
+
+        for (value, leaves_the_payload) in cases {
+            let front_matter = FrontMatter {
+                theme: Some(value.to_owned()),
+                highlight_theme: Some(value.to_owned()),
+                ..FrontMatter::default()
+            };
+            let resolved = effective_settings(&Config::default(), &front_matter);
+            let safe = resolved.clone().with_payload_safe_themes();
+
+            let (theme, highlight_theme) = if leaves_the_payload {
+                (schema::DEFAULT_THEME, schema::DEFAULT_HIGHLIGHT_THEME)
+            } else {
+                (value, value)
+            };
+            assert_eq!(safe.theme, theme, "theme {value:?}");
+            assert_eq!(
+                safe.highlight_theme, highlight_theme,
+                "highlight_theme {value:?}"
+            );
+
+            // Only the two names the page links are touched; the rest of the merge stands.
+            assert_eq!(safe.title, resolved.title);
+            assert_eq!(safe.separator, resolved.separator);
+            assert_eq!(safe.separator_vertical, resolved.separator_vertical);
+            assert_eq!(safe.separator_notes, resolved.separator_notes);
+            assert_eq!(safe.revealjs, resolved.revealjs);
+            assert_eq!(safe.base, resolved.base);
+        }
+    }
+
+    #[test]
+    fn a_name_inherited_from_the_config_is_clamped_the_same_way() {
+        let unsafe_config = config_from("slides:\n  theme: ../conf\n  highlight_theme: sub/conf\n");
+        let clamped =
+            effective_settings(&unsafe_config, &FrontMatter::default()).with_payload_safe_themes();
+        assert_eq!(clamped.theme, schema::DEFAULT_THEME);
+        assert_eq!(clamped.highlight_theme, schema::DEFAULT_HIGHLIGHT_THEME);
+
+        let plain_config = config_from("slides:\n  theme: moon\n  highlight_theme: zenburn\n");
+        let kept =
+            effective_settings(&plain_config, &FrontMatter::default()).with_payload_safe_themes();
+        assert_eq!(kept.theme, "moon");
+        assert_eq!(kept.highlight_theme, "zenburn");
     }
 }

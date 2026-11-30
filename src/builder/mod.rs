@@ -10,15 +10,25 @@
 //!
 //! The pipeline has two halfs. The **plan** half reads and renders everything in memory: every deck
 //! page, the index page, the list of asset copies and the favicon. The **commit** half empties the
-//! site dir and writes what the plan holds. The split is what makes three requirements true at once:
+//! site dir and writes what the plan holds. The split is what makes four requirements true at once:
 //!
 //! * A failed rebuild leaves the last good site intact (`FR-12`), because nothing is deleted until
 //!   the whole plan has succeeded. `serve` relies on exactly this: a typo in a deck shows an overlay
 //!   over the page that still works instead of blanking the preview.
 //! * `build` and a `serve` rebuild share one code path, which is why no `clean` flag, no cache and no
 //!   incremental state exist (AAP 0.9.1).
-//! * No hard error can occur after the site dir has been emptied (`PF-2`), because every fallible
-//!   read, parse, merge and render has already happened by then.
+//! * No fault in the input reaches the site dir (`PF-2`): every fallible read, parse, merge, render,
+//!   destination collision and source-inside-the-site-dir refusal happens before the first file is
+//!   deleted, so a bad input costs the user the diagnostic and nothing else. What the split cannot
+//!   promise is the filesystem: a failure in the commit half is `D-13` — or, for an asset source that
+//!   cannot be read at commit time, an error naming that source — and may leave the site partially
+//!   written.
+//! * One site-relative path has exactly one producer. The listing page (`FR-9`) and the payload
+//!   (`FR-7`) are reserved, so two decks on one page, a deck on the listing page or on a payload
+//!   file, and an asset or a favicon on a page or on the favicon are all refused before the site dir
+//!   is touched, by name, and no output can silently replace another. The one exception is a user
+//!   asset that would replace a payload file: the site cannot work without its payload, so that copy
+//!   is warned about and skipped rather than refused.
 //!
 //! Every warning therefore sits in the plan half too: [`Diagnostics::warn`] returns `Err` under
 //! `--strict`, and the `?` must abort the build *before* the site dir is touched, so that
@@ -39,6 +49,15 @@
 //! is already loaded when [`build_site`] is called, and a rebuild must not repeat it), and `D-17`
 //! for an unavailable watcher is `src/preview`'s.
 //!
+//! The destination collisions of the plan half have no row in AAP 0.4.7 and so carry no D-number:
+//! two decks on one page, a deck on the listing page or on a payload file, an asset on a page, an
+//! asset on the favicon and a favicon on a page are the generic [`MkslidesError::Other`] message
+//! naming both paths, and an asset on a payload path is [`Warning::AssetOnPayloadPath`]. Each row
+//! of that table names one file or directory the user has to change, while these conditions are
+//! about the relation between two producers of one site-relative path — something only a build that
+//! plans its whole output before writing can see — so giving them D-numbers would put a condition
+//! in the table that its own wording cannot express.
+//!
 //! Nothing here prints, spawns a thread, starts a process or reads a clock: the pipeline is a
 //! synchronous function of its inputs (`NFR-1`, `NFR-7`).
 
@@ -47,13 +66,13 @@ pub mod discover;
 pub mod index;
 pub mod render;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::assets;
-use crate::builder::assets_copy::{CopyJob, FaviconTarget};
+use crate::builder::assets_copy::{CopyError, CopyJob, FaviconTarget};
 use crate::builder::discover::Deck;
 use crate::builder::index::SlideshowEntry;
 use crate::builder::render::{TemplateKind, Templates};
@@ -114,9 +133,15 @@ pub struct BuildOutcome {
 /// # Errors
 ///
 /// Returns the typed diagnostic of whichever stage failed — `D-1`, `D-4`, `D-7` (from the config),
-/// `D-12`, `D-13`, `D-14` — or [`MkslidesError::EscalatedWarning`] when `diagnostics` is strict and
-/// the input produced a warning (AAP 0.4.8). A failure never leaves a half-written site dir: the
-/// site is only touched once the plan is complete.
+/// `D-12`, `D-13`, `D-14`, [`MkslidesError::Other`] for the conditions AAP 0.4.7 has no row for (a
+/// deck that cannot be read or is not UTF-8, a destination collision, a planned source inside the
+/// site dir, an asset source that became unreadable during the commit), or
+/// [`MkslidesError::EscalatedWarning`] when `diagnostics` is strict and the input produced a warning
+/// (AAP 0.4.8). No plan-phase failure touches the site dir: every read,
+/// parse, merge, render, destination collision and source-inside-the-site-dir refusal happens before
+/// it, so a bad input never reaches the site it would have replaced. The commit phase is where the
+/// writes happen, and a failure there — `D-13`, or an asset source that cannot be read at commit
+/// time, reported naming that source — may leave the site partially written.
 pub fn build_site(
     options: &BuildOptions,
     diagnostics: &mut Diagnostics,
@@ -180,9 +205,11 @@ struct FaviconCopy {
 
 /// Runs the plan half of the pipeline: everything except the writes.
 ///
-/// Emits `D-4`, `D-6`, `D-8`, `D-9`, `D-10`, `D-11`, `D-12` and `D-15`, and returns the pages, the
-/// copy jobs and the paths to watch. A `?` on a warning under `--strict` leaves the function here,
-/// before any file has been removed or written (AAP 0.9.1).
+/// Emits `D-4`, `D-6`, `D-8`, `D-9`, `D-10`, `D-11`, `D-12` and `D-15`, refuses a plan that would
+/// give one site-relative path two producers or copy a source the commit's own emptying would delete
+/// (see the module documentation), and returns the pages, the copies and the paths to watch. A `?` on
+/// a warning under `--strict`, like a refusal, leaves the function here, before any file has been
+/// removed or written (AAP 0.9.1, `PF-2`).
 fn plan_site(
     options: &BuildOptions,
     input: &Path,
@@ -209,10 +236,27 @@ fn plan_site(
         _ => options.input.clone(),
     };
 
+    // One site-relative path has exactly one producer (see the module documentation). Every page
+    // destination is decided here, before a single file is rendered or written, so a plan that
+    // would give one path two producers is refused while the site dir still holds the last good
+    // build (`PF-2`). The listing page and the payload are the tool's own, so the page set an asset
+    // may not land on starts with the pages and gains `index.html`. The keys are folded by
+    // [`destination_key`], because two thirds of `NFR-5`'s matrix run on filesystems where
+    // `Index.html` and `index.html` name one file.
+    let payload_paths = payload_destinations(options.live);
+    let mut page_destinations =
+        deck_page_destinations(&decks, &root, &display_root, &payload_paths)?;
+    page_destinations.insert(destination_key(INDEX_PAGE));
+
     let templates = Templates::resolve(&options.config, options.config_dir.as_deref())?;
     let environment = render::environment(&templates)?;
 
     let (favicon, favicon_copy) = resolve_favicon(options, diagnostics)?;
+    // A favicon lands at the site root, so its final path component is the one page path it could
+    // claim. Read here, before the copy moves into the plan, in the comparison's own shape.
+    let favicon_name = favicon_copy
+        .as_ref()
+        .map(|copy| destination_key(&copy.file_name));
 
     // The bundled name sets are read once, not once per deck: they are derived from the embedded
     // payload, and a build of fifty decks has no reason to walk it a hundred times. They are what
@@ -275,6 +319,10 @@ fn plan_site(
             })?;
         }
 
+        // The clamp runs after the two blocks above because D-8 and D-9 name the value the author
+        // wrote; from here on the page links a name that cannot leave `revealjs/` (AAP 0.4.6).
+        let settings = settings.with_payload_safe_themes();
+
         let deck_assets = assets_copy::collect_deck_assets(&deck.source, &body, &root);
         for asset in &deck_assets.missing {
             diagnostics.warn(Warning::MissingAsset {
@@ -290,6 +338,54 @@ fn plan_site(
             })?;
         }
         for job in deck_assets.jobs {
+            // An asset that lands on a page's path or on the favicon's would delete that output from
+            // the site, so the plan refuses it and names the deck that asked for it (NFR-8). The
+            // listing page is already in `page_destinations`, and the favicon is the site root's
+            // other output; both sets are keyed by [`destination_key`].
+            let destination = destination_key(&job.dest_rel);
+            if page_destinations.contains(&destination) {
+                return Err(collision(format!(
+                    "asset '{}' referenced from {} would replace the page '{}'; rename one of them",
+                    job.dest_rel,
+                    display_deck.display(),
+                    job.dest_rel
+                )));
+            }
+            if favicon_name.as_deref() == Some(destination.as_str()) {
+                return Err(collision(format!(
+                    "asset '{}' referenced from {} would replace the favicon '{}'; rename one of them",
+                    job.dest_rel,
+                    display_deck.display(),
+                    job.dest_rel
+                )));
+            }
+            // A source inside the site dir is gone by the time the copy runs, because the commit
+            // empties the site dir before it writes (the reason D-14 keeps its stronger refusal,
+            // AAP 0.4.8): the tool would delete the very file it is about to read. No row of AAP
+            // 0.4.7 covers a source in the site dir, so the plan refuses it as the generic variant,
+            // naming the source, the deck that referenced it and the site dir (`NFR-8`). This runs
+            // before the payload skip below, so a source that is both inside the site dir and on a
+            // payload path is refused rather than warned about.
+            if inside_site_dir(site_dir, &job.source) {
+                return Err(collision(format!(
+                    "asset '{}' referenced from {} is inside the site dir {}, which the build \
+                     empties; move it outside the site dir",
+                    job.source.display(),
+                    display_deck.display(),
+                    options.site_dir.display()
+                )));
+            }
+            // The one collision that is reported instead of refused: the payload is what makes the
+            // site work (`FR-7`), so its file keeps its own bytes and the user's copy is skipped,
+            // the way D-11 skips one that resolves outside `PATH`. `--strict` still stops the build.
+            if payload_paths.contains(&destination) {
+                diagnostics.warn(Warning::AssetOnPayloadPath {
+                    asset: job.dest_rel.clone(),
+                    deck: display_deck.clone(),
+                    payload: job.dest_rel.clone(),
+                })?;
+                continue;
+            }
             if asset_sources.insert(job.source.clone()) {
                 asset_watch_paths.push(job.source.clone());
             }
@@ -319,6 +415,35 @@ fn plan_site(
         ));
     }
 
+    // A favicon whose name is a page's would delete that page, so the plan refuses it as well; the
+    // asset check above does not see it, because the favicon is not a referenced asset.
+    if let Some(favicon) = &plan.favicon {
+        if page_destinations.contains(&destination_key(&favicon.file_name)) {
+            return Err(collision(format!(
+                "favicon {} would replace the page '{}'; rename one of them",
+                favicon.source.display(),
+                favicon.file_name
+            )));
+        }
+        // The commit empties the site dir before it copies the favicon, so a favicon configured
+        // inside it is deleted before it can be read — the same condition the asset check above
+        // refuses, and for the same reason (AAP 0.4.8). A favicon is named by the config file
+        // rather than by a deck, so the config file is what the diagnostic names, and the resolved
+        // path stands in for it when the config came from the defaults alone (`NFR-8`).
+        if inside_site_dir(site_dir, &favicon.source) {
+            let named = match &options.config_file {
+                Some(config_file) => format!(" named in {}", config_file.display()),
+                None => String::new(),
+            };
+            return Err(collision(format!(
+                "favicon {}{named} is inside the site dir {}, which the build empties; move it \
+                 outside the site dir",
+                favicon.source.display(),
+                options.site_dir.display()
+            )));
+        }
+    }
+
     // Deck order is the index order, as discovered and never re-sorted here (NFR-7). A deck-free
     // input reaches the template's empty state through this same call (FR-9, D-15).
     let index_context = index::index_context(
@@ -337,12 +462,139 @@ fn plan_site(
     Ok(plan)
 }
 
+/// Every deck's page path, refusing a plan that would give one page two producers (`NFR-8`).
+///
+/// A site-relative path has exactly one producer (see the module documentation), so two decks that
+/// would write the same page — `a.md` and `a.MD` beside each other both become `a.html`, because the
+/// deck extension is compared case-insensitively (`FR-5`) — a deck that would write over the
+/// listing page (`FR-9`) and a deck that would write over a payload file (`FR-7`) are all refused
+/// here, by name, before anything is rendered or written (`PF-2`). None of the three is a row of
+/// AAP 0.4.7: the table describes the input path and the site dir, not the relation between two
+/// producers, so all three are [`MkslidesError::Other`], the way [`read_deck`] reports an
+/// unreadable deck. The checks run in this order across the whole discovery pass rather than as each
+/// deck is reached, so the diagnostic a refused build prints never depends on where the loop
+/// happened to be (`NFR-7`).
+///
+/// The two comparisons are deliberately different. Two decks are compared byte for byte, as
+/// discovered, because sources that differ only in case cannot coexist on a case-insensitive
+/// filesystem — the collision the comparison is meant to catch is the one the running platform can
+/// actually produce. A deck against the listing page and the payload is compared through
+/// [`destination_key`], because those names belong to the tool and the deck that meets one of them is
+/// a file the user can spell in any case. The set returned is keyed the same way.
+fn deck_page_destinations(
+    decks: &[Deck],
+    root: &Path,
+    display_root: &Path,
+    payload_paths: &HashSet<String>,
+) -> Result<HashSet<String>, MkslidesError> {
+    let destinations: Vec<(PathBuf, String)> = decks
+        .iter()
+        .map(|deck| {
+            let rel_source = deck
+                .source
+                .strip_prefix(root)
+                .unwrap_or(deck.source.as_path());
+            (
+                display_root.join(rel_source),
+                discover::to_slash(&deck.output_rel),
+            )
+        })
+        .collect();
+
+    let mut claimed: HashMap<&str, &Path> = HashMap::with_capacity(destinations.len());
+    for (deck, page) in &destinations {
+        if let Some(previous) = claimed.insert(page.as_str(), deck.as_path()) {
+            return Err(collision(format!(
+                "decks {} and {} both map to the page '{page}'; rename one of them",
+                previous.display(),
+                deck.display()
+            )));
+        }
+    }
+
+    if let Some((deck, _)) = destinations
+        .iter()
+        .find(|(_, page)| page.eq_ignore_ascii_case(INDEX_PAGE))
+    {
+        return Err(collision(format!(
+            "deck {} would be written to the page '{INDEX_PAGE}', which is the site's listing page; \
+             rename the deck",
+            deck.display()
+        )));
+    }
+
+    if let Some((deck, page)) = destinations
+        .iter()
+        .find(|(_, page)| payload_paths.contains(&destination_key(page)))
+    {
+        return Err(collision(format!(
+            "deck {} would be written to the payload file '{page}'; rename the deck",
+            deck.display()
+        )));
+    }
+
+    Ok(destinations
+        .into_iter()
+        .map(|(_, page)| destination_key(&page))
+        .collect())
+}
+
+/// The key two site-relative destinations are compared by (`NFR-5`, `NFR-8`).
+///
+/// ASCII case-folded, because two thirds of `NFR-5`'s matrix — macOS and Windows — run on
+/// filesystems where `Index.html` and `index.html` name one file: a deck, an asset or a favicon
+/// spelled in a different case than the page it would replace takes that page on those platforms,
+/// where a byte comparison would have let the build through and lost the deck. The fold is ASCII
+/// because that is what a page name, a payload path and an asset path are built from; a name that
+/// folds together only under full Unicode case mapping is left alone rather than guessed at.
+fn destination_key(path: &str) -> String {
+    path.to_ascii_lowercase()
+}
+
+/// The site-relative paths the commit writes on the tool's own behalf (`FR-7`, `FR-10`).
+///
+/// Every build writes the payload mirror, and `serve` without `--no-reload` also writes the live
+/// client, so the set grows by that one path when `live` is set. The plan refuses a deck on one of
+/// these paths and skips a user asset that would replace one. Keys are [`destination_key`]s, the
+/// comparison's own shape, so a caller may test a destination of any spelling against the set.
+fn payload_destinations(live: bool) -> HashSet<String> {
+    let mut paths: HashSet<String> = assets::payload_paths()
+        .into_iter()
+        .map(|path| destination_key(&path))
+        .collect();
+    if live {
+        paths.insert(destination_key(assets::LIVE_CLIENT_PATH));
+    }
+    paths
+}
+
+/// The refusal a plan condition raises.
+///
+/// No row of AAP 0.4.7 covers two producers of one site-relative path, nor a planned source that
+/// the commit's own emptying would delete, so neither condition carries a D-number and both are
+/// reported as the generic variant, whose message names the paths the user has to change (`NFR-8`).
+fn collision(message: String) -> MkslidesError {
+    MkslidesError::Other(anyhow::Error::msg(message))
+}
+
+/// True when `path` is the site dir or lies inside it, compared by path components.
+///
+/// Both sides are folded with `discover::lexical_absolute`, the way discovery folds the site dir it
+/// prunes and the CLI folds the `PATH` it holds against `D-14`, so `slides/site/../site/x` and
+/// `slides/site/x` compare alike and a sibling directory whose name merely starts the same —
+/// `slides/site-2` beside `slides/site` — is not mistaken for a file the emptying would delete.
+fn inside_site_dir(site_dir: &Path, path: &Path) -> bool {
+    discover::lexical_absolute(path).starts_with(discover::lexical_absolute(site_dir))
+}
+
 /// Runs the commit half: empties the site dir and writes the plan.
 ///
-/// Every failure here is `D-13` `error: site dir not writable: <dir>`, naming the site dir as the
-/// user spelled it: creating the root, emptying it, writing a page or an asset, copying the
-/// favicon and mirroring the embedded payload all write inside one directory the tool owns, so one
-/// row covers them all and the reader learns the one path to fix.
+/// A failure here names what the user must change (`NFR-8`). Creating the root, emptying it,
+/// writing a page, copying the favicon and mirroring the embedded payload all write inside one
+/// directory the tool owns, so those are `D-13` `error: site dir not writable: <dir>`, naming the
+/// site dir as the user spelled it. Copying an asset is the one step with two sides: a destination
+/// the site dir refuses is still `D-13`, while a source that cannot be read is reported naming the
+/// asset, because that file — not the site dir — is what the user has to fix.
 fn commit_site(
     options: &BuildOptions,
     site_dir: &Path,
@@ -419,7 +671,7 @@ fn watch_paths(
     }
 
     if let Some(config_file) = &options.config_file {
-        let absolute_config = absolute(config_file);
+        let absolute_config = discover::lexical_absolute(config_file);
         if seen.insert(absolute_config.clone()) {
             paths.push(absolute_config);
         }
@@ -439,7 +691,7 @@ fn watch_paths(
         if !configured {
             continue;
         }
-        let template = absolute(Path::new(templates.name(kind)));
+        let template = discover::lexical_absolute(Path::new(templates.name(kind)));
         if seen.insert(template.clone()) {
             paths.push(template);
         }
@@ -501,9 +753,27 @@ fn write_pages(
 }
 
 /// Copies every referenced asset to its site-relative destination.
+///
+/// The two sides of a copy are reported differently, because only one of them is the site dir's
+/// failure (`NFR-8`): a destination that the site dir will not take is `D-13`
+/// `error: site dir not writable: <dir>` naming the directory as the user spelled it, while a
+/// source that cannot be read is [`MkslidesError::Other`] naming the asset — a condition AAP 0.4.7
+/// has no row for, reported the way [`read_deck`] reports an unreadable deck.
 fn copy_assets(site_dir: &Path, display: &Path, jobs: &[CopyJob]) -> Result<(), MkslidesError> {
     for job in jobs {
-        assets_copy::copy(job, site_dir).map_err(|_| not_writable(display))?;
+        assets_copy::copy(job, site_dir).map_err(|error| match error {
+            CopyError::Destination { .. } => not_writable(display),
+            // The reader's own detail is what tells the user whether the file is gone, a directory,
+            // or unreadable by them, so it rides in the message rather than only in the error chain
+            // that `Display` does not print.
+            CopyError::Source { source, error } => {
+                let detail = error.to_string();
+                MkslidesError::Other(anyhow::Error::new(error).context(format!(
+                    "cannot read the asset {}: {detail}",
+                    source.display()
+                )))
+            }
+        })?;
     }
     Ok(())
 }
@@ -533,7 +803,7 @@ fn checked_input(input: &Path) -> Result<PathBuf, MkslidesError> {
             path: input.to_path_buf(),
         });
     }
-    Ok(absolute(input))
+    Ok(discover::lexical_absolute(input))
 }
 
 /// The site dir as an absolute path, or `D-13` when the user spelled it empty (AAP 0.4.3).
@@ -544,44 +814,7 @@ fn checked_site_dir(site_dir: &Path) -> Result<PathBuf, MkslidesError> {
     if site_dir.as_os_str().is_empty() {
         return Err(not_writable(site_dir));
     }
-    Ok(absolute(site_dir))
-}
-
-/// Resolves `path` against the current directory and folds its `.` and `..` components lexically.
-///
-/// Not `fs::canonicalize`: the site dir usually does not exist on a first build, so canonicalising
-/// would fail exactly when the guard and the walk need an answer, and following links would compare
-/// a path as resolved against entries as spelled. Folding puts both sides in one shape without
-/// touching the filesystem.
-fn absolute(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(current) => current.join(path),
-            Err(_) => path.to_path_buf(),
-        }
-    };
-    fold(&joined)
-}
-
-/// Folds `.` and `..` out of `path` component by component, leaving the filesystem alone.
-fn fold(path: &Path) -> PathBuf {
-    let mut folded = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => folded.push(prefix.as_os_str()),
-            Component::RootDir => folded.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            // A `..` that climbs above the root names the root itself, so a failed pop is the
-            // correct result: it keeps `/..` folded to `/`.
-            Component::ParentDir => {
-                folded.pop();
-            }
-            Component::Normal(part) => folded.push(part),
-        }
-    }
-    folded
+    Ok(discover::lexical_absolute(site_dir))
 }
 
 #[cfg(test)]
@@ -763,6 +996,118 @@ mod tests {
     }
 
     #[test]
+    fn a_planned_source_inside_the_site_dir_is_refused_before_the_site_is_emptied() {
+        // Both files the plan copies can live inside the site dir, and the commit empties that dir
+        // before it copies either. The plan refuses them while the last good build is still there,
+        // naming the source, the file that named it and the site dir (NFR-8, and D-14's reason for
+        // refusing rather than deleting, AAP 0.4.8).
+        type Setup = fn(&Path) -> (BuildOptions, PathBuf, Option<PathBuf>);
+        let cases: [(&str, Setup, &str); 2] = [
+            (
+                "an asset",
+                |workspace| {
+                    let input = workspace.join("slides");
+                    let site = input.join("site");
+                    write(&input.join("a.md"), "# Deck\n");
+                    let configured = options(&input, &site);
+                    build_site(&configured, &mut Diagnostics::new(false)).expect("the first build");
+                    // The user's own file appears inside the site dir, and the deck references it.
+                    write(&site.join("logo.png"), "the user's own bytes");
+                    write(&input.join("a.md"), "# Deck\n\n![Logo](site/logo.png)\n");
+                    (configured, site.join("logo.png"), None)
+                },
+                "asset '",
+            ),
+            (
+                "a favicon",
+                |workspace| {
+                    let input = workspace.join("slides");
+                    let site = input.join("site");
+                    write(&input.join("a.md"), "# Deck\n");
+                    build_site(&options(&input, &site), &mut Diagnostics::new(false))
+                        .expect("the first build");
+                    let config_file = input.join("mkslides.yml");
+                    write(&config_file, "slides:\n  favicon: site/fav.png\n");
+                    write(&site.join("fav.png"), "an icon of the user's own");
+                    let mut configured = options(&input, &site);
+                    configured.config.slides.favicon = Some(PathBuf::from("site/fav.png"));
+                    configured.config_file = Some(config_file.clone());
+                    configured.config_dir = Some(input.clone());
+                    (configured, site.join("fav.png"), Some(config_file))
+                },
+                "favicon ",
+            ),
+        ];
+
+        for (name, setup, prefix) in cases {
+            let workspace = workspace();
+            let (configured, source, referrer) = setup(workspace.path());
+            let site = configured.site_dir.clone();
+            let index_before = fs::read(site.join("index.html")).expect("read the first build");
+
+            let error = build_site(&configured, &mut Diagnostics::new(false))
+                .expect_err("a source the emptying would delete cannot be copied");
+
+            assert!(
+                matches!(error, MkslidesError::Other(_)),
+                "{name}: no AAP 0.4.7 row covers a source inside the site dir: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.starts_with(prefix), "{name}: {text}");
+            assert!(
+                text.contains(&source.display().to_string()),
+                "{name}: the source the user must move is named: {text}"
+            );
+            assert!(
+                text.contains(&site.display().to_string()),
+                "{name}: the site dir that would empty it is named: {text}"
+            );
+            assert!(
+                text.contains("is inside the site dir") && text.contains("it outside the site dir"),
+                "{name}: the message says what the build does and what to do about it: {text}"
+            );
+            if let Some(referrer) = referrer {
+                assert!(
+                    text.contains(&referrer.display().to_string()),
+                    "{name}: the file that named it is named: {text}"
+                );
+            }
+            assert!(
+                source.is_file(),
+                "{name}: the refusal happens before anything is deleted"
+            );
+            assert_eq!(
+                fs::read(site.join("index.html")).expect("read the index"),
+                index_before,
+                "{name}: the last good build is untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn an_asset_beside_the_site_dir_is_copied_rather_than_refused() {
+        // The containment test compares path components, so a directory whose name merely starts
+        // with the site dir's own is beside it, not inside it, and its files survive the emptying.
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = input.join("site");
+        write(&input.join("a.md"), "# Deck\n\n![Logo](site-2/logo.png)\n");
+        write(&input.join("site-2/logo.png"), "the user's own bytes");
+
+        build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("a source beside the site dir is an ordinary asset");
+
+        assert_eq!(
+            fs::read(site.join("site-2/logo.png")).expect("the copied asset is readable"),
+            b"the user's own bytes".as_slice()
+        );
+        assert!(
+            input.join("site-2/logo.png").is_file(),
+            "the source is still where the user keeps it"
+        );
+    }
+
+    #[test]
     fn a_site_dir_below_the_input_is_built_and_skipped_by_discovery() {
         let workspace = workspace();
         let input = workspace.path().join("slides");
@@ -804,6 +1149,151 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("site dir not writable: {}", site.display())
+        );
+    }
+
+    #[test]
+    fn an_unreadable_asset_source_is_not_reported_as_a_site_dir_failure() {
+        let workspace = workspace();
+        let site = workspace.path().join("site");
+        let source = workspace.path().join("slides/img/gone.png");
+        let jobs = [CopyJob {
+            source: source.clone(),
+            dest_rel: "img/gone.png".to_owned(),
+        }];
+
+        let error = copy_assets(&site, &site, &jobs)
+            .expect_err("a source that is not there cannot be copied");
+
+        assert!(
+            matches!(error, MkslidesError::Other(_)),
+            "an unreadable source has no AAP 0.4.7 row and is the generic variant: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(&source.display().to_string()),
+            "NFR-8: the diagnostic names the file the user must fix: {text}"
+        );
+        assert!(
+            !text.contains("site dir not writable"),
+            "the site dir is not what failed, so it must not be named: {text}"
+        );
+        // The reader's own detail follows the path: without it the user learns which file failed but
+        // not whether it is gone, a directory, or denied to them.
+        assert!(
+            text.len() > format!("cannot read the asset {}", source.display()).len(),
+            "the operating system's description rides in the message: {text}"
+        );
+    }
+
+    #[test]
+    fn a_reserved_name_collides_whatever_its_case_but_two_decks_differing_only_in_case_do_not() {
+        // macOS and Windows treat `Index.html` and `index.html` as one file (`NFR-5`), so a path that
+        // meets one of the tool's own names is compared case-folded. Two deck *sources* that differ
+        // only in case cannot coexist on those filesystems, so their pages stay a byte comparison.
+        type Setup = fn(&Path) -> BuildOptions;
+        let refusals: [(&str, Setup, [&str; 2]); 3] = [
+            (
+                "a deck spelled Index.md",
+                |workspace| {
+                    let input = workspace.join("upper-index-deck");
+                    write(&input.join("Index.md"), "# Upper index\n");
+                    options(&input, &workspace.join("site"))
+                },
+                ["deck ", "which is the site's listing page"],
+            ),
+            (
+                "an asset spelled Index.html",
+                |workspace| {
+                    let input = workspace.join("upper-asset");
+                    write(&input.join("a.md"), "# Deck\n\n[page](Index.html)\n");
+                    write(&input.join("Index.html"), "a page of the user's own");
+                    options(&input, &workspace.join("site"))
+                },
+                ["asset 'Index.html'", "would replace the page"],
+            ),
+            (
+                "a favicon spelled Index.html",
+                |workspace| {
+                    let input = workspace.join("upper-favicon");
+                    write(&input.join("a.md"), "# Deck\n");
+                    write(&input.join("Index.html"), "an icon of the user's own");
+                    let mut configured = options(&input, &workspace.join("site"));
+                    configured.config.slides.favicon = Some(PathBuf::from("Index.html"));
+                    configured.config_dir = Some(input.clone());
+                    configured
+                },
+                ["favicon ", "would replace the page"],
+            ),
+        ];
+
+        for (name, setup, fragments) in refusals {
+            let workspace = workspace();
+            let configured = setup(workspace.path());
+
+            let error = build_site(&configured, &mut Diagnostics::new(false))
+                .expect_err("a reserved name keeps its meaning in any case");
+
+            assert!(
+                matches!(error, MkslidesError::Other(_)),
+                "{name}: {error:?}"
+            );
+            let text = error.to_string();
+            for fragment in fragments {
+                assert!(text.contains(fragment), "{name}: {text}");
+            }
+            assert!(
+                !workspace.path().join("site").exists(),
+                "{name}: nothing is written"
+            );
+        }
+
+        // The counterpart: two decks whose pages differ only in case are two decks on a
+        // case-sensitive filesystem, and both pages are written.
+        let workspace = workspace();
+        let input = workspace.path().join("two-cases");
+        let site = workspace.path().join("site");
+        write(&input.join("a.md"), "# lower\n");
+        write(&input.join("A.md"), "# upper\n");
+
+        let outcome = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("two decks that differ in case are two decks");
+
+        assert_eq!(outcome.deck_count, 2);
+        assert!(
+            site.join("a.html").is_file() && site.join("A.html").is_file(),
+            "each deck keeps its own page"
+        );
+    }
+
+    #[test]
+    fn the_live_client_path_is_reserved_only_by_a_live_build() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        write(
+            &input.join("a.md"),
+            "# Deck\n\n[client](__mkslides/live.js)\n",
+        );
+        write(&input.join("__mkslides/live.js"), "the user's own script");
+
+        // `build` emits no client, so at that path the user's own file is an ordinary asset.
+        build_site(&options(&input, &site), &mut Diagnostics::new(false)).expect("a static build");
+        assert_eq!(
+            fs::read(site.join("__mkslides/live.js")).expect("the copied asset is readable"),
+            b"the user's own script".as_slice(),
+            "a static build has no client to protect"
+        );
+
+        // Under `serve` the path carries the live client, so the asset gives way with a warning.
+        let mut live = options(&input, &site);
+        live.live = true;
+        let outcome = build_site(&live, &mut Diagnostics::new(false)).expect("a live build");
+        assert_eq!(outcome.warnings_emitted, 1);
+        assert_eq!(
+            fs::read_to_string(site.join("__mkslides/live.js")).expect("the client is readable"),
+            crate::assets::LIVE_JS,
+            "the client keeps its own bytes"
         );
     }
 
@@ -1029,8 +1519,248 @@ mod tests {
         assert!(index.contains("href=\"talk.html\""), "{index}");
         assert_eq!(
             outcome.watch_paths,
-            vec![absolute(&deck)],
+            vec![discover::lexical_absolute(&deck)],
             "the one deck is the only source"
         );
+    }
+
+    #[test]
+    fn a_root_index_md_deck_is_refused_and_the_last_good_site_survives() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+        build_site(&options(&input, &site), &mut Diagnostics::new(false)).expect("the first build");
+        let index_before = fs::read(site.join("index.html")).expect("read the index");
+
+        let deck = input.join("index.md");
+        write(&deck, "# Deck called index\n\nbody index\n");
+        let error = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect_err("a deck cannot claim the listing page");
+
+        assert!(
+            matches!(error, MkslidesError::Other(_)),
+            "no AAP 0.4.7 row covers two producers of one path: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "deck {} would be written to the page 'index.html', which is the site's listing page; \
+                 rename the deck",
+                deck.display()
+            )
+        );
+        assert_eq!(
+            fs::read(site.join("index.html")).expect("read the index"),
+            index_before,
+            "the refusal is raised in the plan phase, so the last good site is untouched"
+        );
+        assert!(
+            !fs::read_to_string(site.join("index.html"))
+                .expect("read the index")
+                .contains("Deck called index"),
+            "the deck's page was not written over the listing page"
+        );
+    }
+
+    #[test]
+    fn a_single_file_path_named_index_md_is_refused_the_same_way() {
+        let workspace = workspace();
+        let deck = workspace.path().join("slides/index.md");
+        write(&deck, "# Index deck\n");
+        let site = workspace.path().join("site");
+
+        let error = build_site(&options(&deck, &site), &mut Diagnostics::new(false))
+            .expect_err("a single-file PATH cannot claim the listing page either");
+
+        assert!(matches!(error, MkslidesError::Other(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "deck {} would be written to the page 'index.html', which is the site's listing page; \
+                 rename the deck",
+                deck.display()
+            )
+        );
+        assert!(!site.exists(), "a refused plan writes nothing");
+    }
+
+    #[test]
+    fn two_decks_that_map_to_one_page_are_refused_naming_both() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        write(&input.join("a.md"), "# Lower case\n");
+        write(&input.join("a.MD"), "# Upper case\n");
+        let site = workspace.path().join("site");
+
+        let error = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect_err("two decks cannot share one page");
+
+        assert!(matches!(error, MkslidesError::Other(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "decks {} and {} both map to the page 'a.html'; rename one of them",
+                input.join("a.MD").display(),
+                input.join("a.md").display()
+            ),
+            "discovery's byte order names a.MD first, and both sources are named"
+        );
+        assert!(!site.exists(), "a refused plan writes nothing");
+    }
+
+    #[test]
+    fn an_asset_on_a_payload_path_warns_and_keeps_the_vendored_file() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        write(
+            &input.join("a.md"),
+            "# Deck\n\n[script](revealjs/dist/reveal.js)\n",
+        );
+        write(
+            &input.join("revealjs/dist/reveal.js"),
+            "the user's own bytes",
+        );
+
+        let mut lenient = Diagnostics::new(false);
+        let outcome = build_site(&options(&input, &site), &mut lenient)
+            .expect("a lenient run builds the site anyway");
+
+        assert_eq!(
+            outcome.warnings_emitted, 1,
+            "one skipped asset, one warning"
+        );
+        assert!(
+            !outcome
+                .watch_paths
+                .contains(&input.join("revealjs/dist/reveal.js")),
+            "a skipped asset is not watched: {:?}",
+            outcome.watch_paths
+        );
+        let written =
+            fs::read(site.join("revealjs/dist/reveal.js")).expect("the payload file is readable");
+        assert_ne!(
+            written.as_slice(),
+            b"the user's own bytes".as_slice(),
+            "the vendored payload keeps its own bytes"
+        );
+
+        let strict = build_site(&options(&input, &site), &mut Diagnostics::new(true))
+            .expect_err("--strict escalates the collision");
+        match strict {
+            MkslidesError::EscalatedWarning(text) => assert_eq!(
+                text,
+                format!(
+                    "asset 'revealjs/dist/reveal.js' referenced from {} collides with the payload \
+                     file 'revealjs/dist/reveal.js' and was not copied",
+                    input.join("a.md").display()
+                )
+            ),
+            other => panic!("expected an escalated warning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deck_on_a_payload_file_an_asset_on_a_page_and_a_favicon_collision_are_refused() {
+        // Five ways one site-relative path gets a second producer. Each is refused, naming both
+        // paths, without writing; a user asset on a payload path is the sixth and only warns, and has
+        // its own case above.
+        type Setup = fn(&Path) -> BuildOptions;
+        let cases: [(&str, Setup, [&str; 3]); 5] = [
+            (
+                "a deck on a payload file",
+                |workspace| {
+                    let input = workspace.join("payload-deck");
+                    write(
+                        &input.join("revealjs/plugin/notes/speaker-view.md"),
+                        "# Speaker view\n",
+                    );
+                    options(&input, &workspace.join("site"))
+                },
+                [
+                    "revealjs/plugin/notes/speaker-view.md",
+                    "would be written to the payload file \
+                     'revealjs/plugin/notes/speaker-view.html'",
+                    "rename the deck",
+                ],
+            ),
+            (
+                "an asset on the listing page",
+                |workspace| {
+                    let input = workspace.join("asset-on-index");
+                    write(&input.join("a.md"), "# Deck\n\n[listing](index.html)\n");
+                    write(&input.join("index.html"), "a page of the user's own");
+                    options(&input, &workspace.join("site"))
+                },
+                [
+                    "asset 'index.html'",
+                    "would replace the page 'index.html'",
+                    "a.md",
+                ],
+            ),
+            (
+                "an asset on a deck page",
+                |workspace| {
+                    let input = workspace.join("asset-on-page");
+                    write(&input.join("a.md"), "# Deck\n\n[page](b.html)\n");
+                    write(&input.join("b.md"), "# Deck B\n");
+                    write(&input.join("b.html"), "a page of the user's own");
+                    options(&input, &workspace.join("site"))
+                },
+                ["asset 'b.html'", "would replace the page 'b.html'", "a.md"],
+            ),
+            (
+                "a favicon on a page",
+                |workspace| {
+                    let input = workspace.join("favicon-on-page");
+                    write(&input.join("a.md"), "# Deck\n");
+                    write(&input.join("a.html"), "a page of the user's own");
+                    let mut configured = options(&input, &workspace.join("site"));
+                    configured.config.slides.favicon = Some(PathBuf::from("a.html"));
+                    configured.config_dir = Some(input.clone());
+                    configured
+                },
+                ["favicon ", "would replace the page 'a.html'", "a.html"],
+            ),
+            (
+                "an asset on the favicon",
+                |workspace| {
+                    let input = workspace.join("asset-on-favicon");
+                    write(&input.join("a.md"), "# Deck\n\n[icon](fav.png)\n");
+                    write(&input.join("fav.png"), "an icon of the user's own");
+                    let mut configured = options(&input, &workspace.join("site"));
+                    configured.config.slides.favicon = Some(PathBuf::from("fav.png"));
+                    configured.config_dir = Some(input.clone());
+                    configured
+                },
+                [
+                    "asset 'fav.png'",
+                    "would replace the favicon 'fav.png'",
+                    "a.md",
+                ],
+            ),
+        ];
+
+        for (name, setup, fragments) in cases {
+            let workspace = workspace();
+            let configured = setup(workspace.path());
+
+            let error = build_site(&configured, &mut Diagnostics::new(false))
+                .expect_err("one site-relative path has one producer");
+
+            assert!(
+                matches!(error, MkslidesError::Other(_)),
+                "{name}: no AAP 0.4.7 row covers it: {error:?}"
+            );
+            let text = error.to_string();
+            for fragment in fragments {
+                assert!(text.contains(fragment), "{name}: {text}");
+            }
+            assert!(
+                !configured.site_dir.exists(),
+                "{name}: a refused plan writes nothing"
+            );
+        }
     }
 }

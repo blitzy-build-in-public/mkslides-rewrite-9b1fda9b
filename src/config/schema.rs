@@ -46,11 +46,11 @@ const DEFAULT_INDEX_TITLE: &str = "Slides";
 
 /// Built-in value of [`Slides::theme`] (AAP 0.4.4): a stylesheet name under
 /// `revealjs/dist/theme/`, without its `.css` extension.
-const DEFAULT_THEME: &str = "black";
+pub const DEFAULT_THEME: &str = "black";
 
 /// Built-in value of [`Slides::highlight_theme`] (AAP 0.4.4): a highlight.js stylesheet name
 /// under `revealjs/plugin/highlight/`, without its `.css` extension.
-const DEFAULT_HIGHLIGHT_THEME: &str = "monokai";
+pub const DEFAULT_HIGHLIGHT_THEME: &str = "monokai";
 
 /// Built-in value of [`Slides::separator`] (AAP 0.4.4): the regular expression reveal.js's
 /// Markdown plugin splits horizontal slides on.

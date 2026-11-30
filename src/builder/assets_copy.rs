@@ -60,7 +60,7 @@ use std::path::{Component, Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 
-use crate::builder::discover::to_slash;
+use crate::builder::discover::{lexical_absolute, to_slash};
 use crate::config::schema::Config;
 
 /// Extension, without its dot, of a file that is a deck rather than an asset (FR-8).
@@ -209,8 +209,8 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
 pub fn resolve_asset(deck: &Path, asset: &str, root: &Path) -> AssetTarget {
     let reference = normalise_reference(asset);
     let target = file_part(&reference);
-    let root = fold_path(&absolute_path(root));
-    let deck = absolute_path(deck);
+    let root = lexical_absolute(root);
+    let deck = lexical_absolute(deck);
     let deck_dir = deck.parent().unwrap_or_else(|| Path::new(""));
 
     match found_at(&root, deck_dir, target) {
@@ -288,6 +288,55 @@ pub fn favicon_target(config: &Config, config_dir: Option<&Path>) -> FaviconTarg
     }
 }
 
+/// Why one [`copy`] failed, on the side of the operation that failed.
+///
+/// A copy reads one file and writes another, and a bare [`io::Error`] cannot say which side it came
+/// from. The difference is the diagnostic's: a destination the site dir will not take is `D-13`,
+/// naming the directory the user chose with `-d`, while a source that cannot be read is a file in
+/// the user's own input tree — the one thing they must change (`NFR-8`).
+#[derive(Debug)]
+pub enum CopyError {
+    /// The source file could not be read: it is missing, or its permissions refuse the read.
+    Source {
+        /// The file that was to be read.
+        source: PathBuf,
+        /// The operating system's description of why it could not be read.
+        error: io::Error,
+    },
+    /// The destination could not be assembled, created or written inside the site dir.
+    Destination {
+        /// The destination the job named, spelled as the copy would have written it.
+        destination: PathBuf,
+        /// The operating system's description of why it could not be written.
+        error: io::Error,
+    },
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CopyError::Source { source, error } => {
+                write!(
+                    formatter,
+                    "cannot read the asset {}: {error}",
+                    source.display()
+                )
+            }
+            CopyError::Destination { destination, error } => {
+                write!(formatter, "cannot write {}: {error}", destination.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for CopyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CopyError::Source { error, .. } | CopyError::Destination { error, .. } => Some(error),
+        }
+    }
+}
+
 /// Copies one job into `site_dir`, creating the directories it needs (`FR-8`).
 ///
 /// The destination is assembled one `/`-separated segment at a time from `dest_rel`, never by
@@ -297,14 +346,31 @@ pub fn favicon_target(config: &Config, config_dir: Option<&Path>) -> FaviconTarg
 ///
 /// # Errors
 ///
-/// Returns the underlying [`io::Error`] unchanged: a directory that cannot be created or a file
-/// that cannot be copied is the caller's `D-13` (`error: site dir not writable: <dir>`).
-pub fn copy(job: &CopyJob, site_dir: &Path) -> io::Result<()> {
-    let destination = copy_destination(site_dir, &job.dest_rel)?;
+/// The failure says which side of the copy it came from, because the two are different diagnostics
+/// (`NFR-8`): [`CopyError::Source`] is a file in the input tree that cannot be read, and
+/// [`CopyError::Destination`] is the site dir refusing a file — a `dest_rel` this module will not
+/// assemble included. The source is opened before anything is created, so a read-side failure is
+/// classified as one even when the site dir is writable as well.
+pub fn copy(job: &CopyJob, site_dir: &Path) -> Result<(), CopyError> {
+    // Opening the source is what separates the two sides: this failure belongs to the input tree.
+    // The copy below reopens it through `fs::copy`, which also carries the file's permissions over.
+    fs::File::open(&job.source).map_err(|error| CopyError::Source {
+        source: job.source.clone(),
+        error,
+    })?;
+    let destination =
+        copy_destination(site_dir, &job.dest_rel).map_err(|error| CopyError::Destination {
+            destination: site_dir.join(&job.dest_rel),
+            error,
+        })?;
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|error| CopyError::Destination {
+            destination: destination.clone(),
+            error,
+        })?;
     }
-    fs::copy(&job.source, &destination)?;
+    fs::copy(&job.source, &destination)
+        .map_err(|error| CopyError::Destination { destination, error })?;
     Ok(())
 }
 
@@ -345,7 +411,7 @@ fn found_at(root: &Path, deck_dir: &Path, target: &str) -> Found {
         // must not produce a `D-10` naming nothing.
         return Found::NotAnAsset;
     }
-    let candidate = fold_path(&deck_dir.join(target));
+    let candidate = lexical_absolute(&deck_dir.join(target));
     let dest_rel = match candidate.strip_prefix(root) {
         Ok(inside) => to_slash(inside),
         Err(_) => {
@@ -387,46 +453,6 @@ fn relative_slash(root: &Path, target: &Path) -> String {
         relative.push(component.as_os_str());
     }
     to_slash(&relative)
-}
-
-/// Folds `.` and `..` in `path` lexically, without touching the filesystem.
-///
-/// `fs::canonicalize` is deliberately not used: it fails for a path that does not exist, which is
-/// exactly the case `D-10` has to name, and it resolves symbolic links, which would make one
-/// reference resolve to two different destinations depending on the state of the tree. Folding a
-/// `..` above the root leaves it at the root, because there is nothing above a filesystem root.
-fn fold_path(path: &Path) -> PathBuf {
-    let mut folded = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => folded.push(prefix.as_os_str()),
-            Component::RootDir => folded.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => match folded.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    folded.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                None | Some(Component::ParentDir | Component::CurDir) => folded.push(".."),
-            },
-            Component::Normal(part) => folded.push(part),
-        }
-    }
-    folded
-}
-
-/// `path` made absolute against the current directory, or unchanged when it already is.
-///
-/// A directory that cannot be read falls back to the path as given; both sides of every containment
-/// test go through here, so they stay comparable even then.
-fn absolute_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    match std::env::current_dir() {
-        Ok(current) => current.join(path),
-        Err(_) => path.to_path_buf(),
-    }
 }
 
 /// The percent-decoded spelling of `target`, when it differs from `target` itself.
@@ -933,19 +959,87 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_missing_source_names_the_source_not_the_site_dir() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let site = directory.path().join("site");
+        let source = directory.path().join("slides/img/gone.png");
+        let job = CopyJob {
+            source: source.clone(),
+            dest_rel: "img/gone.png".to_owned(),
+        };
+
+        let error = copy(&job, &site).expect_err("a missing source cannot be read");
+
+        match &error {
+            CopyError::Source {
+                source: named,
+                error: cause,
+            } => {
+                assert_eq!(named, &source, "the failure names the unreadable source");
+                assert_eq!(cause.kind(), ErrorKind::NotFound, "the OS detail is kept");
+            }
+            other => panic!("expected a source-side failure, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("cannot read the asset"), "{text}");
+        assert!(text.contains(&source.display().to_string()), "{text}");
+        assert!(
+            !site.exists(),
+            "a failed read creates nothing in the site dir"
+        );
+    }
+
+    #[test]
+    fn copying_into_a_destination_the_site_dir_cannot_take_names_it() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("pic.png");
+        write(&source, "png bytes\n");
+        let site = directory.path().join("site");
+        write(&site, "a file, not a directory");
+        let job = CopyJob {
+            source,
+            dest_rel: "img/pic.png".to_owned(),
+        };
+
+        let error = copy(&job, &site).expect_err("a regular file cannot become the site dir");
+
+        let expected = site.join("img/pic.png");
+        match &error {
+            CopyError::Destination { destination, .. } => {
+                assert_eq!(destination, &expected, "the failure names the destination");
+            }
+            other => panic!("expected a destination-side failure, got {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("cannot write"), "{text}");
+        assert!(text.contains(&expected.display().to_string()), "{text}");
+    }
+
+    #[test]
     fn copying_refuses_a_destination_outside_the_site_dir() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let source = directory.path().join("pic.png");
         write(&source, "png bytes\n");
+        let site = directory.path().join("site");
         let job = CopyJob {
             source,
             dest_rel: "../escape.png".to_owned(),
         };
 
-        let error = copy(&job, &directory.path().join("site"))
-            .expect_err("a traversing destination is refused");
+        let error = copy(&job, &site).expect_err("a traversing destination is refused");
 
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        // A destination this module will not assemble is still the site dir's refusal, not the
+        // source's: the file it points at is readable, so only the destination can be at fault.
+        match &error {
+            CopyError::Destination {
+                destination,
+                error: cause,
+            } => {
+                assert_eq!(destination, &site.join("../escape.png"));
+                assert_eq!(cause.kind(), ErrorKind::InvalidInput);
+            }
+            other => panic!("expected a destination-side failure, got {other:?}"),
+        }
         assert!(!directory.path().join("escape.png").exists());
     }
 }

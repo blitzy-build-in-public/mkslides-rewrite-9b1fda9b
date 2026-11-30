@@ -235,14 +235,21 @@ fn deck_for(source: PathBuf, relative: &Path) -> Deck {
     }
 }
 
-/// Resolves `path` to an absolute path and folds its `.` and `..` components lexically.
+/// Resolves `path` against the current directory and folds its `.` and `..` components lexically.
+///
+/// This is the crate's one lexical-normalisation helper. The walk's site-dir comparison
+/// ([`keep_entry`]), the input and site-dir guards, the path set `serve` watches and asset
+/// resolution all call it, so two spellings of one location are put in one shape wherever
+/// containment is decided, and no two stages can disagree about it.
 ///
 /// Not `fs::canonicalize`: the site dir usually does not exist on a first build, so canonicalising
-/// it would fail exactly when the site-dir skip rule has to work, and following links would compare
-/// the site dir by its target while the walk compares entry paths as spelled. Folding components
-/// instead puts both sides in the same shape without touching the filesystem. The cost is that a
-/// site dir reached through a symlink is compared as written, which no build depends on.
-fn lexical_absolute(path: &Path) -> PathBuf {
+/// it would fail exactly when the site-dir skip rule and the `D-14` guard have to work; it also
+/// fails for an asset that is missing, which `D-10` still has to name by its intended location; and
+/// following links would compare the site dir by its target while the walk compares entry paths as
+/// spelled. Folding components instead puts both sides in the same shape without touching the
+/// filesystem. The cost is that a location reached through a symlink is compared as written, which
+/// no build depends on.
+pub(crate) fn lexical_absolute(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -257,6 +264,11 @@ fn lexical_absolute(path: &Path) -> PathBuf {
 }
 
 /// Folds `.` and `..` out of `path` component by component, leaving the filesystem alone.
+///
+/// A `..` cancels the component before it, and one with nothing left to cancel stays: `/..` folds
+/// to `/` because there is nothing above a filesystem root, while `../x` folds to `../x`, so a
+/// relative path that climbs out of its own start keeps its place instead of being rewritten into
+/// a different relative path.
 fn fold_components(path: &Path) -> PathBuf {
     let mut folded = PathBuf::new();
     for component in path.components() {
@@ -264,11 +276,15 @@ fn fold_components(path: &Path) -> PathBuf {
             Component::Prefix(prefix) => folded.push(prefix.as_os_str()),
             Component::RootDir => folded.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
-            // A `..` that climbs above the root names the root itself, so a failed pop is the
-            // correct result: it keeps `/..` folded to `/`.
-            Component::ParentDir => {
-                folded.pop();
-            }
+            Component::ParentDir => match folded.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    folded.pop();
+                }
+                // A `..` that climbs above the root names the root itself, so leaving the path
+                // alone is the correct result: it keeps `/..` folded to `/`.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => folded.push(".."),
+            },
             Component::Normal(part) => folded.push(part),
         }
     }
@@ -571,5 +587,20 @@ mod tests {
             PathBuf::from("/a/c")
         );
         assert_eq!(lexical_absolute(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn lexical_normalisation_keeps_a_parent_dir_with_nothing_left_to_cancel() {
+        assert_eq!(fold_components(Path::new("../x")), PathBuf::from("../x"));
+        assert_eq!(
+            fold_components(Path::new("../../x")),
+            PathBuf::from("../../x")
+        );
+        assert_eq!(
+            fold_components(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(fold_components(Path::new("./../a")), PathBuf::from("../a"));
+        assert_eq!(fold_components(Path::new("/../a")), PathBuf::from("/a"));
     }
 }

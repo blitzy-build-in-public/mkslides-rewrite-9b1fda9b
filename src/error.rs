@@ -341,6 +341,26 @@ pub enum Warning {
         root: PathBuf,
     },
 
+    /// A referenced asset whose destination is a payload file, so the copy is skipped: the payload
+    /// the site cannot work without keeps its own bytes (`FR-7`).
+    ///
+    /// Not a row of AAP 0.4.7 — the table has no asset-versus-payload case — so it carries no
+    /// D-number. It is reported and skipped in the same shape as `D-11`: the payload is written on
+    /// every build and no page could stand in for it, while the site renders without the user's copy
+    /// at that path. `--strict` escalates it like any other warning.
+    #[error(
+        "asset '{asset}' referenced from {} collides with the payload file '{payload}' and was not copied",
+        .deck.display()
+    )]
+    AssetOnPayloadPath {
+        /// The asset's path relative to `PATH`, which is also the site path it would have taken.
+        asset: String,
+        /// The deck that references it.
+        deck: PathBuf,
+        /// The site-relative payload path it would have replaced.
+        payload: String,
+    },
+
     /// `D-15`: no `*.md` file was found under `PATH`. `index.html` is still written, carrying its
     /// empty-state message.
     #[error("no Markdown files found under {}", escaped_path(.path))]
@@ -571,6 +591,14 @@ mod tests {
                     root: PathBuf::from("slides"),
                 },
                 "asset '../shared/logo.png' referenced from b.md resolves outside slides and was not copied",
+            ),
+            (
+                Warning::AssetOnPayloadPath {
+                    asset: "revealjs/dist/reveal.js".to_string(),
+                    deck: PathBuf::from("b.md"),
+                    payload: "revealjs/dist/reveal.js".to_string(),
+                },
+                "asset 'revealjs/dist/reveal.js' referenced from b.md collides with the payload file 'revealjs/dist/reveal.js' and was not copied",
             ),
             (
                 Warning::NoMarkdown {

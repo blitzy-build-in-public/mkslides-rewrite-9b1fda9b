@@ -188,6 +188,12 @@ relative path in byte order; the extension is compared case-insensitively, hidde
 skipped, and symlinked directories are not descended into. For a file `PATH`, that file is the only deck.
 `a/b/deck.md` becomes `a/b/deck.html`, and a deck at the root of a file `PATH` becomes `<name>.html`.
 
+`index.html` is the listing page and is reserved, so a deck whose own page would be that page — a root
+`index.md`, or a file `PATH` spelled `index.md` — is refused with exit 1 and an error naming the deck and the
+page. Two decks that would share one page, such as `a.md` beside `a.MD`, are refused the same way, with an error
+naming both. Nothing is written in either case, and `COMPATIBILITY.md` DR-24 states the whole rule, the other
+site-relative collisions included.
+
 ```text
 <site>/
 ├── index.html                  one page listing every deck, always written
@@ -347,12 +353,15 @@ accidental divergence fails the suite.
 
 ### How each claim is verified, and what happens when a check disagrees
 
-Every row of the register rests on a check run against the installed 2.0.24, never on recall, and the checks
-are executable: the deviation-register stage of `tests/parity/generate_upstream.sh` reads the release it has
-just installed and asserts each row's upstream column against it. Each check prints one line on stderr naming
-its row, and a contradiction fails the run quoting the row, the value recorded in the register and the value
-the installed package actually gives. DR-20 is the one row that rests on no upstream read — it records a pin
-this project holds for its own MSRV — and `cargo +1.85.0 build --locked` is what checks it.
+Every row of the register but two rests on a check run against the installed 2.0.24, never on recall, and the
+checks are executable: the deviation-register stage of `tests/parity/generate_upstream.sh` reads the release it
+has just installed and asserts each such row's upstream column against it. Each check prints one line on stderr
+naming its row, and a contradiction fails the run quoting the row, the value recorded in the register and the
+value the installed package actually gives. The two rows no upstream read settles are DR-20 and DR-24. DR-20
+records a pin this project holds for its own MSRV, and `cargo +1.85.0 build --locked` is what checks it. DR-24
+records what upstream's own build does with two producers of one site-relative path — the last writer wins —
+and only a build of such an input shows that, never a read of the package; the row is checked from this side
+instead, by the collision cases in `src/builder/mod.rs` and their end-to-end counterparts in `tests/builder.rs`.
 
 | Claim class | Check | If the check contradicts the register |
 |-------------|-------|----------------------------------------|
@@ -364,13 +373,16 @@ this project holds for its own MSRV — and `cargo +1.85.0 build --locked` is wh
 | Template variables and index links (DR-14, DR-15, DR-16) | It reads the packaged `index.html.jinja` and `slideshow.html.jinja` and asserts every variable each row names, plus the `?showNotes=true`, `?print-pdf` and `?print-pdf&showNotes=separate-page` link suffixes. | The upstream column is corrected; the contract is unchanged. |
 | Preview transport (DR-10) | It checks that the installed `mkslides/serve.py` is built on `livereload`, a local HTTP server. | The upstream column is corrected; the contract is unchanged. The request's core objective and assumption A1 fix the Webview here. |
 | Markdown rendering location (assumption A3) | It reads the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it. | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
+| Deck page and site-path collisions (DR-24) | The collision cases in `src/builder/mod.rs` — `a_root_index_md_deck_is_refused_and_the_last_good_site_survives`, `a_single_file_path_named_index_md_is_refused_the_same_way`, `two_decks_that_map_to_one_page_are_refused_naming_both`, `an_asset_on_a_payload_path_warns_and_keeps_the_vendored_file` and `a_deck_on_a_payload_file_an_asset_on_a_page_and_a_favicon_collision_are_refused` — together with their end-to-end counterparts in `tests/builder.rs`, `a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives` and `two_decks_that_map_to_one_page_are_refused`. | A contradiction is a defect in the code, not a correction to the row: the refusals are the request's output layout (`FR-5`, `FR-7`, `FR-9`), `NFR-8` requires each to name what the user must change, and the row's upstream column records behaviour no check here re-reads. |
 | `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle`, failing unless exactly one `raw-window-handle v` line appears and it reads `raw-window-handle v0.6.2`. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
 
-Every check but the last is performed on every parity run —
+Every check but the last two is performed on every parity run —
 `PARITY_PYTHON="$(command -v python3)" cargo test --test parity -- --ignored`, which the Ubuntu job in
 `.github/workflows/ci.yml` runs — because the harness runs the stage against the release it has just installed.
+The two it does not run are the collision row, whose cases live in the crate's own test targets, and the pairing
+gate, whose check is the `cargo tree` step.
 
-Apart from the Markdown row, a contradicting check corrects the upstream column of the
+Apart from the Markdown row, a contradicting parity check corrects the upstream column of the
 register and nothing else: AAP A2 makes the request's contract authoritative, so the Rust
 implementation is never changed to follow upstream.
 
