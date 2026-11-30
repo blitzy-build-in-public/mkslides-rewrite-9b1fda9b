@@ -50,17 +50,31 @@
 //! first step, which covers the case where the loop was built successfully and the WebView runtime
 //! is missing.
 //!
-//! # One departure from the plan's prose, recorded rather than faked
+//! # Page-driven window title (`AAP 0.9.4`)
 //!
-//! * AAP 0.9.4 says the window title follows the page's `<title>`. `wry` 0.53.5 exposes no
-//!   page-title-changed hook, so the OS window title is the static `"mkslides"`; the page's own
-//!   `<title>` still drives `document.title`, which is what the preview's tests assert.
+//! AAP 0.9.4 makes the window title the displayed page's own `<title>` — the index page's
+//! `index.title`, a deck's deck title — driven by the page. `build_webview` registers `wry`'s
+//! document-title-changed handler for that, and the handler applies every title the page reports to
+//! the window through `tao`'s `Window::set_title`; `WINDOW_TITLE` is only what the window shows
+//! until the first page has reported one.
+//!
+//! The window is held in an [`Rc`] because that handler is `'static` while `tao`'s `Window` is not
+//! `Clone`: the one window this thread owns needs an owned handle that outlives the call which built
+//! it. `Rc` rather than `Arc` because the handler never leaves the loop's thread, and neither does
+//! the window. That is what makes `set_title` safe to reach from inside a page event: `wry` runs the
+//! handler on the thread that owns the window on every platform — webkitgtk's `title` notify signal,
+//! WebView2's `DocumentTitleChanged` event and WKWebView's title KVO all fire on the main thread,
+//! which is the thread `tao`'s loop runs on — and on Linux `set_title` queues a window request for
+//! that same loop instead of driving GTK re-entrantly. A page that carries no `<title>` reports the
+//! empty string, which the handler ignores, so the window keeps the title it already had.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
@@ -84,10 +98,11 @@ use crate::error::{report_error, Diagnostics, MkslidesError, Warning};
 use crate::preview::protocol;
 use crate::watcher::{TrackedSet, WatchHandle};
 
-/// The OS window title.
+/// The title the window opens with, until the displayed page has reported its own (`AAP 0.9.4`).
 ///
-/// Static because `wry` 0.53.5 has no page-title-changed hook; see the module header. The page's own
-/// `<title>` is unaffected and still sets `document.title`.
+/// An initial title only, not the window's title for the run: [`build_webview`] registers `wry`'s
+/// document-title-changed handler, and from the first page's `<title>` onward the title follows the
+/// page. See the module header.
 const WINDOW_TITLE: &str = "mkslides";
 
 /// Initial window width in logical pixels.
@@ -295,7 +310,7 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
     // The window must outlive the WebView, and both may only be touched from this thread. Neither
     // is dropped on the way out — the loop below ends the process rather than returning — so the
     // teardown path does that explicitly.
-    let window = build_window(&event_loop)?;
+    let window = Rc::new(build_window(&event_loop)?);
     let webview = build_webview(&window, &site_dir)?;
 
     #[cfg(debug_assertions)]
@@ -322,6 +337,7 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
         watcher,
         building: false,
         pending: false,
+        worker: None,
     };
 
     // `EventLoop::run` returns `!`, which is what satisfies this function's `Result`: the process
@@ -460,9 +476,11 @@ fn no_webview_runtime(detail: impl Into<String>) -> MkslidesError {
 
 /// Creates the native window the WebView renders into.
 ///
-/// The title is the static one for the reason the module header records. A failure here is `D-16`
-/// like any other: to the user the windowing system is part of "the WebView runtime", and the
-/// guidance line names what to install.
+/// The title it carries away is [`WINDOW_TITLE`], which is only the title the window shows until a
+/// page reports its own: [`build_webview`]'s document-title-changed handler makes the title a
+/// function of the displayed page from then on (`AAP 0.9.4`). A failure here is `D-16` like any
+/// other: to the user the windowing system is part of "the WebView runtime", and the guidance line
+/// names what to install.
 fn build_window(event_loop: &EventLoop<CustomEvent>) -> Result<Window, MkslidesError> {
     WindowBuilder::new()
         .with_title(WINDOW_TITLE)
@@ -482,14 +500,29 @@ fn build_window(event_loop: &EventLoop<CustomEvent>) -> Result<Window, MkslidesE
 /// `build(&window)`, which `wry` documents as X11-only; going through the box is what makes Wayland
 /// and X11 both work (AAP 0.3.3, 0.6.1). `tao` adds that box to every window it builds, so the
 /// fallback to the window itself is reached only if that default were ever turned off.
-fn build_webview(window: &Window, site_dir: &Path) -> Result<WebView, MkslidesError> {
+///
+/// The document-title-changed handler registered below is what gives the window the displayed
+/// page's own `<title>` (`AAP 0.9.4`). It owns a second handle to the window — an [`Rc`] clone of
+/// the caller's — because `wry` keeps the handler for the WebView's whole life, which outlives the
+/// borrow this function takes, while `tao`'s `Window` is not `Clone`. It never crosses a thread:
+/// `wry` raises that handler on the thread that owns the window, the thread `tao`'s loop runs on,
+/// which is therefore the thread `Window::set_title` is reached from.
+fn build_webview(window: &Rc<Window>, site_dir: &Path) -> Result<WebView, MkslidesError> {
     let root = site_dir.to_path_buf();
+    let title_window = Rc::clone(window);
 
     let builder = WebViewBuilder::new()
         .with_custom_protocol(PROTOCOL_SCHEME.to_owned(), move |_webview_id, request| {
             protocol::handle(root.as_path(), request)
         })
-        .with_url(ENTRY_URL);
+        .with_url(ENTRY_URL)
+        .with_document_title_changed_handler(move |title: String| {
+            // A page that carries no `<title>` reports the empty string; the window then keeps the
+            // title it already had instead of going blank (`AAP 0.9.4`).
+            if !title.trim().is_empty() {
+                title_window.set_title(&title);
+            }
+        });
 
     // One builder, two platform tails: only the container the WebView is packed into differs.
     #[cfg(target_os = "linux")]
@@ -677,6 +710,78 @@ fn rebuild_options(
 /// text, so it can travel from the worker thread to the loop without moving the typed error.
 type RebuildResult = Result<BuildOutcome, String>;
 
+/// The failure a rebuild owes the loop when its worker ended without reporting one (`FR-12`).
+///
+/// It is worded as a failed rebuild, not as a crash, because that is how the loop treats it: the
+/// one sentence is printed on `stderr` and painted into the overlay, and the next successful
+/// rebuild clears both (AAP 0.4.9). The panic payload is carried after it when there is one — the
+/// hook has already printed where the panic happened, and the payload is what says what happened.
+fn rebuild_stopped(panic: Option<Box<dyn std::any::Any + Send>>) -> String {
+    let detail = panic.as_deref().and_then(|payload| {
+        payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+    });
+
+    format!(
+        "the rebuild stopped unexpectedly: {}",
+        detail.unwrap_or("the worker thread ended without reporting a result")
+    )
+}
+
+/// The rebuild results the loop can act on this iteration, including the one a dead worker owes
+/// (`FR-12`, AAP 0.4.9).
+///
+/// Every result already on the channel comes first, in the order the workers sent them.
+/// `Disconnected` is read exactly like `Empty`, and deliberately not as "a rebuild finished": the
+/// `Shell` that calls this holds the sending half for the whole life of the loop, so the channel
+/// cannot be disconnected while it runs, and a `try_recv` that ever said so would still mean
+/// nothing is waiting to be read.
+///
+/// When the channel held nothing, a rebuild is in flight, and that rebuild's worker has ended
+/// anyway, the handle is taken and joined — which returns at once, because the thread is already
+/// over — and the channel is then read once more, because a result the worker sent just before it
+/// ended is guaranteed to be there once its thread has been joined. Only a worker whose second read
+/// is empty owes nothing, and that silence becomes the one failure this rebuild owes. Without the
+/// fallback, `building` would stay set for the life of the process: every later
+/// [`CustomEvent::Changed`] would only set `pending`, no rebuild would ever run again, and the loop
+/// would keep asking to wake for a result that is never coming — hot reload dead, and nothing said
+/// about it (`FR-12`, AAP 0.4.9).
+fn take_outcomes(
+    results: &Receiver<RebuildResult>,
+    worker: &mut Option<JoinHandle<()>>,
+    building: bool,
+) -> Vec<RebuildResult> {
+    let mut outcomes = Vec::new();
+
+    // `Err` ends the drain whichever half it is: `Empty` is "nothing more yet", and `Disconnected`
+    // means exactly the same here, because the `Shell` that calls this holds the sending half for as
+    // long as the loop runs — reading it as "a rebuild finished" would invent a result nobody sent.
+    while let Ok(result) = results.try_recv() {
+        outcomes.push(result);
+    }
+
+    if outcomes.is_empty() && building && worker.as_ref().is_some_and(JoinHandle::is_finished) {
+        // Joining a thread `is_finished` has already reported over returns immediately; its `Err`
+        // half is the payload the worker panicked with, and `None` is a thread that ended without
+        // panicking.
+        let panic = worker.take().and_then(|handle| handle.join().err());
+        // A result the worker sent between the drain above and the join is on the channel now and
+        // was not read yet, so the channel is read again before its silence is believed: the
+        // rebuild that reported is applied, and only a worker that reported nothing becomes the
+        // failure this rebuild owes.
+        while let Ok(result) = results.try_recv() {
+            outcomes.push(result);
+        }
+        if outcomes.is_empty() {
+            outcomes.push(Err(rebuild_stopped(panic)));
+        }
+    }
+
+    outcomes
+}
+
 /// Everything the event loop carries from one iteration to the next.
 ///
 /// One instance lives for the whole loop, owned by the closure [`run`] hands to `tao`. The WebView,
@@ -684,7 +789,8 @@ type RebuildResult = Result<BuildOutcome, String>;
 /// take them and drop them in the order the platform requires: the WebView first, then the watcher,
 /// then the site tree whose changes the watcher reported. The `TempDir` is `Some` from construction
 /// until the teardown takes it, so its absence is what makes a second close event a no-op, and
-/// `building`/`pending` are the only flags kept beside it (AAP 0.9.2).
+/// everything else here is rebuild bookkeeping — the two flags and the handle of the one rebuild
+/// that may be in flight (AAP 0.9.2).
 ///
 /// What a rebuild reads is fixed for the life of the loop — the input, the `-f` argument that
 /// selects the config file, `--strict` and `live` — while everything else it needs, the
@@ -737,13 +843,27 @@ struct Shell {
     building: bool,
     /// A change arrived while a rebuild was in flight, so exactly one more run is owed.
     pending: bool,
+    /// The worker thread of the rebuild in flight, `None` while no rebuild runs.
+    ///
+    /// Kept for the one case the result channel cannot report: a worker that dies without sending
+    /// leaves the channel silent, and only its handle can say the thread is over. [`take_outcomes`]
+    /// takes and joins it on that evidence, so the rebuild still fails visibly and `building` is
+    /// cleared (`FR-12`, AAP 0.4.9). Nothing joins it otherwise, and dropping it only detaches a
+    /// thread that has already put its result on the channel or is about to.
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Shell {
     /// Drains every finished rebuild, applies each, and starts the run that queued up behind it.
+    ///
+    /// What a drain can find is [`take_outcomes`]'s business, and that includes the failure a worker
+    /// that ended without reporting owes: either way this loop is the one place that clears
+    /// `building` and the worker handle for a result it is about to apply, so the flags describe at
+    /// most one rebuild in flight (`FR-12`, AAP 0.4.9).
     fn drain(&mut self) {
-        while let Ok(result) = self.results_rx.try_recv() {
+        for result in take_outcomes(&self.results_rx, &mut self.worker, self.building) {
             self.building = false;
+            self.worker = None;
             self.apply(result);
             if self.pending {
                 self.pending = false;
@@ -782,6 +902,12 @@ impl Shell {
     /// renders every page in memory and commits afterwards (AAP 0.9.1, `PF-2`), which is what keeps
     /// the last good site on screen when the edit that triggered this rebuild does not render. Do
     /// not "optimise" that by emptying the site first.
+    ///
+    /// The successful spawn's handle is kept, and the body is guarded against a panic, because the
+    /// two together are what keep a rebuild from being lost: a worker that dies without reporting
+    /// would leave `building` set for the life of the loop and end hot reload silently, so the guard
+    /// turns its panic into this rebuild's failure and [`take_outcomes`] catches whatever the guard
+    /// cannot (`FR-12`, AAP 0.4.9).
     fn start_rebuild(&mut self) {
         let input = self.input.clone();
         let site_dir = self.site_dir.clone();
@@ -797,16 +923,25 @@ impl Shell {
         let spawned = std::thread::Builder::new()
             .name("mkslides-rebuild".to_owned())
             .spawn(move || {
-                let mut diagnostics = Diagnostics::new(strict);
-                let result = rebuild_options(
-                    config_file.as_deref(),
-                    &input,
-                    &site_dir,
-                    live,
-                    &mut diagnostics,
-                )
-                .and_then(|options| build_site(&options, &mut diagnostics))
-                .map_err(|error| error.to_string());
+                // A panic here would end this thread before it reports, and a rebuild that reports
+                // nothing is a rebuild the loop waits for forever (`FR-12`, AAP 0.4.9). The guard
+                // turns the panic into this rebuild's failure, so it takes the path a failed build
+                // takes — one `error:` line, the overlay over the intact page, and the next
+                // successful rebuild clears both. The panic hook is left alone: a panic in this
+                // product is a bug, and its location belongs on `stderr`.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut diagnostics = Diagnostics::new(strict);
+                    rebuild_options(
+                        config_file.as_deref(),
+                        &input,
+                        &site_dir,
+                        live,
+                        &mut diagnostics,
+                    )
+                    .and_then(|options| build_site(&options, &mut diagnostics))
+                    .map_err(|error| error.to_string())
+                }))
+                .unwrap_or_else(|panic| Err(rebuild_stopped(Some(panic))));
                 // The receiver is gone only once the loop has ended, in which case the process is
                 // already exiting and there is nothing left to report the result to.
                 let _ = sender.send(result);
@@ -816,11 +951,17 @@ impl Shell {
                 let _ = proxy.send_event(CustomEvent::Rebuilt);
             });
 
-        if let Err(error) = spawned {
-            // A thread the OS refuses to start is reported exactly like a failed rebuild, so the
-            // user sees the reason in the window instead of a preview that silently stops updating.
-            self.building = false;
-            self.apply(Err(format!("could not start the rebuild: {error}")));
+        match spawned {
+            // The handle is the only evidence a worker that never reports leaves behind, so it is
+            // kept until a result is applied (`FR-12`, AAP 0.4.9).
+            Ok(handle) => self.worker = Some(handle),
+            Err(error) => {
+                // A thread the OS refuses to start is reported exactly like a failed rebuild, so
+                // the user sees the reason in the window instead of a preview that silently stops
+                // updating.
+                self.building = false;
+                self.apply(Err(format!("could not start the rebuild: {error}")));
+            }
         }
     }
 
@@ -958,9 +1099,10 @@ fn spawn_auto_close(event_loop: &EventLoop<CustomEvent>) {
 #[cfg(test)]
 mod tests {
     // These cover the pure parts: the two script payloads this module builds — the overlay's, and the
-    // reload's page list — the display probe, the configuration reload every rebuild starts with, and
-    // the constants that pin the live-client contract. Everything else here needs a window, a display
-    // and a process that ends itself, which is `tests/webview_smoke.rs`'s job.
+    // reload's page list — the display probe, the configuration reload every rebuild starts with, the
+    // outcomes a rebuild worker leaves behind, and the constants that pin the live-client contract.
+    // Everything else here needs a window, a display and a process that ends itself, which is
+    // `tests/webview_smoke.rs`'s job.
 
     use super::*;
 
@@ -1355,6 +1497,140 @@ mod tests {
             diagnostics.warnings_emitted(),
             0,
             "the absence is silent, under --strict too (AAP 0.4.9)"
+        );
+    }
+
+    /// Waits until the thread behind `worker` has ended, polling `is_finished` rather than sleeping a
+    /// fixed span, so the wait lasts exactly as long as the thread does.
+    fn wait_until_finished(worker: &Option<JoinHandle<()>>) {
+        let handle = worker.as_ref().expect("a worker handle to wait on");
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the worker thread did not end within the test's patience"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// A worker that dies without reporting is the finding this pins: nothing is on the channel, so
+    /// without the handle the rebuild would never be applied and `building` would stay set for the
+    /// life of the loop. The handle yields exactly one failure, and it is taken and joined
+    /// (`FR-12`, AAP 0.4.9).
+    #[test]
+    fn take_outcomes_turns_a_worker_that_died_silent_into_one_failure() {
+        // The sending half stays alive for the whole test, exactly as `Shell`'s does, so this is the
+        // `Empty` case and not the one `Shell` cannot reach.
+        let (_results_tx, results_rx) = mpsc::channel();
+        let mut worker = Some(std::thread::spawn(|| {
+            panic!("the rebuild worker died");
+        }));
+        wait_until_finished(&worker);
+
+        let outcomes = take_outcomes(&results_rx, &mut worker, true);
+
+        assert!(
+            worker.is_none(),
+            "the dead worker's handle is taken and joined"
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        match outcomes.into_iter().next() {
+            Some(Err(message)) => assert!(
+                message.contains("the rebuild stopped unexpectedly"),
+                "{message}"
+            ),
+            other => panic!("expected exactly one failure, got {other:?}"),
+        }
+    }
+
+    /// The other two states owe nothing: a worker that is still running has not failed, and a worker
+    /// whose thread has ended owes nothing while no rebuild is in flight for it. Neither may be
+    /// misread as a dead worker (`FR-12`).
+    #[test]
+    fn take_outcomes_yields_nothing_while_the_worker_runs_or_no_rebuild_is_in_flight() {
+        let (_results_tx, results_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut worker = Some(std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        }));
+
+        assert!(
+            take_outcomes(&results_rx, &mut worker, true).is_empty(),
+            "a worker that is still running owes no result"
+        );
+        assert!(worker.is_some(), "a live worker keeps its handle");
+
+        // Let the thread end, then ask again with nothing in flight.
+        let _ = release_tx.send(());
+        wait_until_finished(&worker);
+
+        assert!(
+            take_outcomes(&results_rx, &mut worker, false).is_empty(),
+            "no rebuild is in flight, so a finished thread owes nothing"
+        );
+        assert!(
+            worker.is_some(),
+            "the handle is kept until a result is applied"
+        );
+    }
+
+    /// A worker that did report gets no second, synthetic failure on top of its own result: the loop
+    /// applies exactly what the channel carried (`FR-12`, AAP 0.4.9).
+    #[test]
+    fn take_outcomes_yields_the_reported_result_without_a_synthetic_failure() {
+        let (results_tx, results_rx) = mpsc::channel();
+        let worker_tx = results_tx.clone();
+        let mut worker = Some(std::thread::spawn(move || {
+            let _ = worker_tx.send(Ok(BuildOutcome {
+                warnings_emitted: 2,
+                watch_paths: Vec::new(),
+                deck_count: 1,
+            }));
+        }));
+        wait_until_finished(&worker);
+
+        let outcomes = take_outcomes(&results_rx, &mut worker, true);
+
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "the reported result and nothing else: {outcomes:?}"
+        );
+        match outcomes.into_iter().next() {
+            Some(Ok(outcome)) => {
+                assert_eq!(outcome.deck_count, 1);
+                assert_eq!(outcome.warnings_emitted, 2);
+            }
+            other => panic!("expected the reported success, got {other:?}"),
+        }
+        assert!(
+            worker.is_some(),
+            "a reported result leaves the handle to the drain, which clears it"
+        );
+    }
+
+    /// The text the guard and the handle both route a dead worker's failure through: the fixed
+    /// sentence, then the panic's own words when it carried text, so a caught panic reads like the
+    /// failed rebuild it is — and still reads as one when the thread left nothing to quote
+    /// (`FR-12`, AAP 0.4.9).
+    #[test]
+    fn rebuild_stopped_carries_the_sentence_and_the_panics_own_words() {
+        let payloads: [Box<dyn std::any::Any + Send>; 2] = [
+            Box::new("stderr is closed"),
+            Box::new("stderr is closed".to_owned()),
+        ];
+        for payload in payloads {
+            assert_eq!(
+                rebuild_stopped(Some(payload)),
+                "the rebuild stopped unexpectedly: stderr is closed"
+            );
+        }
+
+        assert_eq!(
+            rebuild_stopped(None),
+            "the rebuild stopped unexpectedly: the worker thread ended without reporting a result"
         );
     }
 }
