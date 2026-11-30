@@ -1,0 +1,855 @@
+//! Layer 1 of the acceptance suite: the compiled binary, driven exactly as a user drives it
+//! (`AAP` 0.12.3, `SC-5`'s first clause).
+//!
+//! Every case spawns the `mkslides` binary through `assert_cmd` and asserts one row of the interface
+//! contract: the command surface and its defaults (`AAP` 0.4.1), the exit-code and stream contract
+//! (0.4.2), input selection (0.4.3), and the diagnostics `D-1` … `D-16` of 0.4.7. The diagnostic
+//! text is pinned as a literal, so a message change fails this suite by design: that wording is the
+//! product's contract with its user, not an implementation detail.
+//!
+//! Three conventions hold throughout:
+//!
+//! * **Nothing is written into the repository.** Every build starts from a copy of the committed
+//!   reference fixture (`tests/fixtures/reference`, `AAP` 0.12.5) inside a [`TempDir`], and every
+//!   site dir is named inside that copy.
+//! * **Every path in an assertion comes from the temp directory the run was given**, through
+//!   [`shown`], so no case hard-codes a separator or depends on where `cargo test` was started.
+//! * **A successful run leaves `stdout` empty** (`AAP` 0.4.2): every exit-0 case asserts that, and
+//!   every diagnostic case asserts it too, because diagnostics go to `stderr` and nowhere else.
+//!
+//! No case is `#[ignore]`d: this suite runs in `cargo test --all` on Linux, macOS and Windows with no
+//! display (`AAP` 0.12.8). `D-16` is reached through the debug-build hook the preview owns
+//! (`MKSLIDES_NO_WEBVIEW`), and `D-13` through a `-d` path already occupied by a regular file rather
+//! than through permission bits, which a container running as root would not honour.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use assert_cmd::prelude::*;
+use predicates::prelude::*;
+use tempfile::TempDir;
+
+/// The committed reference fixture every build in this suite starts from (`AAP` 0.12.5).
+const FIXTURE: &str = "tests/fixtures/reference";
+
+/// The guidance sentence `D-16` ends with, per platform (`AAP` 0.6.1).
+///
+/// Written out here rather than imported from `mkslides::error` on purpose: a test that reused the
+/// binary's own constant would keep passing if both copies drifted from the contract together.
+#[cfg(target_os = "linux")]
+const WEBVIEW_GUIDANCE: &str =
+    "install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)";
+
+/// macOS guidance for `D-16` (`AAP` 0.6.1).
+#[cfg(target_os = "macos")]
+const WEBVIEW_GUIDANCE: &str = "macOS 11 or newer is required";
+
+/// Windows guidance for `D-16` (`AAP` 0.6.1).
+#[cfg(target_os = "windows")]
+const WEBVIEW_GUIDANCE: &str = "install the Microsoft Edge WebView2 Evergreen Runtime";
+
+/// Guidance for a platform `NFR-5` does not name, where `wry` serves through WebKitGTK.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const WEBVIEW_GUIDANCE: &str =
+    "install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)";
+
+/// A `mkslides` invocation of the binary Cargo built for this test run.
+///
+/// `CARGO_BIN_EXE_mkslides` is Cargo's own handle on that binary, so the suite always drives the
+/// artefact built from this tree rather than whatever happens to be on `PATH`.
+fn mkslides() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_mkslides"))
+}
+
+/// `mkslides` run with `workspace` as its working directory.
+///
+/// The working directory is what decides which `mkslides.yml` a run without `-f` reads (`AAP`
+/// 0.4.3), and it is where the default site dir `site` lands, so every case that cares about
+/// either sets it explicitly instead of inheriting wherever `cargo test` was started.
+fn in_workspace(workspace: &Path) -> Command {
+    let mut command = mkslides();
+    command.current_dir(workspace);
+    command
+}
+
+/// The committed fixture's location on disk.
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
+}
+
+/// A [`TempDir`] holding a copy of the reference fixture.
+fn fixture_copy() -> TempDir {
+    let workspace = TempDir::new().expect("a temporary directory for the fixture copy");
+    copy_tree(&fixture_dir(), workspace.path());
+    workspace
+}
+
+/// Copies `from` into `to` recursively, binary-safe.
+///
+/// Binary-safe matters: `img/pic.png` is a real PNG and the asset-copy step is under test, so a
+/// text-only copy would corrupt the very file the build has to carry into the site dir.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", to.display()));
+    let entries = fs::read_dir(from)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .unwrap_or_else(|error| panic!("cannot stat {}: {error}", source.display()));
+        if kind.is_dir() {
+            copy_tree(&source, &destination);
+        } else {
+            fs::copy(&source, &destination).unwrap_or_else(|error| {
+                panic!(
+                    "cannot copy {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            });
+        }
+    }
+}
+
+/// Writes `contents` to `path`, creating its parent directories first.
+fn write(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("cannot create {}: {error}", parent.display()));
+    }
+    fs::write(path, contents)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+}
+
+/// Reads `path` as UTF-8, naming it if that fails.
+fn read(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// `path` spelled the way a diagnostic prints it.
+///
+/// Assertions compare against this rather than against a string built with `/`, so they hold on
+/// every platform the tool ships to (`NFR-5`).
+fn shown(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// A status assertion written for a successful run: exit `0`, `stdout` empty, `stderr` empty.
+fn happy_path(command: &mut Command) -> assert_cmd::assert::Assert {
+    command
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The command surface (`AAP` 0.4.1) and its streams and exit codes (0.4.2).
+// ---------------------------------------------------------------------------------------------
+
+/// `build --help` names the four inputs `AAP` 0.4.1 gives it and writes to `stdout` at exit `0`.
+#[test]
+fn build_help_lists_options() {
+    mkslides()
+        .args(["build", "--help"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("--config-file"))
+        .stdout(predicate::str::contains("--site-dir"))
+        .stdout(predicate::str::contains("--strict"))
+        .stdout(predicate::str::contains("PATH"))
+        .stderr(predicate::str::is_empty());
+}
+
+/// `serve --help` names its own option set and none of the upstream options this tool drops.
+///
+/// `--dev-addr`, `--open` and `--debounce-interval` are absent because there is no HTTP server, no
+/// browser to open and a fixed 200 ms debounce (`DR-9`); `--verbose` is absent from both
+/// sub-commands (`DR-11`).
+#[test]
+fn serve_help_lists_options() {
+    mkslides()
+        .args(["serve", "--help"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("--config-file"))
+        .stdout(predicate::str::contains("--strict"))
+        .stdout(predicate::str::contains("--no-reload"))
+        .stdout(predicate::str::contains("--dev-addr").not())
+        .stdout(predicate::str::contains("--open").not())
+        .stdout(predicate::str::contains("--debounce-interval").not())
+        .stdout(predicate::str::contains("--verbose").not())
+        .stderr(predicate::str::is_empty());
+}
+
+/// `--no-reload` is the one option `serve` has that `build` does not (`AAP` 0.4.1).
+#[test]
+fn serve_help_lists_no_reload() {
+    mkslides()
+        .args(["serve", "--help"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("--no-reload"))
+        .stderr(predicate::str::is_empty());
+}
+
+/// `--version` prints one line — `mkslides <version>` — rather than upstream's three (`DR-12`).
+#[test]
+fn version_prints_single_line() {
+    let expected = format!("mkslides {}\n", env!("CARGO_PKG_VERSION"));
+    mkslides()
+        .arg("--version")
+        .assert()
+        .code(0)
+        .stdout(predicate::eq(expected))
+        .stderr(predicate::str::is_empty());
+}
+
+/// An unknown option is a `clap` argument error: exit `2`, `stdout` empty, usage on `stderr`.
+#[test]
+fn unknown_argument_exits_2() {
+    mkslides()
+        .args(["build", "--no-such-flag"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("Usage:"));
+}
+
+/// An unknown sub-command is a `clap` argument error: exit `2`, `stdout` empty, usage on `stderr`.
+#[test]
+fn unknown_subcommand_exits_2() {
+    mkslides()
+        .arg("frobnicate")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("Usage:"));
+}
+
+/// A missing option value is a `clap` argument error: exit `2`, `stdout` empty, complaint on `stderr`.
+///
+/// `clap` words this one as "a value is required for '--site-dir <DIR>' but none was supplied"
+/// followed by "For more information, try '--help'.", without a usage block, so the assertion pins
+/// the sentence `clap` actually emits for this row rather than the usage line the other two share.
+#[test]
+fn missing_option_value_exits_2() {
+    mkslides()
+        .args(["build", "-d"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "a value is required for '--site-dir <DIR>'",
+        ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input selection (`AAP` 0.4.1, 0.4.3) and the states of 0.4.9.
+// ---------------------------------------------------------------------------------------------
+
+/// With no `PATH`, `build` uses the current working directory (`AAP` 0.4.1) and writes `site/`.
+#[test]
+fn build_defaults_to_cwd() {
+    let workspace = fixture_copy();
+    happy_path(in_workspace(workspace.path()).arg("build"));
+
+    let index = workspace.path().join("site").join("index.html");
+    assert!(
+        index.is_file(),
+        "a build with no PATH must write {}, the site dir default",
+        shown(&index)
+    );
+}
+
+/// `-d/--site-dir` moves the whole output tree and leaves no default `site/` behind.
+#[test]
+fn build_site_dir_option() {
+    let workspace = fixture_copy();
+    happy_path(in_workspace(workspace.path()).args(["build", "-d", "out"]));
+
+    for page in ["index.html", "a.html"] {
+        let page = workspace.path().join("out").join(page);
+        assert!(page.is_file(), "-d out must write {}", shown(&page));
+    }
+    let default_site = workspace.path().join("site");
+    assert!(
+        !default_site.exists(),
+        "no default site dir may appear when -d names another: {}",
+        shown(&default_site)
+    );
+}
+
+/// `-f/--config-file` selects the config file, whose `index.title` reaches the index page.
+#[test]
+fn build_config_file_option() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("custom.yml"),
+        r#"index:
+  title: Custom
+"#,
+    );
+    happy_path(in_workspace(workspace.path()).args(["build", "-f", "custom.yml", "-d", "out"]));
+
+    let index = workspace.path().join("out").join("index.html");
+    let page = read(&index);
+    assert!(
+        page.contains("<title>Custom</title>"),
+        "{} must take its title from the -f config file",
+        shown(&index)
+    );
+}
+
+/// A missing `-f` target is `D-2`, while a missing *default* `mkslides.yml` is not an error.
+///
+/// The two halves are one test because they are one rule (`AAP` 0.4.3): only a file the user named
+/// can be missing. The second half also pins the built-in `index.title` default of `Slides`
+/// (`AAP` 0.4.4, `DR-2`), which is what a run with no config file at all produces.
+#[test]
+fn build_config_file_missing_exits_1() {
+    let workspace = fixture_copy();
+    in_workspace(workspace.path())
+        .args(["build", "-f", "nope.yml", "-d", "out"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: config file not found: nope.yml",
+        ));
+
+    fs::remove_file(workspace.path().join("mkslides.yml"))
+        .expect("the fixture copy carries a mkslides.yml");
+    happy_path(in_workspace(workspace.path()).args(["build", "-d", "out"]));
+
+    let index = workspace.path().join("out").join("index.html");
+    let page = read(&index);
+    assert!(
+        page.contains("<title>Slides</title>"),
+        "{} must carry the built-in index.title default when no config file exists",
+        shown(&index)
+    );
+}
+
+/// A `PATH` that names nothing is `D-1`, reported exactly as the user spelled it.
+#[test]
+fn build_path_missing_exits_1() {
+    let workspace = TempDir::new().expect("a temporary directory");
+    in_workspace(workspace.path())
+        .args(["build", "does-not-exist"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: path not found: does-not-exist",
+        ));
+}
+
+/// A `PATH` that is the site dir, or lies inside it, is `D-14` (`AAP` 0.4.8).
+///
+/// The guard exists because `build` empties the site dir before writing: an input inside it would
+/// take the user's own sources with it. Both spellings are given relative to the working directory,
+/// which is how a user writes them and how `D-14` prints them back.
+#[test]
+fn build_input_inside_site_dir_exits_1() {
+    let workspace = fixture_copy();
+    fs::create_dir_all(workspace.path().join("site"))
+        .expect("a site dir the guard can collide with");
+
+    in_workspace(workspace.path())
+        .args(["build", "site", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: input path site is inside the site dir site",
+        ));
+
+    fs::create_dir_all(workspace.path().join("site").join("slides"))
+        .expect("a directory inside the site dir");
+    in_workspace(workspace.path())
+        .args(["build", "site/slides", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: input path site/slides is inside the site dir site",
+        ));
+}
+
+/// `--strict` changes nothing on an input that produces no warning (`AAP` 0.4.8).
+#[test]
+fn build_strict_clean_input_exits_0() {
+    let workspace = fixture_copy();
+    happy_path(in_workspace(workspace.path()).args(["build", "--strict"]));
+
+    let index = workspace.path().join("site").join("index.html");
+    assert!(
+        index.is_file(),
+        "--strict on a clean input must still write {}",
+        shown(&index)
+    );
+}
+
+/// No Markdown anywhere is `D-15`: a warning, exit `0`, and an index page that explains itself.
+#[test]
+fn build_no_markdown_writes_empty_index_and_warns() {
+    let workspace = TempDir::new().expect("a temporary directory with no decks");
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::eq(concat!(
+            "warning: no Markdown files found under .",
+            "\n"
+        )));
+
+    let index = workspace.path().join("site").join("index.html");
+    assert!(
+        index.is_file(),
+        "a deck-free build must still write {}",
+        shown(&index)
+    );
+    let page = read(&index);
+    assert!(
+        page.contains("No slideshows found"),
+        "{} must carry the empty-state message of D-15",
+        shown(&index)
+    );
+}
+
+/// Under `--strict` the `D-15` warning becomes the run's failure, with its text unchanged.
+#[test]
+fn build_no_markdown_strict_exits_1() {
+    let workspace = TempDir::new().expect("a temporary directory with no decks");
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site", "--strict"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::eq(concat!(
+            "error: no Markdown files found under .",
+            "\n"
+        )));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The diagnostics of `AAP` 0.4.7. Each case pins the row's exact wording, its exit code, and an
+// empty `stdout`: the text is what tells a user which file, key or asset to change (`NFR-8`).
+// ---------------------------------------------------------------------------------------------
+
+/// `D-3`: a config file that does not parse, and one whose key carries the wrong type.
+///
+/// The line number is the parser's own and is pinned rather than ranged, because the whole point of
+/// the row is that a reader can open the file at that line.
+#[test]
+fn build_invalid_config_yaml_reports_file_and_line() {
+    let workspace = fixture_copy();
+    let config = workspace.path().join("mkslides.yml");
+
+    write(
+        &config,
+        r#"index:
+  title: Reference
+slides: [unclosed
+"#,
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: invalid YAML in mkslides.yml at line 4: ",
+        ));
+
+    write(
+        &config,
+        r#"index: []
+"#,
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: invalid YAML in mkslides.yml at line 1: ",
+        ));
+}
+
+/// `D-4`: a deck whose front matter is invalid, reported at the line's position **in the deck**.
+///
+/// The offending line is the fourth line of the file and the third line of the YAML block, so the
+/// assertion on `4` is what holds `D-4` to an absolute line number (`AAP` 0.4.7) instead of one
+/// relative to the block a reader would have to count out.
+#[test]
+fn build_invalid_front_matter_reports_deck_and_line() {
+    let workspace = fixture_copy();
+    let deck = workspace.path().join("bad.md");
+    write(
+        &deck,
+        r#"---
+theme: dracula
+title: Bad
+revealjs: [unclosed
+---
+
+# Bad
+"#,
+    );
+
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "error: invalid YAML in {} at line 4: ",
+            shown(&deck)
+        )));
+}
+
+/// `D-5`: an unknown config key warns at every level the contract checks, and fails under `--strict`.
+///
+/// The three cases are the top level, `index` and `slides`, which are the three sets `AAP` 0.4.4
+/// defines; the fourth run shows `--strict` turning the same sentence into the run's failure with
+/// its text untouched (`0.4.8`).
+#[test]
+fn build_unknown_config_key_warns() {
+    let cases = [
+        (
+            "index:\n  title: Reference\nbogus: 1\n",
+            "warning: unknown config key 'bogus' in mkslides.yml",
+        ),
+        (
+            "index:\n  title: Reference\n  bogus: 1\n",
+            "warning: unknown config key 'index.bogus' in mkslides.yml",
+        ),
+        (
+            "index:\n  title: Reference\nslides:\n  bogus: 1\n",
+            "warning: unknown config key 'slides.bogus' in mkslides.yml",
+        ),
+    ];
+    for (yaml, expected) in cases {
+        let workspace = fixture_copy();
+        write(&workspace.path().join("mkslides.yml"), yaml);
+        in_workspace(workspace.path())
+            .args(["build", ".", "-d", "site"])
+            .assert()
+            .code(0)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(expected));
+    }
+
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        "index:\n  title: Reference\nbogus: 1\n",
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site", "--strict"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: unknown config key 'bogus' in mkslides.yml",
+        ));
+}
+
+/// `D-6`: an unknown front matter key warns and the deck is still built.
+#[test]
+fn build_unknown_front_matter_key_warns() {
+    let workspace = fixture_copy();
+    let deck = workspace.path().join("b.md");
+    write(
+        &deck,
+        r#"---
+theme: dracula
+nonsense: 1
+---
+
+# Deck B
+"#,
+    );
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "warning: unknown front matter key 'nonsense' in {}",
+            shown(&deck)
+        )));
+
+    let page = workspace.path().join("site").join("b.html");
+    assert!(
+        page.is_file(),
+        "an unknown front matter key must not stop the deck being built at {}",
+        shown(&page)
+    );
+}
+
+/// `D-7`: a plugin outside the allowlist is an error even without `--strict`.
+#[test]
+fn build_unknown_plugin_exits_1() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        r#"plugins: [markdown, bogus]
+"#,
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: unknown plugin 'bogus' in mkslides.yml; allowed: markdown, highlight, notes, \
+             search, zoom, math",
+        ));
+}
+
+/// `D-8`: a theme name that is not bundled warns and lists the bundled names.
+#[test]
+fn build_unknown_theme_warns() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        r#"slides:
+  theme: notatheme
+"#,
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "warning: theme 'notatheme' is not bundled; available: beige, black, black-contrast, \
+             blood, dracula, league, moon, night, serif, simple, sky, solarized, white, \
+             white-contrast, white_contrast_compact_verbatim_headers",
+        ));
+
+    let page = workspace.path().join("site").join("a.html");
+    assert!(
+        page.is_file(),
+        "an unbundled theme name warns rather than failing the build at {}",
+        shown(&page)
+    );
+}
+
+/// `D-9`: a highlight theme that is not bundled warns and lists the two that are.
+#[test]
+fn build_unknown_highlight_theme_warns() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        r#"slides:
+  highlight_theme: notahighlight
+"#,
+    );
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "warning: highlight theme 'notahighlight' is not bundled; available: monokai, zenburn",
+        ));
+}
+
+/// `D-10`: a referenced asset that does not exist warns, naming the asset and the deck.
+#[test]
+fn build_missing_asset_warns() {
+    let workspace = fixture_copy();
+    fs::remove_file(workspace.path().join("img").join("pic.png"))
+        .expect("the fixture copy carries img/pic.png");
+
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "warning: missing asset 'img/pic.png' referenced from {}",
+            shown(&workspace.path().join("b.md"))
+        )));
+}
+
+/// `D-11`: an asset that resolves outside `PATH` is skipped, and nothing is written outside the
+/// site dir (`DR-23`).
+#[test]
+fn build_asset_outside_root_warns() {
+    let root = TempDir::new().expect("a temporary directory");
+    let source = root.path().join("source");
+    copy_tree(&fixture_dir(), &source);
+
+    let outside = root.path().join("outside.png");
+    write(&outside, "outside-png");
+    let deck = source.join("out.md");
+    write(
+        &deck,
+        r#"# Outside
+
+![Out](../outside.png)
+"#,
+    );
+
+    let site = source.join("site");
+    in_workspace(&source)
+        .arg("build")
+        .arg(&source)
+        .args(["-d"])
+        .arg(&site)
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "warning: asset '../outside.png' referenced from {} resolves outside {} and was not \
+             copied",
+            shown(&deck),
+            shown(&source)
+        )));
+
+    assert_eq!(
+        read(&outside),
+        "outside-png",
+        "{} must be left exactly as it was",
+        shown(&outside)
+    );
+    for escaped in [site.join("outside.png"), source.join("outside.png")] {
+        assert!(
+            !escaped.exists(),
+            "the skipped asset must not be copied to {}",
+            shown(&escaped)
+        );
+    }
+}
+
+/// `D-12`: a template that does not parse, and one that reads an undefined variable.
+///
+/// Both cases name the template and the line inside it. The config file is given with `-f` so the
+/// template path in the message is the one built from this temp directory, whatever the platform.
+#[test]
+fn build_template_error_reports_template_and_line() {
+    let workspace = fixture_copy();
+    let config = workspace.path().join("mkslides.yml");
+
+    let broken = workspace.path().join("broken.j2");
+    write(
+        &broken,
+        r#"<!DOCTYPE html>
+<html>
+<head><title>{% if %}</title></head>
+<body></body>
+</html>
+"#,
+    );
+    write(
+        &config,
+        r#"slides:
+  template: broken.j2
+"#,
+    );
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-f"])
+        .arg(&config)
+        .args(["-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "error: template '{}' line 3: ",
+            shown(&broken)
+        )));
+
+    let undefined = workspace.path().join("undefined.j2");
+    write(
+        &undefined,
+        r#"<html>
+<title>{{ nope }}</title>
+</html>
+"#,
+    );
+    write(
+        &config,
+        r#"slides:
+  template: undefined.j2
+"#,
+    );
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-f"])
+        .arg(&config)
+        .args(["-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "error: template '{}' line 2: ",
+            shown(&undefined)
+        )));
+}
+
+/// `D-13`: a site dir that cannot be created is reported as such.
+///
+/// Both triggers are structural, never permission bits: a regular file standing where the site dir
+/// would go, and a regular file standing where one of its parents would go. A container running as
+/// root would grant a `chmod`-denied write anyway, so a permission-based case would flap.
+#[test]
+fn build_site_dir_unwritable_exits_1() {
+    let workspace = fixture_copy();
+    write(&workspace.path().join("blocker"), "not a directory");
+
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "blocker"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: site dir not writable: blocker",
+        ));
+
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "blocker/child"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: site dir not writable: blocker/child",
+        ));
+}
+
+/// `D-16`: without a Webview runtime, `serve` names the failure and what to install.
+///
+/// The row is reached through the preview's own debug-build hook, which makes it assertable on a
+/// machine that has a runtime and needs no display. `build` is unaffected by the switch, which is
+/// why this is the only case that sets it.
+#[test]
+fn serve_no_webview_runtime_exits_1() {
+    let workspace = fixture_copy();
+    in_workspace(workspace.path())
+        .arg("serve")
+        .env("MKSLIDES_NO_WEBVIEW", "1")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::starts_with("error: no WebView runtime: "))
+        .stderr(predicate::str::contains(WEBVIEW_GUIDANCE));
+}
