@@ -5,7 +5,7 @@
 //! the emitter adds the prefix, which is what lets `--strict` turn a warning into an error line
 //! without editing a single word of it (AAP 0.4.8, `FR-13`).
 //!
-//! Two rules hold for everything here:
+//! Three rules hold for everything here:
 //!
 //! * Only `stderr` is written, and the process is never exited from this module. A successful run
 //!   leaves `stdout` empty (AAP 0.4.2), and the only exit codes are [`MkslidesError::exit_code`]
@@ -13,8 +13,14 @@
 //! * `--strict` is a single switch rather than a condition spread through the pipeline: every step
 //!   reports a warning through [`Diagnostics::warn`] and applies `?`, so the first escalated
 //!   warning aborts the run on the caller's one existing error path (AAP 0.16.1).
+//! * Values taken from the user's files or command line are escaped as they are rendered, so a
+//!   diagnostic always occupies one line (AAP 0.4.7, 0.4.2) and the user's own text cannot forge
+//!   an `error: ` or `warning: ` line. The one second line in the crate is `D-16`'s `hint: `
+//!   guidance, which the tool writes itself.
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -31,24 +37,72 @@ pub const WEBVIEW_GUIDANCE_WINDOWS: &str = "install the Microsoft Edge WebView2 
 /// The names `plugins` accepts, in the order `D-7` lists them.
 pub const ALLOWED_PLUGINS: &str = "markdown, highlight, notes, search, zoom, math";
 
-/// The theme names bundled under `revealjs/dist/theme/`, in the order `D-8` lists them.
-pub const BUNDLED_THEMES: &str = "beige, black, black-contrast, blood, dracula, league, moon, \
-night, serif, simple, sky, solarized, white, white-contrast, \
-white_contrast_compact_verbatim_headers";
+/// Renders a value taken from the user so the diagnostic carrying it stays on one line (AAP 0.4.7,
+/// 0.4.2).
+///
+/// Every control character prints as an escape: `\n`, `\r` and `\t` as those two-character
+/// sequences, every other one as `\u{<lowercase hex>}`, and likewise U+2028 and U+2029, which a
+/// terminal or a log reader may treat as line breaks. Everything else is left exactly as the user
+/// wrote it — non-ASCII text, the `\` of a Windows path, quotes and `/` all print unchanged, as
+/// "paths appear as given by the user" requires. A value with nothing to escape is borrowed, so
+/// the ordinary diagnostic allocates nothing.
+fn escaped(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(splits_a_line) {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len() + 4);
+    for ch in value.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if splits_a_line(other) => {
+                // Writing to a `String` cannot fail, so the result carries no error to report.
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(other));
+            }
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
 
-/// The highlight themes bundled under `revealjs/plugin/highlight/`, in the order `D-9` lists them.
-pub const BUNDLED_HIGHLIGHT_THEMES: &str = "monokai, zenburn";
+/// Whether `ch` ends a line, or is read as ending one, inside a diagnostic (AAP 0.4.7, 0.4.2).
+fn splits_a_line(ch: char) -> bool {
+    ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}'
+}
+
+/// Renders a path the way [`escaped`] renders text, so a path the user named cannot split a
+/// diagnostic either (AAP 0.4.7, 0.4.2).
+///
+/// The `to_str` fast path keeps the borrow; a path that is not valid UTF-8 falls back to
+/// `Path::display()`, which prints it lossily rather than failing the diagnostic.
+fn escaped_path(path: &Path) -> Cow<'_, str> {
+    match path.to_str() {
+        Some(text) => escaped(text),
+        None => Cow::Owned(escaped(&path.display().to_string()).into_owned()),
+    }
+}
+
+/// Renders the stylesheet names a `D-8` / `D-9` message offers, comma-separated with one space and
+/// on the message's single line (AAP 0.4.7, 0.4.2).
+///
+/// The list is the one the caller probed from the embedded payload, so a warning never names a
+/// stylesheet the tool cannot serve and the crate keeps one source of truth for it.
+fn joined(names: &[&str]) -> String {
+    names.join(", ")
+}
 
 /// A fatal, user-facing error: one variant per error row of AAP 0.4.7.
 ///
 /// Every variant prints on one line as `error: <Display>`, except
 /// [`MkslidesError::NoWebviewRuntime`], whose second line is the platform guidance `hint: …`.
-/// Paths render through `Path::display()`, so a path that is not valid UTF-8 is printed lossily
-/// instead of failing the diagnostic.
+/// Paths render through [`escaped_path`] and free text through [`escaped`], so a path that is not
+/// valid UTF-8 is printed lossily instead of failing the diagnostic, and no value the user
+/// supplied can add a line of its own.
 #[derive(Debug, Error)]
 pub enum MkslidesError {
     /// `D-1`: the `PATH` argument does not name an existing file or directory.
-    #[error("path not found: {}", .path.display())]
+    #[error("path not found: {}", escaped_path(.path))]
     PathNotFound {
         /// The `PATH` as the user gave it.
         path: PathBuf,
@@ -58,14 +112,19 @@ pub enum MkslidesError {
     ///
     /// An absent default `mkslides.yml` is not this error; it is silently replaced by the built-in
     /// defaults (AAP 0.4.3).
-    #[error("config file not found: {}", .file.display())]
+    #[error("config file not found: {}", escaped_path(.file))]
     ConfigFileNotFound {
         /// The config file as the user named it.
         file: PathBuf,
     },
 
     /// `D-3`: the config file is not valid YAML, or a key carries the wrong type.
-    #[error("invalid YAML in {} at line {}: {detail}", .file.display(), .line)]
+    #[error(
+        "invalid YAML in {} at line {}: {}",
+        escaped_path(.file),
+        .line,
+        escaped(.detail)
+    )]
     InvalidConfigYaml {
         /// The config file that failed to parse.
         file: PathBuf,
@@ -76,7 +135,12 @@ pub enum MkslidesError {
     },
 
     /// `D-4`: a deck's front matter is not valid YAML, or a field carries the wrong type.
-    #[error("invalid YAML in {} at line {}: {detail}", .deck.display(), .line)]
+    #[error(
+        "invalid YAML in {} at line {}: {}",
+        escaped_path(.deck),
+        .line,
+        escaped(.detail)
+    )]
     InvalidFrontMatterYaml {
         /// The deck whose front matter failed to parse.
         deck: PathBuf,
@@ -88,8 +152,9 @@ pub enum MkslidesError {
 
     /// `D-7`: `plugins` names something outside the fixed allowlist.
     #[error(
-        "unknown plugin '{name}' in {}; allowed: {}",
-        .file.display(),
+        "unknown plugin '{}' in {}; allowed: {}",
+        escaped(.name),
+        escaped_path(.file),
         ALLOWED_PLUGINS
     )]
     UnknownPlugin {
@@ -100,7 +165,12 @@ pub enum MkslidesError {
     },
 
     /// `D-12`: a template failed to parse or render, or read an undefined variable.
-    #[error("template '{template}' line {line}: {detail}")]
+    #[error(
+        "template '{}' line {}: {}",
+        escaped(.template),
+        .line,
+        escaped(.detail)
+    )]
     TemplateError {
         /// The template's name as the renderer knows it: a path for a user template, the built-in
         /// template's name otherwise.
@@ -112,7 +182,7 @@ pub enum MkslidesError {
     },
 
     /// `D-13`: the site dir cannot be created or emptied, or a file in it cannot be written.
-    #[error("site dir not writable: {}", .dir.display())]
+    #[error("site dir not writable: {}", escaped_path(.dir))]
     SiteDirNotWritable {
         /// The site dir as the user named it, or the default `site`.
         dir: PathBuf,
@@ -122,8 +192,8 @@ pub enum MkslidesError {
     /// user's own sources.
     #[error(
         "input path {} is inside the site dir {}",
-        .path.display(),
-        .dir.display()
+        escaped_path(.path),
+        escaped_path(.dir)
     )]
     InputInsideSiteDir {
         /// The `PATH` argument.
@@ -135,8 +205,9 @@ pub enum MkslidesError {
     /// `D-16`: the Webview runtime could not be initialised.
     ///
     /// Printed as the `error:` line followed by the platform guidance sentence from AAP 0.6.1 on a
-    /// `hint:` line, so the reader learns what to install rather than only what failed.
-    #[error("no WebView runtime: {detail}\nhint: {guidance}")]
+    /// `hint:` line, so the reader learns what to install rather than only what failed. The line
+    /// break before `hint: ` is the tool's own, which is why only `detail` is escaped here.
+    #[error("no WebView runtime: {}\nhint: {guidance}", escaped(.detail))]
     NoWebviewRuntime {
         /// The runtime's own failure description.
         detail: String,
@@ -156,8 +227,10 @@ pub enum MkslidesError {
     /// An unexpected I/O or library failure with no row in AAP 0.4.7.
     ///
     /// The build pipeline carries `anyhow` context through its stages and converts at the
-    /// boundary, so this variant is the seam between `anyhow` and the typed user-facing set.
-    #[error(transparent)]
+    /// boundary, so this variant is the seam between `anyhow` and the typed user-facing set. Its
+    /// description is escaped like any other text the pipeline assembled from what it read on
+    /// disk, and nothing in the crate reaches the inner error through `Error::source()`.
+    #[error("{}", escaped(&.0.to_string()))]
     Other(#[from] anyhow::Error),
 }
 
@@ -188,7 +261,7 @@ impl MkslidesError {
 pub enum Warning {
     /// `D-5`: the config file carries a key the tool does not know, at the top level or inside
     /// `index` or `slides`.
-    #[error("unknown config key '{key}' in {}", .file.display())]
+    #[error("unknown config key '{}' in {}", escaped(.key), escaped_path(.file))]
     UnknownConfigKey {
         /// The unrecognised key, as written in the file.
         key: String,
@@ -197,7 +270,11 @@ pub enum Warning {
     },
 
     /// `D-6`: a deck's front matter carries a key the tool does not know.
-    #[error("unknown front matter key '{key}' in {}", .deck.display())]
+    #[error(
+        "unknown front matter key '{}' in {}",
+        escaped(.key),
+        escaped_path(.deck)
+    )]
     UnknownFrontMatterKey {
         /// The unrecognised key, as written in the front matter.
         key: String,
@@ -206,25 +283,40 @@ pub enum Warning {
     },
 
     /// `D-8`: `slides.theme`, or a deck's `theme`, is not one of the bundled stylesheets.
-    #[error("theme '{name}' is not bundled; available: {}", BUNDLED_THEMES)]
+    #[error(
+        "theme '{}' is not bundled; available: {}",
+        escaped(.name),
+        joined(.available)
+    )]
     ThemeNotBundled {
         /// The theme name as the config or front matter spelled it.
         name: String,
+        /// The theme names the embedded payload actually carries, in `D-8`'s order, probed by
+        /// `assets::available_themes`, so the message offers only stylesheets the tool can serve.
+        available: Vec<&'static str>,
     },
 
     /// `D-9`: `slides.highlight_theme`, or a deck's `highlight_theme`, is not one of the bundled
     /// highlight.js stylesheets.
     #[error(
-        "highlight theme '{name}' is not bundled; available: {}",
-        BUNDLED_HIGHLIGHT_THEMES
+        "highlight theme '{}' is not bundled; available: {}",
+        escaped(.name),
+        joined(.available)
     )]
     HighlightThemeNotBundled {
         /// The highlight theme name as the config or front matter spelled it.
         name: String,
+        /// The highlight theme names the embedded payload actually carries, in `D-9`'s order,
+        /// probed by `assets::available_highlight_themes`.
+        available: Vec<&'static str>,
     },
 
     /// `D-10`: a deck references a local asset that does not exist.
-    #[error("missing asset '{asset}' referenced from {}", .deck.display())]
+    #[error(
+        "missing asset '{}' referenced from {}",
+        escaped(.asset),
+        escaped_path(.deck)
+    )]
     MissingAsset {
         /// The reference exactly as the deck wrote it.
         asset: String,
@@ -235,9 +327,10 @@ pub enum Warning {
     /// `D-11`: a referenced asset resolves outside `PATH`, so copying it would write outside the
     /// site directory the tool owns. The asset is skipped.
     #[error(
-        "asset '{asset}' referenced from {} resolves outside {} and was not copied",
-        .deck.display(),
-        .root.display()
+        "asset '{}' referenced from {} resolves outside {} and was not copied",
+        escaped(.asset),
+        escaped_path(.deck),
+        escaped_path(.root)
     )]
     AssetOutsideRoot {
         /// The reference exactly as the deck wrote it.
@@ -250,7 +343,7 @@ pub enum Warning {
 
     /// `D-15`: no `*.md` file was found under `PATH`. `index.html` is still written, carrying its
     /// empty-state message.
-    #[error("no Markdown files found under {}", .path.display())]
+    #[error("no Markdown files found under {}", escaped_path(.path))]
     NoMarkdown {
         /// The `PATH` argument that was searched.
         path: PathBuf,
@@ -258,7 +351,7 @@ pub enum Warning {
 
     /// `D-17`: the filesystem watcher could not start. `serve` prints this and continues without
     /// hot reload; it is exempt from `--strict` escalation (see [`Warning::is_strict_exempt`]).
-    #[error("file watching unavailable: {detail}; continuing without hot reload")]
+    #[error("file watching unavailable: {}; continuing without hot reload", escaped(.detail))]
     WatcherUnavailable {
         /// The watcher's own failure description.
         detail: String,
@@ -268,7 +361,11 @@ pub enum Warning {
     ///
     /// Not a row of AAP 0.4.7: it reports a cleanup that failed after the window closed, which the
     /// user may want to remove by hand.
-    #[error("could not remove the temporary site dir {}: {detail}", .dir.display())]
+    #[error(
+        "could not remove the temporary site dir {}: {}",
+        escaped_path(.dir),
+        escaped(.detail)
+    )]
     TempDirCleanup {
         /// The temporary directory left behind.
         dir: PathBuf,
@@ -449,12 +546,14 @@ mod tests {
             (
                 Warning::ThemeNotBundled {
                     name: "nope".to_string(),
+                    available: vec!["beige", "black"],
                 },
-                "theme 'nope' is not bundled; available: beige, black, black-contrast, blood, dracula, league, moon, night, serif, simple, sky, solarized, white, white-contrast, white_contrast_compact_verbatim_headers",
+                "theme 'nope' is not bundled; available: beige, black",
             ),
             (
                 Warning::HighlightThemeNotBundled {
                     name: "nope".to_string(),
+                    available: vec!["monokai", "zenburn"],
                 },
                 "highlight theme 'nope' is not bundled; available: monokai, zenburn",
             ),
@@ -632,6 +731,78 @@ mod tests {
         assert_send_sync_static::<MkslidesError>();
         assert_send_sync_static::<Warning>();
         assert_send_sync_static::<Diagnostics>();
+    }
+
+    /// A value the user supplied never adds a line of its own: its line breaks print as escapes, so
+    /// the diagnostic stays one line and cannot forge an `error: ` or `warning: ` prefix of its own
+    /// (AAP 0.4.7, 0.4.2).
+    #[test]
+    fn user_supplied_values_cannot_split_or_forge_a_diagnostic() {
+        let warning = Warning::UnknownConfigKey {
+            key: "bogus\nwarning: forged line".to_string(),
+            file: PathBuf::from("mkslides.yml"),
+        };
+        let warning_text = warning.to_string();
+        assert_eq!(warning_text.lines().count(), 1, "{warning_text:?}");
+        assert!(!warning_text.contains('\n'), "{warning_text:?}");
+        assert_eq!(
+            warning_text,
+            "unknown config key 'bogus\\nwarning: forged line' in mkslides.yml"
+        );
+
+        let error = MkslidesError::PathNotFound {
+            path: PathBuf::from("nope\nerror: forged"),
+        };
+        let text = error.to_string();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(text, "path not found: nope\\nerror: forged");
+
+        // The `anyhow` seam assembles its description from paths the pipeline read, so it is escaped
+        // on the same terms as the typed variants.
+        let other = MkslidesError::from(anyhow::anyhow!(
+            "cannot read nope\nerror: forged: not found"
+        ));
+        let text = other.to_string();
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(text, "cannot read nope\\nerror: forged: not found");
+
+        // `--strict` changes the prefix and nothing else (AAP 0.4.8), so the escalated line carries
+        // the same escaped text on one line.
+        let mut diagnostics = Diagnostics::new(true);
+        let escalated = diagnostics
+            .warn(Warning::UnknownConfigKey {
+                key: "bogus\nwarning: forged line".to_string(),
+                file: PathBuf::from("mkslides.yml"),
+            })
+            .expect_err("--strict escalates a non-exempt warning");
+        assert_eq!(escalated.to_string(), warning_text);
+        assert_eq!(escalated.to_string().lines().count(), 1);
+    }
+
+    /// Every other control character prints as an escape, while ordinary text — non-ASCII, the `\`
+    /// of a Windows path, spaces — prints exactly as the user wrote it (AAP 0.4.7).
+    #[test]
+    fn control_characters_are_escaped_and_ordinary_text_is_left_alone() {
+        let warning = Warning::WatcherUnavailable {
+            detail: "carriage\rreturn\ttab\u{1b}escape\u{2028}line\u{2029}paragraph".to_string(),
+        };
+        assert_eq!(
+            warning.to_string(),
+            "file watching unavailable: carriage\\rreturn\\ttab\\u{1b}escape\\u{2028}line\\u{2029}paragraph; continuing without hot reload"
+        );
+
+        let windows = MkslidesError::PathNotFound {
+            path: PathBuf::from(r"C:\slides\deck.md"),
+        };
+        assert_eq!(windows.to_string(), r"path not found: C:\slides\deck.md");
+
+        let not_ascii = Warning::NoMarkdown {
+            path: PathBuf::from("Ünïcode/naïve deck"),
+        };
+        assert_eq!(
+            not_ascii.to_string(),
+            "no Markdown files found under Ünïcode/naïve deck"
+        );
     }
 
     #[cfg(unix)]

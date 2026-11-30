@@ -215,7 +215,9 @@ fn plan_site(
     let (favicon, favicon_copy) = resolve_favicon(options, diagnostics)?;
 
     // The bundled name sets are read once, not once per deck: they are derived from the embedded
-    // payload, and a build of fifty decks has no reason to walk it a hundred times.
+    // payload, and a build of fifty decks has no reason to walk it a hundred times. They are what
+    // D-8 and D-9 print as well as what raises them, so the warning cannot offer a name the site
+    // could not serve.
     let themes = assets::available_themes();
     let highlight_themes = assets::available_highlight_themes();
     let mut warned_themes: HashSet<String> = HashSet::new();
@@ -261,6 +263,7 @@ fn plan_site(
         {
             diagnostics.warn(Warning::ThemeNotBundled {
                 name: settings.theme.clone(),
+                available: themes.clone(),
             })?;
         }
         if !highlight_themes.contains(&settings.highlight_theme.as_str())
@@ -268,6 +271,7 @@ fn plan_site(
         {
             diagnostics.warn(Warning::HighlightThemeNotBundled {
                 name: settings.highlight_theme.clone(),
+                available: highlight_themes.clone(),
             })?;
         }
 

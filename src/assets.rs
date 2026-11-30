@@ -230,6 +230,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::error::Warning;
 
     /// The embedded bytes of one reveal.js payload entry, read as text.
     fn revealjs_text(rel_path: &str) -> String {
@@ -278,6 +279,31 @@ mod tests {
     #[test]
     fn available_highlight_themes_lists_the_two_vendored_stylesheets() {
         assert_eq!(available_highlight_themes(), ["monokai", "zenburn"]);
+    }
+
+    #[test]
+    fn the_probed_theme_lists_are_the_ones_d_8_and_d_9_print() {
+        // The condition and the message read the same probe, so a stylesheet dropped from the payload
+        // leaves the printed list as well as the set the condition checks (`AAP` 0.4.7).
+        let theme = Warning::ThemeNotBundled {
+            name: "nope".to_string(),
+            available: available_themes(),
+        };
+        assert_eq!(
+            theme.to_string(),
+            "theme 'nope' is not bundled; available: beige, black, black-contrast, blood, \
+             dracula, league, moon, night, serif, simple, sky, solarized, white, white-contrast, \
+             white_contrast_compact_verbatim_headers"
+        );
+
+        let highlight = Warning::HighlightThemeNotBundled {
+            name: "nope".to_string(),
+            available: available_highlight_themes(),
+        };
+        assert_eq!(
+            highlight.to_string(),
+            "highlight theme 'nope' is not bundled; available: monokai, zenburn"
+        );
     }
 
     #[test]
