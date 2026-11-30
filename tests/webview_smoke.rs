@@ -290,19 +290,22 @@ fn build(input: &Path, site: &Path, live: bool) -> Result<BuildOutcome, Mkslides
     build_site(&options, &mut diagnostics)
 }
 
-/// Arms the watcher `serve` arms, over the paths a build reported, and hands back its notifications.
+/// Arms the watcher `serve` arms, over the same [`watcher::WatchSpec`], and hands back its
+/// notifications.
 ///
-/// The debounce is [`WATCH_DEBOUNCE`], the value `src/preview/mod.rs` passes in the shipped command,
-/// so a case that waits on this receiver waits exactly as long as `serve` waits before it rebuilds
+/// The spec is the one `src/preview/mod.rs` builds — the paths the initial build reported, the deck
+/// source `PATH` and the site dir — so a case armed with it watches exactly what the shipped command
+/// watches (`FR-12`). The debounce is [`WATCH_DEBOUNCE`], the value that same call site passes, so a
+/// case that waits on this receiver waits exactly as long as `serve` waits before it rebuilds
 /// (`FR-12`). The callback only forwards on a channel: what a real notification triggers — the
 /// rebuild, the clear and the reload — stays with the case, which is what keeps the measurement
 /// honest without giving the harness a second event loop.
 ///
 /// The handle has to outlive every wait, because dropping it stops the watcher and joins its thread
 /// (`FR-12`).
-fn watch(paths: &[PathBuf]) -> (WatchHandle, mpsc::Receiver<()>) {
+fn watch(spec: &watcher::WatchSpec) -> (WatchHandle, mpsc::Receiver<()>) {
     let (changes, notifications) = mpsc::channel();
-    let handle = watcher::spawn(paths, WATCH_DEBOUNCE, move || {
+    let handle = watcher::spawn(spec, WATCH_DEBOUNCE, move || {
         // The receiver is gone only once the case has finished and dropped it, which leaves nothing
         // to deliver and nothing to report.
         let _ = changes.send(());
@@ -1373,9 +1376,15 @@ fn sc4_reload_latency_p95_and_hash_preserved() {
     let outcome = build(&input, &site, true).unwrap_or_else(|error| {
         panic!("the reference site must build before it is previewed: {error}")
     });
-    // Armed over the paths `serve` itself would watch, before the first edit, so a sample can only
-    // end once the production watcher has reported the write it belongs to.
-    let (_watch, changes) = watch(&outcome.watch_paths);
+    // Armed over what `serve` itself watches — the reported paths, the deck source and the site dir,
+    // as `src/preview/mod.rs` builds it — before the first edit, so a sample can only end once the
+    // production watcher has reported the write it belongs to.
+    let spec = watcher::WatchSpec {
+        tracked: outcome.watch_paths.clone(),
+        source: input.clone(),
+        site_dir: Some(site.clone()),
+    };
+    let (_watch, changes) = watch(&spec);
 
     let page = Harness::open(&site);
     page.load(ENTRY_DECK);

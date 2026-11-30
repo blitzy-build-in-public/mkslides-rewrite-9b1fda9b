@@ -111,9 +111,10 @@ impl ServeOptions {
 ///    removed before the process exits, by the window's teardown path (`FR-2`).
 /// 3. One build runs, with the live client enabled unless `--no-reload` (`FR-10`). A failure is the
 ///    command's error: it propagates as exit `1` and takes the temporary directory with it.
-/// 4. The event loop is built and its proxy handed to the watcher, which is armed over exactly the
-///    paths the build reported — the decks, the config file, the referenced assets and the user
-///    templates, never the site dir, whose every rebuild would trigger the next (`FR-12`).
+/// 4. The event loop is built and its proxy handed to the watcher, which is armed over the deck
+///    source `PATH` and the paths the build reported — the decks, the config file, the referenced
+///    assets and the user templates — and never over the site dir, whose every rebuild would
+///    trigger the next (`FR-12`).
 /// 5. When the watcher cannot start, `D-17` is reported and the preview continues without hot
 ///    reload: a preview without hot reload is still useful, while a preview that refuses to open is
 ///    not, so the warning stays non-fatal even under `--strict` (AAP 0.4.8, PF-5).
@@ -158,7 +159,12 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
         let proxy = event_loop.create_proxy();
         // The loop may already have ended while the watcher was shutting down; there is then no
         // event to deliver and nothing a failure would change.
-        match watcher::spawn(&outcome.watch_paths, WATCH_DEBOUNCE, move || {
+        let spec = watcher::WatchSpec {
+            tracked: outcome.watch_paths.clone(),
+            source: options.input.clone(),
+            site_dir: Some(site_dir.clone()),
+        };
+        match watcher::spawn(&spec, WATCH_DEBOUNCE, move || {
             let _ = proxy.send_event(CustomEvent::Changed);
         }) {
             Ok(handle) => Some(handle),

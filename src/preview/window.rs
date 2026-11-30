@@ -17,7 +17,9 @@
 //! reload the current slide is preserved. A failed rebuild keeps the last good page in place, prints
 //! the diagnostic on `stderr` and paints it into the in-window overlay, which the next successful
 //! rebuild clears. Neither the watcher thread nor the rebuild worker ever touches the WebView: the
-//! watcher sends a user event and the worker sends its result on the channel this loop owns.
+//! watcher sends a user event, and the worker puts its result on the channel this loop owns and then
+//! wakes the loop with [`CustomEvent::Rebuilt`], because a `tao` loop with nothing queued does not
+//! resume on a deadline.
 //!
 //! # One rebuild at a time
 //!
@@ -50,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
 use tempfile::TempDir;
 use wry::{WebView, WebViewBuilder};
@@ -84,7 +86,11 @@ const CLEAR_SCRIPT: &str = "window.__mkslidesClear()";
 /// Reloads the page. The URL hash survives, so the current slide is preserved (`FR-12`).
 const RELOAD_SCRIPT: &str = "location.reload()";
 
-/// How often the loop wakes to poll the rebuild channel while a rebuild is in flight (`NFR-2`).
+/// How long the loop asks to wait before looking at the rebuild channel again (`NFR-2`).
+///
+/// A backstop, not the delivery mechanism: the pinned `tao` Linux backend does not honour this
+/// deadline (see [`CustomEvent::Rebuilt`]), so a finished rebuild reaches the page because the worker
+/// wakes the loop, not because this interval elapsed.
 const SETTLE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Debug-build switch that makes `serve` report `D-16` instead of opening a window.
@@ -115,16 +121,28 @@ const PLATFORM_GUIDANCE: &str = crate::error::WEBVIEW_GUIDANCE_WINDOWS;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 const PLATFORM_GUIDANCE: &str = crate::error::WEBVIEW_GUIDANCE_LINUX;
 
-/// The two messages the `tao` event loop accepts from other threads (AAP 0.9.2).
+/// The messages the `tao` event loop accepts from other threads (AAP 0.9.2).
 ///
 /// Rebuild *results* deliberately do not travel this way: they come back on the channel the loop
-/// owns, because a user event meaning "a build finished" would be indistinguishable from "a source
-/// changed" and would make every build start the next one.
+/// owns, because a user event carrying a build's outcome would be indistinguishable from "a source
+/// changed" and would make every build start the next one. [`CustomEvent::Rebuilt`] therefore carries
+/// nothing; it only wakes a loop whose wait no other thread can end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomEvent {
     /// A tracked source changed, as reported by `src/watcher.rs` through an `EventLoopProxy`
     /// (`FR-12`). This is the only message the watcher thread ever sends.
     Changed,
+
+    /// A rebuild's result is on the result channel; look at it (`FR-12`).
+    ///
+    /// Sent by the rebuild worker immediately after it puts its result on the channel, and carrying
+    /// nothing: the loop reads the result from the channel it already owns, so this event cannot be
+    /// mistaken for a source change. It exists because a finished rebuild must wake the loop itself.
+    /// `tao` 0.34.8's Linux backend blocks in `gtk::main_iteration_do(true)` when no event is queued
+    /// and does not honour a `ControlFlow::WaitUntil` deadline, so without this event a successful
+    /// rebuild's reload, and a failed one's overlay, wait for unrelated user input instead of
+    /// reaching the page as `FR-12` requires.
+    Rebuilt,
 
     /// Close the window now, exactly as the user closing it does.
     ///
@@ -208,9 +226,15 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
     #[cfg(debug_assertions)]
     spawn_auto_close(&event_loop);
 
+    // The route a rebuild worker uses to wake the loop once its result is on the channel: the only
+    // cross-thread way into a waiting `tao` loop, and the one `spawn_auto_close` above already uses.
+    // It is created here because `run` hands the loop to `tao` and cannot reach its proxy afterwards.
+    let proxy = event_loop.create_proxy();
+
     let (results_tx, results_rx) = mpsc::channel();
     let mut shell = Shell {
         webview: Some(webview),
+        proxy,
         results_tx,
         results_rx,
         site_dir,
@@ -229,8 +253,9 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
     // `EventLoop::run` returns `!`, which is what satisfies this function's `Result`: the process
     // leaves from inside the loop with the exit code the close path set.
     event_loop.run(move |event, _window_target, control_flow| {
-        // Finished rebuilds arrive on the channel rather than as user events, so they are drained
-        // at the top of every iteration — including the wake-ups the flow control below schedules.
+        // Finished rebuilds arrive on the channel rather than as user events, so they are drained at
+        // the top of every iteration — including the one `CustomEvent::Rebuilt` below wakes the loop
+        // for, and any the flow control schedules.
         shell.drain();
 
         match event {
@@ -239,6 +264,10 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
                 ..
             } => shell.teardown(control_flow),
             Event::UserEvent(CustomEvent::Changed) => shell.changed(),
+            // The drain above has normally applied this result already, which makes this one a
+            // no-op: it only acts on results still on the channel. Keeping it states the intent
+            // here rather than leaving it to the iteration's first statement.
+            Event::UserEvent(CustomEvent::Rebuilt) => shell.drain(),
             Event::UserEvent(CustomEvent::Close) => shell.teardown(control_flow),
             _ => {}
         }
@@ -337,6 +366,12 @@ type RebuildResult = Result<BuildOutcome, String>;
 struct Shell {
     /// The only handle that may script the page, and the first thing the teardown path drops.
     webview: Option<WebView>,
+    /// Wakes the loop from a rebuild worker, so a finished build reaches the page (`FR-12`).
+    ///
+    /// [`run`] creates it from the loop before `tao` consumes that loop, and every worker gets a
+    /// clone: a user event is the only wake this loop can be given from another thread, and the
+    /// result itself travels on the channel below rather than through this handle.
+    proxy: EventLoopProxy<CustomEvent>,
     /// Where a finished rebuild reports back.
     results_tx: Sender<RebuildResult>,
     /// The receiving half of that channel, polled at the top of every iteration.
@@ -394,10 +429,13 @@ impl Shell {
     /// Starts one rebuild on a worker thread.
     ///
     /// The thread owns its copy of the build options and its own [`Diagnostics`] and reports on the
-    /// channel, so the loop thread never blocks. The site directory is not touched here or anywhere
-    /// before the build succeeds: `build_site` renders every page in memory and commits afterwards
-    /// (AAP 0.9.1, `PF-2`), which is what keeps the last good site on screen when the edit that
-    /// triggered this rebuild does not render. Do not "optimise" that by emptying the site first.
+    /// channel, so the loop thread never blocks. Reporting takes two steps, in this order: the result
+    /// goes on the channel, and the thread then wakes the loop with [`CustomEvent::Rebuilt`], because
+    /// a loop with nothing else to do would otherwise not look at the channel again (`FR-12`). The
+    /// site directory is not touched here or anywhere before the build succeeds: `build_site` renders
+    /// every page in memory and commits afterwards (AAP 0.9.1, `PF-2`), which is what keeps the last
+    /// good site on screen when the edit that triggered this rebuild does not render. Do not
+    /// "optimise" that by emptying the site first.
     fn start_rebuild(&mut self) {
         let options = BuildOptions {
             input: self.input.clone(),
@@ -409,6 +447,9 @@ impl Shell {
         };
         let strict = self.strict;
         let sender = self.results_tx.clone();
+        // A clone, because the worker outlives this call: the handle that wakes the loop has to live
+        // in the `Shell` so every rebuild after this one gets it too.
+        let proxy = self.proxy.clone();
         self.building = true;
 
         let spawned = std::thread::Builder::new()
@@ -420,6 +461,10 @@ impl Shell {
                 // The receiver is gone only once the loop has ended, in which case the process is
                 // already exiting and there is nothing left to report the result to.
                 let _ = sender.send(result);
+                // Result first, wake second, never the other way round: the drain at the top of the
+                // iteration this wakes runs before the page is scripted, so it has to find the result
+                // already on the channel. A loop that has ended is the only reason this can fail.
+                let _ = proxy.send_event(CustomEvent::Rebuilt);
             });
 
         if let Err(error) = spawned {
@@ -490,11 +535,13 @@ impl Shell {
 
     /// Sets the loop's flow control for the next iteration (`NFR-2`).
     ///
-    /// While a rebuild is in flight the loop wakes every [`SETTLE_INTERVAL`] to poll the result
-    /// channel, because `tao` offers no way to wake a waiting loop other than a user event and
-    /// sending [`CustomEvent::Changed`] to signal a finished build would make each build start the
-    /// next one. With nothing in flight the loop blocks outright, which is what keeps an idle
-    /// `serve` well inside its 1% CPU budget.
+    /// While a rebuild is in flight the loop asks to wake every [`SETTLE_INTERVAL`] to look at the
+    /// result channel again, but that deadline is a backstop and not what delivers a rebuild: the
+    /// pinned `tao` Linux backend blocks when nothing is queued and never resumes on the deadline, so
+    /// a finished build is announced with [`CustomEvent::Rebuilt`] rather than waited for. A user
+    /// event is the only wake another thread can give this loop, and reusing [`CustomEvent::Changed`]
+    /// to mean "a build finished" would make each build start the next one. With nothing in flight
+    /// the loop blocks outright, which is what keeps an idle `serve` well inside its 1% CPU budget.
     fn settle(&self, control_flow: &mut ControlFlow) {
         *control_flow = if self.finished {
             ControlFlow::Exit
