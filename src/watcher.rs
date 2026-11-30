@@ -15,7 +15,10 @@
 //! * **A batch fires the callback only when one of its event paths is in the tracked set.** Every
 //!   rebuild writes into the site tree, and editors leave swap files beside the file they edit;
 //!   without this filter `serve` would reload in a loop, each reload producing the events that
-//!   trigger the next one. A batch whose paths are all untracked is dropped.
+//!   trigger the next one. A batch whose paths are all untracked is dropped — and so is a batch that
+//!   only reports access: a rebuild opens every source it reads, an inotify watch on a directory
+//!   reports those opens for the files inside it, and counting them would make each build start the
+//!   next one for the same reason.
 //!
 //! The callback runs at most once per debounced batch (`FR-12`), over the `debounce` the caller
 //! supplies so that `src/preview/mod.rs` owns the fixed 200 ms and this module hard-codes nothing.
@@ -35,7 +38,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use notify::{RecommendedWatcher, RecursiveMode};
+use notify::{event::EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache,
 };
@@ -172,11 +175,23 @@ fn tracked_paths(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
     tracked
 }
 
-/// Whether the debounced batch contains at least one tracked path.
+/// Whether the debounced batch contains at least one change to a tracked path.
 fn batch_is_tracked(events: &[DebouncedEvent], tracked: &BTreeSet<PathBuf>) -> bool {
     events
         .iter()
-        .any(|event| paths_are_tracked(&event.paths, tracked))
+        .filter(|event| reports_content_change(&event.event.kind))
+        .any(|event| paths_are_tracked(&event.event.paths, tracked))
+}
+
+/// Whether an event kind reports a change rather than merely an access.
+///
+/// Only [`EventKind::Access`] is excluded, and it is excluded because the preview produces it
+/// itself: `serve` rebuilds by opening every tracked source, and a directory watch reports those
+/// opens for the files inside it, so treating them as changes makes every build trigger the next.
+/// Every other kind — a write, a truncate, a rename, a removal, a metadata change, or one this
+/// `notify` version does not name — is a change, which is the safe side to err on.
+fn reports_content_change(kind: &EventKind) -> bool {
+    !matches!(kind, EventKind::Access(_))
 }
 
 /// Whether any of `paths` is in the tracked set, comparing the raw spelling first and the
@@ -325,6 +340,38 @@ mod tests {
         write_fixture(&deck, "# a edited twice\n");
         wait_for_call(&receiver);
         assert!(calls.load(Ordering::SeqCst) > before);
+
+        drop(handle);
+    }
+
+    #[test]
+    fn reading_a_tracked_file_does_not_reach_the_callback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let deck = dir.path().join("a.md");
+        write_fixture(&deck, "# a\n");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::channel();
+        let counter = Arc::clone(&calls);
+        let handle = spawn(std::slice::from_ref(&deck), DEBOUNCE, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = sender.send(());
+        })
+        .expect("the deck's directory is watchable");
+
+        // A rebuild opens every source it reads, and a directory watch reports those opens for the
+        // files inside it. Counting them would make each build start the next one, which is the
+        // reload loop `serve` must not have.
+        std::fs::read_to_string(&deck).expect("the deck is readable");
+        assert!(
+            receiver.recv_timeout(DEBOUNCE * 10).is_err(),
+            "reading a tracked file must not trigger a rebuild"
+        );
+
+        // The watcher is still live, and a real change still arrives.
+        write_fixture(&deck, "# a edited\n");
+        wait_for_call(&receiver);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         drop(handle);
     }
