@@ -1,21 +1,29 @@
 {#- Default index page template: written to <site>/index.html on every build, including a source with no decks.
-    Consumes only the AAP 0.9.3 index variable set (title, favicon, base, slideshows); compiled into the binary
-    by src/assets.rs, rendered by src/builder/index.rs under minijinja with strict-undefined lookups and
-    .html.j2 auto-escaping, and replaced wholesale by the user template named in index.template. Beyond the two
-    core stylesheets no styling link is emitted: the deck styling names are absent from this context (D-12). -#}
+    Consumes the AAP 0.9.3 index variable set (title, favicon, base, slideshows) plus one recorded addition,
+    `live`, the same boolean the deck template receives: true only under `serve` without --no-reload, false
+    for `build`. It reaches this page because the preview window opens on this page, so the rebuild-error
+    client has to be loadable here and not only on a deck page; without it a failed rebuild while the index is
+    displayed raises a ReferenceError and FR-12's overlay can never appear on the page the window opened on.
+    `live` is required, not optional, and is read directly rather than behind `is defined`, so a renderer
+    that omits it fails loudly under the strict-undefined lookups this page is rendered with instead of
+    silently dropping the client. Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs
+    under minijinja with those strict-undefined lookups and .html.j2 auto-escaping, and replaced wholesale by
+    the user template named in index.template. Beyond the two core stylesheets no styling link is emitted:
+    the deck styling names are absent from this context (D-12). -#}
 <!DOCTYPE html>
 <html>
 <head>
-<meta charset="utf-8">
-<title>{{ title }}</title>
-{% if favicon %}<link rel="icon" href="{{ base }}{{ favicon }}">
-{% endif %}<link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
-<link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
+    <meta charset="utf-8">
+    <title>{{ title }}</title>{% if favicon %}
+    <link rel="icon" href="{{ base }}{{ favicon }}">{% endif %}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
 </head>
-<body>
-{% if slideshows %}<ul>
-{% for s in slideshows %}<li><a href="{{ base }}{{ s.url }}">{{ s.title }}</a></li>
-{% endfor %}</ul>
-{% else %}<p>No slideshows found. Add a Markdown file to the source directory and rebuild.</p>
-{% endif %}</body>
+<body>{% if slideshows %}
+    <ul>{% for s in slideshows %}
+        <li><a href="{{ base }}{{ s.url }}">{{ s.title }}</a></li>{% endfor %}
+    </ul>{% else %}
+    <p>No slideshows found. Add a Markdown file to the source directory and rebuild.</p>{% endif %}{% if live %}
+    <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
+</body>
 </html>

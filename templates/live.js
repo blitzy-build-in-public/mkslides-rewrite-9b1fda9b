@@ -1,6 +1,6 @@
 // Live-reload client for `mkslides serve`: the AAP 0.9.3 live client contract, FR-10.
 // Written to <site>/__mkslides/live.js only under `serve` without --no-reload, and
-// linked from a deck page by templates/slide.html.j2 when its `live` variable is set.
+// linked by templates/slide.html.j2 and templates/index.html.j2 when their `live` is set.
 // The host (src/preview/window.rs) owns reloading: after a good rebuild it calls
 // __mkslidesClear() and then reloads the page, so the reveal.js URL hash and the
 // current slide survive; after a failed one it calls __mkslidesError(<JSON string>).

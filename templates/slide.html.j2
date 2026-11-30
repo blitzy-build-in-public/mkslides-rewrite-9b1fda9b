@@ -1,7 +1,23 @@
 {# Default deck page template for `mkslides build` and `mkslides serve`: one slideshow page per deck.
    Implements the slide template variable set and the default page structure of that interface.
    Compiled into the binary by src/assets.rs, rendered by src/builder/render.rs under strict
-   undefined handling with HTML auto-escaping; a `slides.template` file replaces it wholesale. -#}
+   undefined handling with HTML auto-escaping; a `slides.template` file replaces it wholesale.
+   The <div class="reveal"><div class="slides"> pair around the Markdown section is the one departure
+   from that style-free, semantic page, and it is load-bearing: it is reveal.js's mandatory
+   presentation root, without which Reveal.initialize throws rather than initialising a deck. Those
+   two are the only class attributes this crate emits.
+   The initialize call supplies `katex.local` because reveal.js 5.2.1's math plugin resolves its
+   typesetter from that config key (falling back to cdn.jsdelivr.net) and appends `/dist/…` to it,
+   never reusing a pre-linked KaTeX. That base is a default and not a replacement: an author `katex`
+   map in `revealjs` (config file or front matter) merges over it, so a map that sets another katex
+   option, `extensions` say, keeps the vendored typesetter, and an author's own `katex.local` still
+   wins over the default; a `katex` value that is not a map holds no katex options, so it takes the
+   default as well, which is also how the plugin itself reads such a value. The merge is explicit
+   because `Object.assign` is shallow, so assigning a whole `katex` key would drop the base.
+   `revealjs_config` is written with `<`, `>` and `&` as the JSON escapes `\u003c`, `\u003e` and
+   `\u0026` because a script body is raw text where HTML auto-escaping cannot apply, and `base` —
+   one of this template's own values, `""` or one `../` per directory level — is exempted from
+   that escaping for the same reason: an entity-encoded slash would corrupt it. -#}
 <!DOCTYPE html>
 <html>
 <head>
@@ -24,7 +40,13 @@
     <script src="{{ base }}{{ script }}"></script>{% endfor %}
     <script src="{{ base }}{{ plugin.script }}"></script>{% endfor %}
     <script>
-      Reveal.initialize(Object.assign({}, {{ revealjs_config }}, { plugins: [{% for plugin in plugins %}{{ plugin.name }}{% if not loop.last %}, {% endif %}{% endfor %}] }));
+      var mkslidesKatexLocal = "{% autoescape false %}{{ base }}{% endautoescape %}revealjs/katex";
+      var mkslidesConfig = {{ revealjs_config|replace("<", "\\u003c")|replace(">", "\\u003e")|replace("&", "\\u0026") }};
+      var mkslidesAuthorKatex = mkslidesConfig.katex;
+      var mkslidesKatex = mkslidesAuthorKatex && typeof mkslidesAuthorKatex === "object" && !Array.isArray(mkslidesAuthorKatex)
+        ? Object.assign({ local: mkslidesKatexLocal }, mkslidesAuthorKatex)
+        : { local: mkslidesKatexLocal };
+      Reveal.initialize(Object.assign({}, mkslidesConfig, { katex: mkslidesKatex, plugins: [{% for plugin in plugins %}{{ plugin.name }}{% if not loop.last %}, {% endif %}{% endfor %}] }));
     </script>{% if live %}
     <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
 </body>
