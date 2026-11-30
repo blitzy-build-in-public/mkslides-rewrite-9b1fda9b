@@ -17,7 +17,13 @@
    `revealjs_config` is written with `<`, `>` and `&` as the JSON escapes `\u003c`, `\u003e` and
    `\u0026` because a script body is raw text where HTML auto-escaping cannot apply, and `base` —
    one of this template's own values, `""` or one `../` per directory level — is exempted from
-   that escaping for the same reason: an entity-encoded slash would corrupt it. -#}
+   that escaping for the same reason: an entity-encoded slash would corrupt it.
+   The path values the build composes — `base`, each plugin's `script`, its `support_styles` and its
+   `support_scripts` — arrive from src/builder/render.rs as safe strings, so every attribute carries
+   the path the payload was written at, spelled with plain `/` and with no entity reference left for
+   a browser, a byte comparison or a grep to decode. `theme`, `highlight_theme`, `favicon`, `title`
+   and the separators carry author text and stay ordinary values, so the auto-escaping still applies
+   to them. -#}
 <!DOCTYPE html>
 <html>
 <head>

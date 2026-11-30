@@ -1,15 +1,24 @@
 {#- Default index page template: written to <site>/index.html on every build, including a source with no decks.
-    Consumes the AAP 0.9.3 index variable set (title, favicon, base, slideshows) plus one recorded addition,
-    `live`, the same boolean the deck template receives: true only under `serve` without --no-reload, false
-    for `build`. It reaches this page because the preview window opens on this page, so the rebuild-error
-    client has to be loadable here and not only on a deck page; without it a failed rebuild while the index is
-    displayed raises a ReferenceError and FR-12's overlay can never appear on the page the window opened on.
-    `live` is required, not optional, and is read directly rather than behind `is defined`, so a renderer
-    that omits it fails loudly under the strict-undefined lookups this page is rendered with instead of
-    silently dropping the client. Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs
-    under minijinja with those strict-undefined lookups and .html.j2 auto-escaping, and replaced wholesale by
-    the user template named in index.template. Beyond the two core stylesheets no styling link is emitted:
-    the deck styling names are absent from this context (D-12). -#}
+    Consumes the AAP 0.9.3 index variable set (title, favicon, base, slideshows) plus three recorded readings of
+    that same section. `live` is the first: it is the same boolean the deck template receives, true only under
+    `serve` without --no-reload and false for `build`. It reaches this page because the preview window opens on
+    this page, so the rebuild-error client has to be loadable here and not only on a deck page; without it a
+    failed rebuild while the index is displayed raises a ReferenceError and FR-12's overlay can never appear on
+    the page the window opened on. `live` is required, not optional, and is read directly rather than behind
+    `is defined`, so a renderer that omits it fails loudly under the strict-undefined lookups this page is
+    rendered with instead of silently dropping the client.
+    `theme` and `highlight_theme` are the other two: the default template structure of AAP 0.9.3 gives both
+    templates the same stylesheet sequence — reset, reveal, the theme, the highlight theme — so this page loads
+    it too, from the site-level slides.theme and slides.highlight_theme, because front matter belongs to one
+    deck. The rest of that structure stops here: this page has no presentation root and the index variable table
+    defines no `plugins` or `revealjs_config`, so no reveal.js bundle, no plugin script and no
+    Reveal.initialize call is emitted on the listing.
+    Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs under minijinja with those
+    strict-undefined lookups and .html.j2 auto-escaping, and replaced wholesale by the user template named in
+    index.template. The path values the build composes — `base` and each entry's `url` — arrive from
+    src/builder/index.rs as safe strings, so every href carries the spelled path with no `&#x2f;` to decode,
+    while `title`, `favicon`, `theme`, `highlight_theme` and each entry's `title` stay ordinary values and keep
+    their auto-escaping, which is what stops a theme name from injecting into the attribute that names it. -#}
 <!DOCTYPE html>
 <html>
 <head>
@@ -18,6 +27,8 @@
     <link rel="icon" href="{{ base }}{{ favicon }}">{% endif %}
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
 </head>
 <body>{% if slideshows %}
     <ul>{% for s in slideshows %}

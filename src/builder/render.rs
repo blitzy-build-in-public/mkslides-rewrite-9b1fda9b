@@ -25,9 +25,18 @@
 //! No custom auto-escape callback is installed: `minijinja`'s default escapes a template whose name
 //! ends in `.html`, `.htm` or `.xml` once a trailing `.j2`, `.jinja` or `.jinja2` is ignored, and it
 //! escapes nothing else (AAP 0.9.3, 0.10.2). The shipped names are therefore `slide.html.j2` and
-//! `index.html.j2`, so every ordinary value is HTML-escaped, while `markdown` and
-//! `revealjs_config` — the only two values that must reach the page as markup and as JSON — are
-//! handed over as safe strings instead of being escaped.
+//! `index.html.j2`, so every ordinary value is HTML-escaped.
+//!
+//! The two halves of every context are split by what produced a value, not by what it contains. A
+//! value the author supplied — `title`, `theme`, `highlight_theme`, `favicon`, the three separators
+//! — stays an ordinary value, so that escaping is what keeps an unbundled theme name from injecting
+//! into the attribute that names it. A value this crate composed — `base`, `markdown`,
+//! `revealjs_config`, each plugin entry's `script` and support lists, and each index entry's `url` —
+//! is handed over as a safe string, because escaping it would write every `/` as `&#x2f;` and the
+//! page would no longer carry the spelled path the payload was written at. The escaped spelling
+//! happens to work in a browser, which decodes a reference before resolving the URL, but the
+//! emitted bytes would then differ from the contract and every raw-byte assertion would have to
+//! decode entities to read the page.
 //!
 //! # The plugin order of AAP 0.9.3 and PF-3
 //!
@@ -334,6 +343,41 @@ fn owned_paths(paths: &'static [&'static str]) -> Vec<String> {
     paths.iter().map(|path| (*path).to_owned()).collect()
 }
 
+/// Builds the `plugins` value the templates iterate, with every crate-composed path safe
+/// (AAP 0.9.3, DR-22).
+///
+/// [`plugin_views`] stays the single table of plugin paths, and this function only decides how each
+/// field reaches the page: `script`, `support_styles` and `support_scripts` are the build's own
+/// site-relative paths, so they are handed over as safe strings and the page carries them spelled
+/// with plain `/`; `name` is the bundle's JavaScript global and stays an ordinary value. A
+/// `Value::from_serialize` of values preserves each one as it is, safe marker included, so nesting
+/// them in maps and sequences does not lose it.
+fn plugin_context(plugins: &[PluginName]) -> Value {
+    let entries: Vec<Value> = plugin_views(plugins)
+        .into_iter()
+        .map(|view| {
+            let mut entry: BTreeMap<&'static str, Value> = BTreeMap::new();
+            entry.insert("name", Value::from(view.name));
+            entry.insert("script", Value::from_safe_string(view.script));
+            entry.insert("support_styles", safe_paths(view.support_styles));
+            entry.insert("support_scripts", safe_paths(view.support_scripts));
+            Value::from_serialize(entry)
+        })
+        .collect();
+
+    Value::from_serialize(entries)
+}
+
+/// Wraps a plugin's support paths as a sequence of safe strings (AAP 0.9.3).
+fn safe_paths(paths: Vec<String>) -> Value {
+    Value::from_serialize(
+        paths
+            .into_iter()
+            .map(Value::from_safe_string)
+            .collect::<Vec<Value>>(),
+    )
+}
+
 /// Serialises a deck's merged reveal options as the JSON object `Reveal.initialize` receives
 /// (AAP 0.9.3).
 ///
@@ -361,15 +405,22 @@ pub fn revealjs_config_json(map: &RevealjsMap) -> Result<String, MkslidesError> 
 ///
 /// | Variable | Value |
 /// |----------|-------|
-/// | `title`, `theme`, `highlight_theme`, the three separators, `base` | [`DeckSettings`]'s, already resolved |
-/// | `favicon` | the site-root-relative favicon path, or none when the config sets no favicon |
-/// | `plugins` | [`plugin_views`] of `config.plugins` |
+/// | `title`, `theme`, `highlight_theme`, the three separators | [`DeckSettings`]'s, already resolved |
+/// | `favicon` | the site-root-relative, percent-encoded favicon path, or none when the config sets no favicon |
+/// | `base` | [`DeckSettings`]'s, safe, because this crate composed it |
+/// | `plugins` | [`plugin_views`] of `config.plugins`, its paths safe and its `name` ordinary |
 /// | `revealjs_config` | [`revealjs_config_json`], safe, so it reaches the page as JSON |
 /// | `markdown` | [`escape_textarea`] of `body`, safe, so the body is not escaped as text |
 /// | `live` | whether the live-reload client is on the page |
 ///
-/// `markdown` and `revealjs_config` are the only safe strings: everything else is escaped by the
-/// template's `.html.j2` auto-escaping, and a template therefore needs no `|safe` filter of its own.
+/// Safe and ordinary values are split by their producer. Everything this crate composed — `base`,
+/// `markdown`, `revealjs_config` and each plugin's `script` and support paths — is a safe string, so
+/// the page carries it spelled as the payload was written: an escaped path would write every `/` as
+/// `&#x2f;`. Everything the author supplied — `title`, `theme`, `highlight_theme`, `favicon` and the
+/// three separators — stays an ordinary value and is escaped by the template's `.html.j2`
+/// auto-escaping, which is what a template therefore needs no `|safe` filter of its own to get, and
+/// what keeps an unbundled theme name from injecting into the attribute that names it.
+///
 /// `body` is embedded exactly as given — the template owns the `<textarea>` and its column zero —
 /// because indentation added here would become part of the author's Markdown.
 ///
@@ -397,11 +448,8 @@ pub fn slide_context(
         "favicon",
         favicon.map_or_else(|| Value::from(()), Value::from),
     );
-    context.insert("base", Value::from(settings.base.clone()));
-    context.insert(
-        "plugins",
-        Value::from_serialize(plugin_views(&config.plugins)),
-    );
+    context.insert("base", Value::from_safe_string(settings.base.clone()));
+    context.insert("plugins", plugin_context(&config.plugins));
     context.insert(
         "revealjs_config",
         Value::from_safe_string(revealjs_config_json(&settings.revealjs)?),
@@ -504,13 +552,6 @@ mod tests {
         let env = environment(&templates).expect("the embedded templates parse");
         let ctx = slide_context(settings, config, favicon, body, live).expect("the context builds");
         render_deck(&env, &templates, &ctx).expect("the deck page renders")
-    }
-
-    /// A page as a browser reads it: `minijinja` escapes `/` as `&#x2f;` in an auto-escaped
-    /// expression, and the HTML parser decodes it again before a URL is resolved, so assertions on
-    /// the paths a reader would see are made against this form.
-    fn as_parsed(page: &str) -> String {
-        page.replace("&#x2f;", "/")
     }
 
     #[test]
@@ -901,53 +942,52 @@ mod tests {
                 .with_base(base_for(2));
 
         let page = render_embedded_slide(&config, &settings, None, "# Deck\n", false);
-        let parsed = as_parsed(&page);
 
         assert!(
-            parsed.contains(
+            page.contains(
                 r#"<link rel="stylesheet" href="../../revealjs/dist/theme/dracula.css">"#
             ),
-            "{parsed}"
+            "{page}"
         );
         assert!(
-            parsed.contains(
+            page.contains(
                 r#"<link rel="stylesheet" href="../../revealjs/plugin/highlight/zenburn.css">"#
             ),
-            "{parsed}"
+            "{page}"
         );
         assert!(
-            parsed.contains(r#"<script src="../../revealjs/dist/reveal.js"></script>"#),
-            "{parsed}"
+            page.contains(r#"<script src="../../revealjs/dist/reveal.js"></script>"#),
+            "{page}"
         );
-        assert!(parsed.contains("<title>Deck</title>"), "{parsed}");
+        assert!(page.contains("<title>Deck</title>"), "{page}");
     }
 
     #[test]
-    fn a_crate_built_path_is_html_escaped_and_resolves_once_the_page_is_parsed() {
+    fn a_crate_composed_path_reaches_the_page_without_an_entity_reference() {
         let config = Config::default();
         let settings = settings_for(&config, "# Deck\n");
 
         let page = render_embedded_slide(&config, &settings, None, "# Deck\n", false);
-        let parsed = as_parsed(&page);
 
-        // `minijinja`'s default HTML escape writes `/` as `&#x2f;`, and the HTML parser decodes it
-        // again inside an attribute value, so a browser still loads `revealjs/plugin/notes/notes.js`
-        // from the raw `revealjs&#x2f;plugin&#x2f;notes&#x2f;notes.js`. Literal template text needs no
-        // escape, which is why the core script keeps its slashes while the plugin paths do not.
+        // The plugin bundles are paths this crate composed, so they arrive as safe strings and the
+        // page carries them spelled with plain `/`: the bytes a reader greps are the bytes the
+        // payload was written at, and no entity reference is left for a parser to decode.
         assert!(
             page.contains(r#"<script src="revealjs/dist/reveal.js"></script>"#),
             "{page}"
         );
         assert!(
-            page.contains(
-                r#"<script src="revealjs&#x2f;plugin&#x2f;notes&#x2f;notes.js"></script>"#
-            ),
+            page.contains(r#"<script src="revealjs/plugin/notes/notes.js"></script>"#),
             "{page}"
         );
         assert_eq!(
-            parsed.matches("revealjs/plugin/").count(),
+            page.matches("revealjs/plugin/").count(),
             4,
-            "the literal highlight theme link plus the three escaped plugin bundles: {parsed}"
+            "the highlight theme link plus the three plugin bundles: {page}"
+        );
+        assert!(
+            !page.contains("&#x2f;"),
+            "a crate-composed path was escape-encoded: {page}"
         );
     }
 
@@ -960,25 +1000,24 @@ mod tests {
         let settings = settings_for(&config, "# Deck\n");
 
         let page = render_embedded_slide(&config, &settings, None, "# Deck\n", false);
-        let parsed = as_parsed(&page);
 
-        let styles = parsed
+        let styles = page
             .find("revealjs/katex/katex.min.css")
             .expect("the KaTeX stylesheet is linked");
-        let script = parsed
+        let script = page
             .find("revealjs/katex/katex.min.js")
             .expect("the KaTeX script is linked");
-        let plugin = parsed
+        let plugin = page
             .find("revealjs/plugin/math/math.js")
             .expect("the math plugin is linked");
         assert!(
             styles < script && script < plugin,
             "the typesetter must precede the plugin: {styles} {script} {plugin}"
         );
-        assert!(parsed.contains("RevealMath.KaTeX"), "{parsed}");
+        assert!(page.contains("RevealMath.KaTeX"), "{page}");
         assert!(
-            !parsed.contains("RevealMath,"),
-            "a bare RevealMath is the plugin factory: {parsed}"
+            !page.contains("RevealMath,"),
+            "a bare RevealMath is the plugin factory: {page}"
         );
     }
 }

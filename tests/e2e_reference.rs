@@ -16,11 +16,12 @@
 //! * **Nothing is written into the repository.** Every case works inside a [`TempDir`] holding a
 //!   binary-safe copy of the fixture, so the committed `img/pic.png` is copied rather than re-encoded
 //!   and repeated runs leave `git status` untouched.
-//! * **Links are compared decoded.** `minijinja`'s default HTML escape writes a `/` inside an
-//!   attribute value as `&#x2f;` (`{{ s.url }}` and `{{ plugin.script }}` are affected), which a
-//!   browser decodes before following the URL. [`hrefs_and_srcs`] therefore extracts the raw value
-//!   and [`unescape_html`] decodes it, so an assertion names the path the site actually uses and
-//!   never depends on the renderer's escaping or on the platform's path separator.
+//! * **Links are compared drawn from the page as written.** The renderer hands every path it
+//!   composed to the template as a safe string, so a generated page carries `{{ s.url }}` and
+//!   `{{ plugin.script }}` spelled with plain `/`, exactly as the payload was written at.
+//!   [`hrefs_and_srcs`] extracts the raw value and [`unescape_html`] decodes the author text a
+//!   value may still carry, so an assertion names the path the site actually uses and never depends
+//!   on the platform's path separator.
 //! * **Attribute scanning is hand-written.** The dependency list is exhaustive and holds no `regex`
 //!   or HTML-parser crate, so [`hrefs_and_srcs`] and [`markdown_targets`] are small byte scanners
 //!   over the page text.

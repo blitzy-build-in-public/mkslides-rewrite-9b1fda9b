@@ -76,7 +76,7 @@ use crate::builder::assets_copy::{CopyError, CopyJob, FaviconTarget};
 use crate::builder::discover::Deck;
 use crate::builder::index::SlideshowEntry;
 use crate::builder::render::{TemplateKind, Templates};
-use crate::config::frontmatter::{resolve_deck_settings, split_front_matter_in};
+use crate::config::frontmatter::{self, resolve_deck_settings, split_front_matter_in};
 use crate::config::schema::Config;
 use crate::error::{Diagnostics, MkslidesError, Warning};
 
@@ -199,7 +199,8 @@ struct PlannedPage {
 struct FaviconCopy {
     /// The configured favicon, resolved against the config file's directory.
     source: PathBuf,
-    /// Its final path component, which is what both templates link.
+    /// Its final path component: the name the file is written under at the site root, raw. Both
+    /// templates link the percent-encoded form of it, which `resolve_favicon` produces.
     file_name: String,
 }
 
@@ -416,7 +417,7 @@ fn plan_site(
         slideshows.push(index::entry(
             &settings.title,
             &discover::to_slash(rel_source),
-            &discover::to_slash(&deck.output_rel),
+            &deck.output_rel,
         ));
     }
 
@@ -449,11 +450,51 @@ fn plan_site(
         }
     }
 
+    // D-8 and D-9 again, for the listing's own two links: `templates/index.html.j2` loads the
+    // site-level theme and highlight theme, because AAP 0.9.3 gives both templates the same
+    // stylesheet sequence. The listing links them from the config rather than from a deck, so a name
+    // the payload does not hold has to be reported even when no deck uses it — a build whose every
+    // deck overrides the theme in front matter, or one that found no decks at all, would otherwise
+    // exit 0 with an index that links a stylesheet the site does not carry (D-8, D-9, NFR-8).
+    //
+    // The two sets are the deck loop's, so a name is still reported exactly once per build: when a
+    // deck inherits a bad site-level name the deck loop reports it first and the check below finds it
+    // there already, and a bundled name stays silent in both places.
+    if !themes.contains(&options.config.slides.theme.as_str())
+        && warned_themes.insert(options.config.slides.theme.clone())
+    {
+        diagnostics.warn(Warning::ThemeNotBundled {
+            name: options.config.slides.theme.clone(),
+            available: themes.clone(),
+        })?;
+    }
+    // The highlight theme reaches the listing by the same route, so it needs the same check.
+    if !highlight_themes.contains(&options.config.slides.highlight_theme.as_str())
+        && warned_highlight_themes.insert(options.config.slides.highlight_theme.clone())
+    {
+        diagnostics.warn(Warning::HighlightThemeNotBundled {
+            name: options.config.slides.highlight_theme.clone(),
+            available: highlight_themes.clone(),
+        })?;
+    }
+
+    // The listing links those two names, so they get the same clamp a deck's value gets in the loop
+    // above: the warnings name the spelling the config wrote, and the page links a name that cannot
+    // leave `revealjs/` (AAP 0.4.6). Resolving through `effective_settings` keeps one rule for both
+    // kinds of page instead of a second copy of it here — a config naming, say, `../../theme` must
+    // not make the index and the deck pages disagree about which stylesheet the site carries.
+    let site_settings =
+        frontmatter::effective_settings(&options.config, &frontmatter::FrontMatter::default())
+            .with_payload_safe_themes();
+
     // Deck order is the index order, as discovered and never re-sorted here (NFR-7). A deck-free
-    // input reaches the template's empty state through this same call (FR-9, D-15).
+    // input reaches the template's empty state through this same call (FR-9, D-15). The two theme
+    // names are the config's: front matter is per deck, and the listing is not a deck (AAP 0.4.5).
     let index_context = index::index_context(
         &options.config.index.title,
         favicon,
+        &site_settings.theme,
+        &site_settings.highlight_theme,
         slideshows,
         options.live,
     );
@@ -626,9 +667,12 @@ fn commit_site(
 
 /// Resolves the configured favicon once, before any page is rendered.
 ///
-/// Returns the value the templates link (a site-root-relative name) and the copy the commit step
-/// performs. A configured favicon that does not exist is `D-10` reported against the config file,
-/// and yields no link at all: a dead `<link rel="icon">` is worse than none.
+/// Returns the value the templates link — a site-root-relative name, **percent-encoded**, because
+/// that is what AAP 0.9.3's `favicon` variable is and what a browser needs: a name carrying `#`
+/// would otherwise be split at the fragment and a name carrying `%` would not decode — and the copy
+/// the commit step performs, which keeps the raw name so the file is written under the name the user
+/// gave it. A configured favicon that does not exist is `D-10` reported against the config file, and
+/// yields no link at all: a dead `<link rel="icon">` is worse than none.
 fn resolve_favicon(
     options: &BuildOptions,
     diagnostics: &mut Diagnostics,
@@ -636,7 +680,10 @@ fn resolve_favicon(
     match assets_copy::favicon_target(&options.config, options.config_dir.as_deref()) {
         FaviconTarget::Absent => Ok((None, None)),
         FaviconTarget::File { source, file_name } => Ok((
-            Some(file_name.clone()),
+            // The context value is the encoded form of the copied name: the commit writes the file
+            // under `file_name` exactly as it is, and both templates link this spelling of it
+            // (`FR-9`, AAP 0.9.3). One caller, so the encoding happens once.
+            Some(index::encode_path(&file_name)),
             Some(FaviconCopy { source, file_name }),
         )),
         FaviconTarget::Missing { path } => {
@@ -870,6 +917,14 @@ mod tests {
         TempDir::new().expect("a temporary workspace")
     }
 
+    /// The `href` of the page's `<link rel="icon">`, when it emits one.
+    fn icon_href(page: &str) -> Option<&str> {
+        let marker = "rel=\"icon\" href=\"";
+        let start = page.find(marker)? + marker.len();
+        let rest = &page[start..];
+        Some(&rest[..rest.find('"')?])
+    }
+
     #[test]
     fn a_build_writes_every_page_the_payload_and_the_copied_asset() {
         let workspace = workspace();
@@ -899,27 +954,73 @@ mod tests {
             "a root deck reaches the payload without a prefix: {page}"
         );
 
-        // `minijinja`'s HTML auto-escaping writes a `/` as `&#x2f;`, which the HTML parser decodes
-        // before the attribute is used, so the link a reader sees in the file is the escaped one and
-        // the link the browser follows is the plain one. Comparing the decoded spelling asserts the
-        // property that matters: the site's own pages are reachable by relative path.
-        let nested = fs::read_to_string(site.join("sub/c.html"))
-            .expect("read the nested page")
-            .replace("&#x2f;", "/");
+        // Every path the page carries is one this crate composed, so it arrives as a safe string and
+        // is written spelled with plain `/`: a deck one level down reaches the payload through `../`
+        // and the bytes in the file are the bytes a browser resolves.
+        let nested = fs::read_to_string(site.join("sub/c.html")).expect("read the nested page");
         assert!(
             nested.contains("src=\"../revealjs/dist/reveal.js\""),
             "a deck one level down reaches the payload through `../`: {nested}"
         );
+        assert!(
+            !nested.contains("&#x2f;"),
+            "a crate-composed path was escape-encoded: {nested}"
+        );
 
-        let index = fs::read_to_string(site.join("index.html"))
-            .expect("read the index")
-            .replace("&#x2f;", "/");
+        let index = fs::read_to_string(site.join("index.html")).expect("read the index");
         assert!(index.contains("href=\"a.html\""), "{index}");
         assert!(index.contains("href=\"sub/c.html\""), "{index}");
+        assert!(
+            !index.contains("&#x2f;"),
+            "a crate-composed path was escape-encoded: {index}"
+        );
         assert!(
             !site.join("__mkslides/live.js").exists(),
             "`build` emits no live client"
         );
+    }
+
+    /// A favicon whose name carries URL syntax is linked percent-encoded on every page that links
+    /// it, and the encoding round-trips to the file the commit step copied (`FR-9`, AAP 0.9.3).
+    ///
+    /// The three names are the cases the encoding exists for: `#` would end the reference at a
+    /// fragment, `%` would be read as the start of an escape sequence, and `&` would start a
+    /// character reference inside the `href` attribute, which names a file that was never written.
+    #[test]
+    fn a_favicon_name_is_percent_encoded_in_every_page_that_links_it() {
+        for (name, encoded) in [
+            ("logo#1.png", "logo%231.png"),
+            ("100%.png", "100%25.png"),
+            ("a&b.png", "a%26b.png"),
+        ] {
+            let workspace = workspace();
+            let input = workspace.path().join("slides");
+            let site = workspace.path().join("site");
+            fixture(&input);
+            write(&input.join(name), "icon bytes");
+
+            let mut configured = options(&input, &site);
+            configured.config.slides.favicon = Some(PathBuf::from(name));
+            configured.config_dir = Some(input.clone());
+
+            build_site(&configured, &mut Diagnostics::new(false)).expect("the build succeeds");
+
+            assert!(
+                site.join(name).is_file(),
+                "the favicon is copied under its own name"
+            );
+            for relative in ["index.html", "a.html"] {
+                let page = fs::read_to_string(site.join(relative)).expect("read the page");
+                let href =
+                    icon_href(&page).unwrap_or_else(|| panic!("{relative} links no icon: {page}"));
+                assert_eq!(href, encoded, "{relative} links the name unencoded: {page}");
+                assert_eq!(
+                    percent_encoding::percent_decode_str(href).collect::<Vec<u8>>(),
+                    name.as_bytes(),
+                    "{relative}'s href does not decode to the copied name"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1348,6 +1449,131 @@ mod tests {
         }
     }
 
+    /// The listing links the site-level theme too, so a name no deck inherits is still reported once
+    /// (`D-8`, `NFR-8`).
+    ///
+    /// Every deck here overrides the theme in front matter, which is what leaves the deck loop silent
+    /// and makes the index the only page that links the bad name.
+    #[test]
+    fn a_site_level_theme_no_deck_inherits_is_still_reported_once() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        write(
+            &input.join("a.md"),
+            "---\ntheme: dracula\n---\n\n# Deck A\n",
+        );
+        let mut config = Config::default();
+        config.slides.theme = "nope".to_string();
+        let mut configured = options(&input, &site);
+        configured.config = config;
+
+        let mut lenient = Diagnostics::new(false);
+        let outcome = build_site(&configured, &mut lenient).expect("a lenient run only warns");
+        assert_eq!(
+            outcome.warnings_emitted, 1,
+            "the index is the one page linking `nope`, and D-8 names no deck"
+        );
+
+        // The listing links the name it was given whether or not it is bundled, exactly as a deck
+        // page does: dropping the link would hide the misconfiguration rather than report it.
+        let index = fs::read_to_string(site.join("index.html")).expect("read the index");
+        assert!(index.contains("revealjs/dist/theme/nope.css"), "{index}");
+
+        let strict = build_site(&configured, &mut Diagnostics::new(true))
+            .expect_err("--strict escalates the warning");
+        match strict {
+            MkslidesError::EscalatedWarning(text) => {
+                assert!(text.starts_with("theme 'nope' is not bundled"), "{text}");
+            }
+            other => panic!("expected an escalated warning, got {other:?}"),
+        }
+    }
+
+    /// The highlight theme the listing links is checked the same way and reported once (`D-9`,
+    /// `NFR-8`), with every deck overriding it as before.
+    #[test]
+    fn a_site_level_highlight_theme_no_deck_inherits_is_still_reported_once() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        write(
+            &input.join("a.md"),
+            "---\nhighlight_theme: zenburn\n---\n\n# Deck A\n",
+        );
+        let mut config = Config::default();
+        config.slides.highlight_theme = "nope-hl".to_string();
+        let mut configured = options(&input, &site);
+        configured.config = config;
+
+        let mut lenient = Diagnostics::new(false);
+        let outcome = build_site(&configured, &mut lenient).expect("a lenient run only warns");
+        assert_eq!(
+            outcome.warnings_emitted, 1,
+            "one report for the whole build"
+        );
+
+        let index = fs::read_to_string(site.join("index.html")).expect("read the index");
+        assert!(
+            index.contains("revealjs/plugin/highlight/nope-hl.css"),
+            "{index}"
+        );
+
+        let strict = build_site(&configured, &mut Diagnostics::new(true))
+            .expect_err("--strict escalates the warning");
+        match strict {
+            MkslidesError::EscalatedWarning(text) => {
+                assert!(
+                    text.starts_with("highlight theme 'nope-hl' is not bundled"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected an escalated warning, got {other:?}"),
+        }
+    }
+
+    /// A deck-free input still writes an index that links the site-level theme, so the same bad name
+    /// is reported for it: this build emits `D-15` for the missing Markdown and `D-8` for the theme
+    /// (`NFR-8`). With a bundled theme the same input emits `D-15` alone, which is what identifies
+    /// the second warning as the theme's rather than something else.
+    #[test]
+    fn a_deck_free_input_reports_the_site_level_theme_as_well() {
+        let workspace = workspace();
+        let input = workspace.path().join("empty");
+        fs::create_dir_all(&input).expect("create the empty input");
+        let site = workspace.path().join("site");
+        let mut config = Config::default();
+        config.slides.theme = "nope".to_string();
+        let mut configured = options(&input, &site);
+        configured.config = config;
+
+        let mut diagnostics = Diagnostics::new(false);
+        let outcome =
+            build_site(&configured, &mut diagnostics).expect("no decks is a successful build");
+        assert_eq!(outcome.deck_count, 0);
+        assert_eq!(
+            outcome.warnings_emitted, 2,
+            "D-15 for the deck-free input and D-8 for the theme its empty index links"
+        );
+
+        let bundled = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("no decks is a successful build");
+        assert_eq!(
+            bundled.warnings_emitted, 1,
+            "a bundled theme adds nothing to D-15"
+        );
+
+        let strict = build_site(&configured, &mut Diagnostics::new(true))
+            .expect_err("--strict escalates the first warning");
+        match strict {
+            // D-15 is emitted before the index is planned, so strict stops at it (AAP 0.4.7).
+            MkslidesError::EscalatedWarning(text) => {
+                assert!(text.starts_with("no Markdown files found"), "{text}");
+            }
+            other => panic!("expected an escalated warning, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_missing_asset_warns_leniently_and_fails_strictly() {
         let workspace = workspace();
@@ -1407,6 +1633,49 @@ mod tests {
         let upper = index.find("B.html").expect("B.html is listed");
         let lower = index.find("a.html").expect("a.html is listed");
         assert!(upper < lower, "byte order puts B.md before a.md: {index}");
+    }
+
+    /// A deck named with a byte that is not UTF-8 is written and linked under that same name
+    /// (`FR-9`). The href is encoded from the `Path` the page was written from, so it
+    /// percent-decodes to the file on disk rather than to a `U+FFFD` spelling of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_deck_named_with_a_non_utf8_byte_is_linked_to_the_page_that_was_written() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fs::create_dir_all(&input).expect("create the fixture directory");
+        let source = OsString::from_vec(b"bad\xffname.md".to_vec());
+        fs::write(input.join(&source), "# Bad bytes\n").expect("write the deck");
+
+        build_site(&options(&input, &site), &mut Diagnostics::new(false)).expect("the build");
+
+        let page = OsString::from_vec(b"bad\xffname.html".to_vec());
+        assert!(
+            site.join(&page).is_file(),
+            "the page keeps the deck name's bytes"
+        );
+
+        let index = fs::read_to_string(site.join("index.html")).expect("read the index");
+        assert!(
+            !index.contains("%EF%BF%BD"),
+            "the listing encodes a replacement character: {index}"
+        );
+        let decoded: Vec<Vec<u8>> = index
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|rest| rest.find('"').map(|end| &rest[..end]))
+            .map(|href| percent_encoding::percent_decode_str(href).collect())
+            .collect();
+        assert!(
+            decoded
+                .iter()
+                .any(|bytes| bytes.as_slice() == b"bad\xffname.html"),
+            "no href decodes to the page that was written: {decoded:?}"
+        );
     }
 
     #[test]

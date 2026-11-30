@@ -20,9 +20,10 @@
 //! check that discovery's own output is what collides.
 //!
 //! Two conventions hold throughout. Every input deck and every site tree lives inside a
-//! [`tempfile::TempDir`], so no case writes into the repository. And every site-relative link is
-//! compared after [`page`] decodes `minijinja`'s `&#x2f;` escape, so no assertion depends on the
-//! platform's path separator or on the renderer's escaping.
+//! [`tempfile::TempDir`], so no case writes into the repository. And every page is compared through
+//! [`page`], which reads it exactly as the build wrote it: the renderer emits every path it composed
+//! with plain `/` — those values arrive at the template as safe strings — so an assertion names the
+//! site-relative link a browser resolves and never depends on the platform's path separator.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -135,14 +136,13 @@ fn read(path: &Path) -> String {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
 }
 
-/// Reads a page with `minijinja`'s `&#x2f;` escape decoded.
+/// Reads a page a build wrote.
 ///
-/// The default escape writes a `/` inside an attribute value as `&#x2f;`, which an HTML parser
-/// decodes before the URL is used: the file reads escaped and the browser follows the plain path.
-/// Decoding here keeps every link assertion independent of that escaping and of the platform's path
-/// separator, which is what `AAP` 0.3.2 requires of a site-relative URL.
+/// The renderer emits every path it composed as a safe string, so the file carries each
+/// site-relative link spelled with plain `/` and no entity reference is decoded here: a case that
+/// asserts on a link is asserting the bytes the build wrote and a browser resolves (`AAP` 0.3.2).
 fn page(path: &Path) -> String {
-    read(path).replace("&#x2f;", "/")
+    read(path)
 }
 
 /// Whether `path` exists.
