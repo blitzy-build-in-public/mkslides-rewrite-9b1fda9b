@@ -1,0 +1,94 @@
+{# Default deck page template for `mkslides build` and `mkslides serve`: one slideshow page per deck.
+   Implements the slide template variable set and the default page structure of that interface.
+   Compiled into the binary by src/assets.rs, rendered by src/builder/render.rs under strict
+   undefined handling with HTML auto-escaping; a `slides.template` file replaces it wholesale.
+   The document element declares `lang="en"` as a fixed value rather than a template variable: neither the
+   config schema nor the front matter contract names a language (AAP 0.4.4), so the page states the default
+   WCAG 3.1.1 asks of every document, and a deck in another language states its own through the
+   `slides.template` file the config names, which stands in for this template entirely.
+   The <div class="reveal"><div class="slides"> pair around the Markdown section is the one departure
+   from that style-free, semantic page, and it is load-bearing: it is reveal.js's mandatory
+   presentation root, without which Reveal.initialize throws rather than initialising a deck. Those
+   two are the only class attributes this crate emits.
+   The initialize call supplies `katex.local` because reveal.js 5.2.1's math plugin resolves its
+   typesetter from that config key (falling back to cdn.jsdelivr.net) and appends `/dist/…` to it,
+   never reusing a pre-linked KaTeX. That base is a default and not a replacement: an author `katex`
+   map in `revealjs` (config file or front matter) merges over it, so an author's own `katex.local`
+   still wins over the default and every other option the map sets reaches the plugin; a `katex`
+   value that is not a map holds no katex options, so it takes the default as well, which is also
+   how the plugin itself reads such a value. The merge is explicit because `Object.assign` is
+   shallow, so assigning a whole `katex` key would drop the base. The vendored KaTeX carries the
+   typesetter and the auto-render build the plugin requests, and no extension module: an
+   `extensions` entry naming `mhchem` makes the plugin queue `/dist/contrib/mhchem.min.js` beside
+   them, which this payload cannot serve, and because the plugin awaits that queue with no `.catch`
+   the rejection leaves the deck with no math typeset at all. An own `extensions` property is
+   therefore dropped from the merged options, and reported once on the console, before the plugin
+   reads them — so the rest of the author's map still applies and the deck typesets with the
+   vendored KaTeX alone.
+   `revealjs_config` is written with `<`, `>`, `&`, U+2028 and U+2029 as the JSON escapes `\u003c`,
+   `\u003e`, `\u0026`, `\u2028` and `\u2029` because a script body is raw text where HTML
+   auto-escaping cannot apply and `serde_json` escapes only `"`, `\` and the C0 controls: `<` is
+   what could close this element, and U+2028 and U+2029 are JavaScript line terminators that a
+   script body should not carry raw. Every replacement writes the escape a JSON parser reads back
+   as the same code point, so the options the page carries are the author's byte for byte. That
+   transformation of `revealjs_config` is the whole of this script's raw-text protection: `base`
+   needs none of it, because the crate composes it as `../` repetitions through
+   src/builder/render.rs's `base_for` — the shape AAP 0.9.3 fixes, empty at the site root and one
+   `../` per directory level otherwise — and `DeckSettings::with_base` checks that shape where
+   `base` is set with a debug assertion, not unconditionally. What keeps the emission safe is that
+   the crate produces that shape and no other, so the value carries no quote, backslash, `<` or
+   line terminator, the characters that could end the JavaScript string literal it is emitted in.
+   A safe string only means the auto-escaping leaves it untouched: the page emits it plainly, and a
+   `{% autoescape false %}` region over it would add a second, weaker escaping rule beside the
+   page's own and suppress the only escaping that value would otherwise get.
+   The path values the build composes — `base`, each plugin's `script`, its `support_styles` and its
+   `support_scripts` — arrive from src/builder/render.rs as safe strings, so every attribute carries
+   the path the payload was written at, spelled with plain `/` and with no entity reference left for
+   a browser, a byte comparison or a grep to decode. `theme`, `highlight_theme`, `favicon`, `title`
+   and the separators carry author text and stay ordinary values, so the auto-escaping still applies
+   to them. -#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{ title }}</title>{% if favicon %}
+    <link rel="icon" href="{{ base }}{{ favicon }}">{% endif %}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
+    {# The theme sheet names a heading family through `--r-heading-font`, and it need not import the
+       face: `dracula` declares `League Gothic, Impact, sans-serif` and imports nothing, where beige,
+       league, moon and solarized import this very sheet. The payload ships and mirrors it, so the
+       page links it here for every theme — a sheet that only declares an `@font-face` costs a theme
+       that never names the family one 200 request and changes nothing it paints. -#}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/fonts/league-gothic/league-gothic.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
+</head>
+<body>
+    <div class="reveal">
+        <div class="slides">
+            <section data-markdown data-separator="{{ separator }}" data-separator-vertical="{{ separator_vertical }}" data-separator-notes="{{ separator_notes }}"><textarea data-template>{{ markdown }}</textarea></section>
+        </div>
+    </div>
+    <script src="{{ base }}revealjs/dist/reveal.js"></script>{% for plugin in plugins %}{% for style in plugin.support_styles %}
+    <link rel="stylesheet" href="{{ base }}{{ style }}">{% endfor %}{% for script in plugin.support_scripts %}
+    <script src="{{ base }}{{ script }}"></script>{% endfor %}
+    <script src="{{ base }}{{ plugin.script }}"></script>{% endfor %}
+    <script>
+      var mkslidesKatexLocal = "{{ base }}revealjs/katex";
+      var mkslidesConfig = {{ revealjs_config|replace("<", "\\u003c")|replace(">", "\\u003e")|replace("&", "\\u0026")|replace("\u2028", "\\u2028")|replace("\u2029", "\\u2029") }};
+      var mkslidesAuthorKatex = mkslidesConfig.katex;
+      var mkslidesKatex = mkslidesAuthorKatex && typeof mkslidesAuthorKatex === "object" && !Array.isArray(mkslidesAuthorKatex)
+        ? Object.assign({ local: mkslidesKatexLocal }, mkslidesAuthorKatex)
+        : { local: mkslidesKatexLocal };
+      if (Object.prototype.hasOwnProperty.call(mkslidesKatex, "extensions")) {
+        delete mkslidesKatex.extensions;
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn("mkslides: dropped katex.extensions, the vendored KaTeX ships no extension module");
+        }
+      }
+      Reveal.initialize(Object.assign({}, mkslidesConfig, { katex: mkslidesKatex, plugins: [{% for plugin in plugins %}{{ plugin.name }}{% if not loop.last %}, {% endif %}{% endfor %}] }));
+    </script>{% if live %}
+    <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
+</body>
+</html>

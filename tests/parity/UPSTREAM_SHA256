@@ -1,0 +1,12 @@
+# The sha256 of the upstream wheel tests/parity/generate_upstream.sh installs: the harness
+# downloads it into target/parity/artifact and refuses any file whose digest is not the
+# one recorded here, so a change that moves tests/parity/UPSTREAM_VERSION has to record
+# the new wheel's digest in the same change. `sha256sum` format, one row per release.
+#
+# Regenerate with
+#   pip download --no-deps --only-binary :all: --dest <dir> mkslides==<version>
+#   sha256sum <dir>/mkslides-<version>-py3-none-any.whl
+# and compare the result with PyPI's published digest for that file, because hashing a
+# wheel that has already been downloaded says nothing about what PyPI served.
+
+2fb5085fb232bdfae27293a2df3840d24ce8ce80ddc2b0f08afac3bd0129c6d1  mkslides-2.0.24-py3-none-any.whl

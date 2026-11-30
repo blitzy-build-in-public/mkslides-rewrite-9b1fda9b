@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Every action pinned in this workflow names a full commit SHA instead of a tag
+# such as `v4`: a major tag is movable, so a retagged action would run its new
+# code here with this workflow's token. The trailing comment on each pin names
+# the release its SHA belongs to.
+jobs:
+  # A job id cannot contain a dot, so the real runner label lives in `name` and
+  # `runs-on`. ubuntu-22.04 rather than ubuntu-latest: it is the oldest supported
+  # floor, and its WebKitGTK 4.1 packages are the ones users on 22.04 install.
+  ubuntu-22-04:
+    name: ubuntu-22.04
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Upstream mkslides 2.0.24 requires CPython >= 3.13 while ubuntu-22.04 ships
+      # 3.10, and the parity harness builds its venv from PARITY_PYTHON.
+      - name: Install CPython 3.13 for the parity harness
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+
+      # The WebView stack wry and tao link against, plus the virtual display the
+      # window suites run under. Installed before the first step that compiles them.
+      - name: Install WebKitGTK, GTK and the virtual display
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev pkg-config xvfb
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      # PA-7, the `wry` and `tao` co-resolution row of COMPATIBILITY.md: both crates must
+      # agree on a single raw-window-handle 0.6 line, and any patch inside that line is
+      # fine. A second line, or a line outside the 0.6 line, means the request's
+      # nearest-pair contingency has been triggered and that change has to be recorded in
+      # COMPATIBILITY.md before the pins in Cargo.toml move.
+      # awk counts, because a `grep -c` that finds nothing exits 1 and would end the step
+      # with a misleading status under the runner's `bash -e`.
+      - name: Check the wry/tao raw-window-handle resolution
+        run: |
+          tree=$(cargo tree -i raw-window-handle --locked)
+          printf '%s\n' "$tree"
+          count=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { n++ } END { print n + 0 }')
+          first=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { print; exit }')
+          # The substitution leaves $first unchanged when the 0.6 prefix is absent, so this
+          # rejects a line outside the 0.6 line as well as a second one.
+          if [ "$count" -ne 1 ] || [ "${first#raw-window-handle v0.6.}" = "$first" ]; then
+            echo "PA-7 (COMPATIBILITY.md, 'wry and tao co-resolution'): expected exactly one 'raw-window-handle v' line and it must lie in the 0.6 line; found $count line(s), first '$first'. The nearest-pair contingency must be recorded in COMPATIBILITY.md before the pins move." >&2
+            exit 1
+          fi
+
+      - name: Run the default test suite
+        run: cargo test --all --locked
+
+      # The three ignored suites need a display and, for parity, CPython 3.13, so
+      # they run on Linux only. The window suite is single-threaded because each of
+      # its tests opens a real window and edits the same reference fixture.
+      - name: Run the window smoke suite
+        run: xvfb-run -a cargo test --test webview_smoke --locked -- --ignored --test-threads=1
+
+      - name: Run the parity comparison against upstream mkslides
+        run: PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity --locked -- --ignored
+
+      - name: Run the performance suite
+        run: xvfb-run -a cargo test --test perf --locked -- --ignored
+
+  macos-latest:
+    name: macos-latest
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Run the default test suite
+        run: cargo test --all --locked
+
+  windows-latest:
+    name: windows-latest
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Run the default test suite
+        run: cargo test --all --locked

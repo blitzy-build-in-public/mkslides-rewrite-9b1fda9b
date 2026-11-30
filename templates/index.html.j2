@@ -1,0 +1,63 @@
+{#- Default index page template: written to <site>/index.html on every build, including a source with no decks.
+    Consumes the AAP 0.9.3 index variable set (title, favicon, base, slideshows) plus three recorded readings of
+    that same section. `live` is the first: it is the same boolean the deck template receives, true only under
+    `serve` without --no-reload and false for `build`. It reaches this page because the preview window opens on
+    this page, so the rebuild-error client has to be loadable here and not only on a deck page; without it a
+    failed rebuild while the index is displayed raises a ReferenceError and FR-12's overlay can never appear on
+    the page the window opened on. `live` is required, not optional, and is read directly rather than behind
+    `is defined`, so a renderer that omits it fails loudly under the strict-undefined lookups this page is
+    rendered with instead of silently dropping the client.
+    `theme` and `highlight_theme` are the other two: the default template structure of AAP 0.9.3 gives both
+    templates the same stylesheet sequence — reset, reveal, the theme, the highlight theme — so this page loads
+    it too, from the site-level slides.theme and slides.highlight_theme, because front matter belongs to one
+    deck. This page is a presentation root, because that is what makes the theme it links apply at all: `body`
+    carries `reveal-viewport` and the listing sits inside one `div class="reveal"`, the two structural hooks
+    the reveal.js runtime itself puts on a document and the two every rule of reveal.css and of the theme
+    stylesheet is scoped to. Without them reset.css's zero padding is the entire appearance — list markers
+    laid out off-screen and clipped, text flush to the viewport corner, and the theme's link colour and hover
+    rule unable to match. With them the theme supplies this page's typography, colours, background, list
+    indentation, paragraph spacing and link hover state, so the listing belongs to the same visual system as
+    the deck pages sharing its four stylesheets. The page authors no rule of its own: AAP 0.8 leaves
+    this crate exactly one styling surface, the `#__mkslides-error` overlay in live.js, because a diagnostic
+    has to stay readable over any theme, and a further surface belongs in a new sub-section of 0.8 rather than
+    in a quiet change to a template. Relying on the theme alone has two consequences, both the theme's own
+    behaviour, and correcting either would mean authoring a rule this page may not have. The vendored
+    reveal.js set breaks words only inside `.reveal pre` and the headings, and it is carried rather than edited
+    apart from the remote `@import` lines DR-29 records (NFR-3), so a deck title with no break opportunity does
+    not wrap inside a listing link. And
+    `.reveal-viewport`'s `line-height: 1`, which vendor/revealjs/dist/reveal.css sets rather than any theme
+    stylesheet, makes a link's inline box taller than its line box, so the first row's inline box can extend a
+    few pixels above the top of the viewport. The rest of that structure still stops here: the index variable
+    table defines no `plugins` or `revealjs_config`, so no reveal.js bundle, no plugin script and no
+    Reveal.initialize call is emitted on the listing.
+    `<html lang="en">` is a fixed value rather than a template variable: neither the config schema nor the front
+    matter contract names a language (AAP 0.4.4), so the page states the default WCAG 3.1.1 asks of every
+    document, and a site in another language states its own through the `index.template` file the config names,
+    which stands in for this template entirely — the deck pages take theirs from `slides.template` the same way.
+    Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs under minijinja with those
+    strict-undefined lookups and the environment's auto-escaping, and replaced wholesale by the user template
+    named in index.template. The path values the build composes — `base` and each entry's `url` — arrive from
+    src/builder/index.rs as safe strings, so every href carries the spelled path with no `&#x2f;` to decode,
+    while `title`, `favicon`, `theme`, `highlight_theme` and each entry's `title` stay ordinary values and keep
+    their auto-escaping, which is what stops a theme name from injecting into the attribute that names it. -#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{ title }}</title>{% if favicon %}
+    <link rel="icon" href="{{ base }}{{ favicon }}">{% endif %}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
+</head>
+<body class="reveal-viewport">
+    <div class="reveal">{% if slideshows %}
+        <ul>{% for s in slideshows %}
+            <li><a href="{{ base }}{{ s.url }}">{{ s.title }}</a></li>{% endfor %}
+        </ul>{% else %}
+        <p>No slideshows found. Add a Markdown file to the source directory and rebuild.</p>{% endif %}
+    </div>{% if live %}
+    <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
+</body>
+</html>
