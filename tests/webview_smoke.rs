@@ -1,0 +1,1338 @@
+//! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
+//!
+//! The six cases here prove **SC-3** — the window opens on the index page, follows a link into a
+//! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
+//! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
+//! within 2 s at p95 without losing the current slide, invalid front matter shows the in-window
+//! overlay and the fix clears it, and `--no-reload` starts no watcher. `AAP` 0.12.4 states each case;
+//! 0.12.8 runs this file on the Ubuntu job only:
+//! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+//!
+//! # Two mechanisms, because a window cannot be scripted from outside
+//!
+//! `preview::window::run` owns its own `tao` event loop, never returns and hands no `WebView` out
+//! (`AAP` 0.9.1), so a *spawned* `serve` process cannot be scripted from here. Every case therefore
+//! uses one of two mechanisms:
+//!
+//! * **Mechanism A — the compiled binary as a child process**, used by
+//!   [`sc3_window_close_exits_zero_and_removes_temp_dir`] and by the socket clause of
+//!   [`sc3_window_opens_index_and_navigates`]. Only a separate process has an exit status, a
+//!   temporary site directory of its own and an entry in the host's listening-socket table.
+//! * **Mechanism B — the in-process harness**, used by every scripted assertion. It builds the
+//!   reference fixture with the library and drives one real `tao` window and `wry` WebView over
+//!   `mkslides://localhost/`, created once and reused with a swapped site root, delegating every
+//!   request to the production handler [`mkslides::preview::protocol::handle`], so the assertions run
+//!   against the production protocol, the production payload and the production templates. The window
+//!   lives on one process-global thread (see [`Host`]) because `tao` refuses to create an event loop
+//!   anywhere but a thread it considers the main one, while `cargo test` runs every case on a spawned
+//!   thread.
+//!
+//! Mechanism B reproduces `preview::window`'s only choreography — rebuild, then
+//! `window.__mkslidesClear()`, then `location.reload()`, or the overlay call on failure — so the
+//! reload and overlay cases assert the same script sequence the shipped window sends. The worker's
+//! single-in-flight scheduling is `preview::window`'s own and is observed through Mechanism A.
+//!
+//! # A machine without a display fails, it never skips
+//!
+//! Nothing here returns early when its environment is missing. A host with no windowing system makes
+//! `tao` abort inside `gtk::init` with `Failed to initialize gtk backend!`, which this file catches
+//! and re-raises as a failing case carrying that message and the platform's `D-16` guidance; a host
+//! without `ss` fails the socket clause naming the command; a host without a WebView runtime fails
+//! the first case that opens a window. On Linux the documented way to give the suite a display is
+//! `xvfb-run -a`, which allocates a free one; `build`-only suites need no display at all.
+//!
+//! `--test-threads=1` is how CI runs this file, because the scripted cases share one real window and
+//! two of them compare `serve`'s temporary directories. It stays a convention rather than a
+//! correctness requirement: every case builds into its own [`TempDir`], [`Harness`] holds an exclusive
+//! lock on the window for its whole run, and the two comparisons hold a second lock.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tao::dpi::LogicalSize;
+use tao::event::Event;
+use tao::event_loop::{
+    ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget,
+};
+// The Unix extension that allows an event loop off the main thread; it only exists on the platforms
+// whose backend has one, which is why the import is gated exactly as its use below is.
+#[cfg(target_os = "linux")]
+use tao::platform::unix::EventLoopBuilderExtUnix;
+use tao::window::{Window, WindowBuilder};
+use tempfile::TempDir;
+use wry::{PageLoadEvent, WebView, WebViewBuilder};
+
+use mkslides::builder::{build_site, BuildOptions, BuildOutcome};
+use mkslides::config::{self, Config};
+use mkslides::error::{Diagnostics, MkslidesError};
+use mkslides::preview::{protocol, TEMP_DIR_PREFIX};
+
+/// The committed reference fixture every case is built from (`AAP` 0.12.5).
+const FIXTURE: &str = "tests/fixtures/reference";
+
+/// The URL the preview window opens on; `/` is the site's `index.html` (`AAP` 0.9.3).
+const ENTRY_URL: &str = "mkslides://localhost/";
+
+/// The deck page the index links first, and the one every scripted case enters.
+const ENTRY_DECK: &str = "mkslides://localhost/a.html";
+
+/// The scheme the preview serves the site on (`FR-2`, `FR-11`).
+const PROTOCOL: &str = "mkslides";
+
+/// The `index.title` the fixture's `mkslides.yml` sets, which proves the window opened on the index.
+const INDEX_TITLE: &str = "Reference";
+
+/// The title a deck page takes from its first `# ` line (`FR-6`), which proves a link click
+/// navigated into that deck.
+const DECK_TITLE: &str = "Reference Deck A";
+
+/// The overlay `templates/live.js` creates, looked up by the id the contract pins (`AAP` 0.9.3).
+const OVERLAY_EXPRESSION: &str = "String(!!document.getElementById('__mkslides-error'))";
+
+/// The visible slide's text, or `pending` while the document has no ready reveal.js instance.
+///
+/// A reload tears the document down, so a poll issued during one has to be able to answer "not yet"
+/// instead of throwing; `location.reload()` keeps the URL hash, so the reloaded page comes back to
+/// the same slide (`FR-12`).
+const CURRENT_SLIDE_TEXT: &str = r#"(function () {
+  try {
+    if (typeof Reveal === "undefined" || !Reveal.isReady()) { return "pending"; }
+    var slide = Reveal.getCurrentSlide();
+    return slide ? String(slide.innerText || "") : "pending";
+  } catch (error) { return "pending"; }
+})()"#;
+
+/// The script `preview::window` sends to reload the page after a good rebuild (`AAP` 0.9.3).
+///
+/// The reload keeps the URL hash, and with it the current slide (`FR-12`).
+const RELOAD_SCRIPT: &str = "location.reload()";
+
+/// The current slide as `h:v`, which is what the navigation and hash assertions compare.
+const INDICES: &str = "Reveal.getIndices().h + ':' + Reveal.getIndices().v";
+
+/// The horizontal index the reload case parks on: the fixture deck's fourth slide.
+const RELOAD_SLIDE: usize = 3;
+
+/// How many edits the reload case measures, one sample each (`AAP` 0.12.4).
+const EDITS: usize = 20;
+
+/// The reload budget the case asserts at p95 (`SC-4`).
+const RELOAD_BUDGET: Duration = Duration::from_secs(2);
+
+/// The interval every poll waits between attempts (`AAP` 0.12.4 fixes it for the latency case).
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a page gets to reach `Reveal.isReady()` (`AAP` 0.12.4 allows about ten seconds).
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the host thread gets to report that it built an event loop.
+const HOST_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one command to the host may take before the case gives up on it.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a reload may take to show its new text before the case fails instead of hanging.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long `serve` gets to build, open its window, close it and exit.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The delay `MKSLIDES_CLOSE_AFTER_MS` gives the teardown case before it closes its own window.
+const CLOSE_AFTER_MS: u64 = 1_500;
+
+/// The delay the socket clause allows, long enough to sample the table while the window is up.
+const SOCKET_CLOSE_AFTER_MS: u64 = 5_000;
+
+/// How long the socket clause lets the child settle after its site directory appears.
+const SOCKET_SETTLE: Duration = Duration::from_secs(1);
+
+/// The quiet period the `--no-reload` case waits before it asserts nothing changed (`AAP` 0.12.4).
+const NO_RELOAD_SETTLE: Duration = Duration::from_millis(2_500);
+
+/// The one window the harness opens: its title, and its size in logical pixels.
+const WINDOW_TITLE: &str = "mkslides webview smoke";
+const WINDOW_WIDTH: f64 = 1024.0;
+const WINDOW_HEIGHT: f64 = 768.0;
+
+/// The platform's `D-16` guidance line (`AAP` 0.6.1), taken from the module that owns its wording.
+#[cfg(target_os = "linux")]
+const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_LINUX;
+
+/// The platform's `D-16` guidance line (`AAP` 0.6.1), taken from the module that owns its wording.
+#[cfg(target_os = "macos")]
+const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_MACOS;
+
+/// The platform's `D-16` guidance line (`AAP` 0.6.1), taken from the module that owns its wording.
+#[cfg(target_os = "windows")]
+const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_WINDOWS;
+
+/// The platform's `D-16` guidance line (`AAP` 0.6.1), taken from the module that owns its wording.
+///
+/// `wry` serves any other target through WebKitGTK, so the Linux sentence is the one that helps.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_LINUX;
+
+/// A copy of the reference fixture in a [`TempDir`] of its own, so no case writes into the repository.
+///
+/// The copy is binary-safe: `img/pic.png` is a real PNG and the asset-copy step is part of every
+/// build, so a text-only copy would corrupt it.
+fn fixture_copy() -> TempDir {
+    let workspace = TempDir::new()
+        .unwrap_or_else(|error| panic!("a temporary directory for the fixture copy: {error}"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+    copy_tree(&source, workspace.path());
+    workspace
+}
+
+/// Copies `from` into `to` recursively, leaving the source untouched.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", to.display()));
+    let entries = fs::read_dir(from)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry
+            .file_type()
+            .unwrap_or_else(|error| panic!("cannot stat {}: {error}", source.display()))
+            .is_dir()
+        {
+            copy_tree(&source, &destination);
+        } else {
+            fs::copy(&source, &destination).unwrap_or_else(|error| {
+                panic!(
+                    "cannot copy {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            });
+        }
+    }
+}
+
+/// A site directory inside `workspace`, which every case keeps separate from its sources.
+fn site_dir(workspace: &TempDir) -> PathBuf {
+    workspace.path().join("site")
+}
+
+/// The [`BuildOptions`] a run over `input` into `site` uses.
+///
+/// `src/cli.rs` resolves the config file against the working directory and passes the pair on; a
+/// case has no working directory of its own, so the fixture's `mkslides.yml` is resolved against
+/// `input` instead, which is the same file a `serve` started there reads (`PF-4`).
+fn options_for(input: &Path, site: &Path, live: bool) -> Result<BuildOptions, MkslidesError> {
+    let root = if input.is_file() {
+        input
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    } else {
+        input.to_path_buf()
+    };
+    let candidate = root.join(config::DEFAULT_CONFIG_FILE);
+    let config_file = candidate.is_file().then_some(candidate);
+    let (config, config_dir) = match &config_file {
+        Some(path) => config::load(Some(path.as_path()))?,
+        None => (Config::default(), None),
+    };
+    Ok(BuildOptions {
+        input: input.to_path_buf(),
+        site_dir: site.to_path_buf(),
+        config,
+        config_file,
+        config_dir,
+        live,
+    })
+}
+
+/// Builds `input` into `site`, returning the outcome or the typed diagnostic unchanged.
+///
+/// The `Result` is handed back rather than unwrapped so a case can assert a *failed* rebuild — that
+/// is what the overlay case triggers on purpose — as well as a successful one.
+fn build(input: &Path, site: &Path, live: bool) -> Result<BuildOutcome, MkslidesError> {
+    let options = options_for(input, site, live)?;
+    let mut diagnostics = Diagnostics::new(false);
+    build_site(&options, &mut diagnostics)
+}
+
+/// Writes `body` to `path`, creating the directories above it.
+fn write(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("cannot create {}: {error}", parent.display()));
+    }
+    fs::write(path, body)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+}
+
+/// A four-slide deck whose last slide carries `fourth_slide`, so a reload has somewhere to land.
+///
+/// Four horizontal sections keep index 3 in existence, which is the slide the reload case parks on
+/// and then looks for after every reload. No vertical separator appears, so `h` alone identifies a
+/// slide.
+fn deck(fourth_slide: &str) -> String {
+    format!(
+        "# Reference Deck A\n\n\
+         The first slide, so the deck has a title and a slide before the last one.\n\n\
+         ---\n\n\
+         ## Second slide\n\nAnother slide the reload never lands on.\n\n\
+         ---\n\n\
+         ## Third slide\n\n\
+         A third slide, so the deck is longer than the position the reload must preserve.\n\n\
+         ---\n\n\
+         ## Fourth slide\n\n{fourth_slide}\n"
+    )
+}
+
+/// The script `preview::window` builds to paint `message` into the overlay (`AAP` 0.9.3).
+///
+/// The message reaches the page as a `serde_json` string literal and never as interpolated
+/// JavaScript, exactly as `src/preview/window.rs` writes it for a failed rebuild, so a diagnostic
+/// containing a quote, a backslash or a newline cannot terminate the literal.
+fn overlay_script(message: &str) -> String {
+    let literal = serde_json::to_string(message)
+        .unwrap_or_else(|error| panic!("a rebuild diagnostic encodes as JSON: {error}"));
+    format!("window.__mkslidesError({literal})")
+}
+
+/// The names under `std::env::temp_dir()` that `serve` could have created (`AAP` 0.9.1).
+///
+/// [`TEMP_DIR_PREFIX`] is the contract this matches, and comparing sets before and after a run keeps
+/// a concurrent process of another agent from confusing the teardown assertion.
+fn serve_temp_dirs() -> BTreeSet<String> {
+    let root = std::env::temp_dir();
+    let entries = fs::read_dir(&root)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", root.display()));
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(TEMP_DIR_PREFIX))
+        .collect()
+}
+
+/// Serialises the two cases that compare `serve`'s temporary directories.
+///
+/// Those comparisons are set differences, so a directory another case's `serve` creates between the
+/// two snapshots would look like a leak. Holding this guard keeps `--test-threads=1` a convention
+/// rather than a requirement here too.
+fn temp_dir_guard() -> MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Spawns `mkslides serve` in `dir` with the debug-build auto-close hook armed.
+///
+/// Mechanism A needs the child's pid, which is why this spawns the binary with
+/// `std::process::Command` rather than through `assert_cmd`: the socket clause attributes listening
+/// sockets by pid and assert_cmd keeps its `Child` private. `dir` is the child's working directory,
+/// so `PATH` defaults to it and its `mkslides.yml` is the config file it reads (`PF-4`).
+fn spawn_serve(dir: &Path, close_after_ms: u64) -> Child {
+    let binary = env!("CARGO_BIN_EXE_mkslides");
+    Command::new(binary)
+        .arg("serve")
+        .current_dir(dir)
+        .env("MKSLIDES_CLOSE_AFTER_MS", close_after_ms.to_string())
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot start {binary} serve in {}: {error}", dir.display()))
+}
+
+/// Waits for `child` to end, failing the case — after stopping the child — if it outlives `timeout`.
+///
+/// The exit status and whatever the child printed on `stderr` come back together, because a
+/// non-zero status is only actionable with the diagnostic that caused it.
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> (std::process::ExitStatus, String) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (status, take_stderr(child)),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the preview process was still running after {timeout:?}");
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) => panic!("cannot wait for the preview process: {error}"),
+        }
+    }
+}
+
+/// Reads whatever the child has written on `stderr` so far.
+fn take_stderr(child: &mut Child) -> String {
+    let mut text = String::new();
+    if let Some(mut errors) = child.stderr.take() {
+        let _ = errors.read_to_string(&mut text);
+    }
+    text
+}
+
+/// Waits until `serve` has built its site and opened its window.
+///
+/// `serve` creates its temporary site directory before the build and enters the window loop after it,
+/// so a directory that was not there before is the earliest moment at which the window can be up. A
+/// `serve` that exits instead is a failure here rather than something to wait out, and a host with no
+/// WebView runtime exits immediately with `D-16` — which is exactly the diagnostic this reports.
+fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = take_stderr(child);
+                panic!(
+                    "`mkslides serve` exited with {status} before its window opened; stderr: {stderr}"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => panic!("cannot wait for the preview process: {error}"),
+        }
+        if serve_temp_dirs().difference(baseline).next().is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`mkslides serve` opened no preview window within {timeout:?}");
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// The listening TCP sockets on this host, one line each, with the program that owns them.
+///
+/// Sampled with `ss -ltnH` before and after the child starts (`AAP` 0.12.4), plus `-p` so that a
+/// listening socket can be attributed to the preview process instead of to any other process on a
+/// machine that runs dozens of builds at once.
+#[cfg(target_os = "linux")]
+fn listening_sockets() -> Vec<String> {
+    let output = Command::new("ss")
+        .args(["-l", "-t", "-n", "-H", "-p"])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("cannot run `ss -ltnH -p`, which the no-listening-socket clause needs: {error}")
+        });
+    assert!(
+        output.status.success(),
+        "`ss -ltnH -p` failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Asserts that `serve` opened no listening socket (`FR-2`, `NFR-4`, `DR-10`).
+///
+/// The table is sampled before the child starts and again while its window is up, so a socket that
+/// appeared and disappeared between the samples could not hide: the child's own lines are searched
+/// for by pid in both snapshots.
+#[cfg(target_os = "linux")]
+fn assert_serve_opens_no_listening_socket(fixture: &Path) {
+    let _serialised = temp_dir_guard();
+    let dirs_before = serve_temp_dirs();
+    let sockets_before = listening_sockets();
+    let mut child = spawn_serve(fixture, SOCKET_CLOSE_AFTER_MS);
+    let pid = child.id();
+
+    // The initial build has to finish before the event loop starts, so the window being up is the
+    // earliest moment at which the process could already have been listening.
+    await_serve_window(&mut child, &dirs_before, SERVE_TIMEOUT);
+    thread::sleep(SOCKET_SETTLE);
+    let sockets_during = listening_sockets();
+
+    let owner = format!("pid={pid},");
+    let owned: Vec<&String> = sockets_before
+        .iter()
+        .chain(sockets_during.iter())
+        .filter(|line| line.contains(&owner))
+        .collect();
+    assert!(
+        owned.is_empty(),
+        "`ss -ltnH` must show no listening socket for the preview process (FR-2, NFR-4), \
+         but pid {pid} owns {owned:?}"
+    );
+
+    let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
+    assert!(
+        status.success(),
+        "the preview process must exit 0 when its window closes, got {status}; stderr: {stderr}"
+    );
+}
+
+/// One request from a case's thread to the thread that owns the window (Mechanism B).
+enum HostCommand {
+    /// Replace the open page with a window whose protocol handler serves `root`.
+    Open {
+        /// The site directory the `mkslides` scheme serves.
+        root: PathBuf,
+        /// Signalled once the entry page has finished loading.
+        ///
+        /// wry queues an evaluation issued before the first document commits and runs it without a
+        /// callback, so a case has to wait for this signal before it scripts anything.
+        loaded: Sender<()>,
+        /// Where the host reports whether the window and the WebView could be created.
+        reply: Sender<Result<(), String>>,
+    },
+    /// Navigate the open page.
+    Load {
+        /// The URL to load, always on the `mkslides` scheme.
+        url: String,
+        /// Signalled once the new document has finished loading.
+        ///
+        /// Without it a case would script whichever document is still live, which is the previous
+        /// one until the navigation commits.
+        loaded: Sender<()>,
+        /// Where the host reports a load it could not start.
+        reply: Sender<Result<(), String>>,
+    },
+    /// Evaluate a script and report wry's JSON encoding of its result.
+    Eval {
+        /// The script to run.
+        script: String,
+        /// Where the page's result comes back.
+        reply: Sender<Result<String, String>>,
+    },
+    /// Reload the open page the way `preview::window` does, and report when the new document loads.
+    Reload {
+        /// Signalled once the reloaded document has finished loading.
+        loaded: Sender<()>,
+        /// Where the host reports a reload it could not start.
+        reply: Sender<Result<(), String>>,
+    },
+    /// Evaluate a script for its effect, without waiting for a result.
+    ///
+    /// Used for the clear-and-reload pair, whose effect the following poll asserts: a reload
+    /// replaces the document the callback belongs to, so there is no result left to report. Commands
+    /// travel over one queue, so a `Run` is applied before the `Reload` that follows it.
+    Run {
+        /// The script to run.
+        script: String,
+    },
+}
+
+/// The thread that owns the preview window, and the way to hand it work.
+///
+/// One host exists per process (`tao` and GDK keep process-global state, and only one thread can own
+/// it), so every case in this file drives the same window sequentially. [`Harness`] holds the lock
+/// for its whole run, which keeps `--test-threads=1` a convention rather than a requirement.
+struct Host {
+    /// The channel to the host thread's event loop.
+    proxy: EventLoopProxy<HostCommand>,
+    /// Held by the [`Harness`] of the case that is driving the window.
+    exclusive: Mutex<()>,
+}
+
+impl Host {
+    /// The process's harness host, started on first use.
+    fn global() -> Result<&'static Host, String> {
+        static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
+        HOST.get_or_init(Host::start).as_ref().map_err(Clone::clone)
+    }
+
+    /// Starts the host thread and waits until it owns an event loop.
+    fn start() -> Result<Host, String> {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("mkslides-smoke-host".to_owned())
+            .spawn(move || run_host(&ready_tx))
+            .map_err(|error| format!("the preview host thread could not start: {error}"))?;
+        let proxy = ready_rx
+            .recv_timeout(HOST_START_TIMEOUT)
+            .map_err(|error| format!("the preview host did not report an event loop: {error}"))??;
+        Ok(Host {
+            proxy,
+            exclusive: Mutex::new(()),
+        })
+    }
+
+    /// Hands one command to the host thread, waking its event loop.
+    fn send(&self, command: HostCommand) {
+        if let Err(closed) = self.proxy.send_event(command) {
+            panic!("the preview host has ended, so no page can be driven: {closed}");
+        }
+    }
+}
+
+/// The process's harness host, or a failure carrying the platform's `D-16` text.
+fn host() -> &'static Host {
+    Host::global().unwrap_or_else(|detail| {
+        panic!(
+            "error: no WebView runtime: {detail}\nhint: {WEBVIEW_GUIDANCE}\n\
+             note: this suite needs a display and a WebView runtime — on Linux run it as \
+             `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`"
+        )
+    })
+}
+
+/// Builds the typed event loop the host thread owns, or panics the way `tao` does.
+fn build_event_loop() -> EventLoop<HostCommand> {
+    let mut builder = EventLoopBuilder::<HostCommand>::with_user_event();
+    // `tao` asserts that an event loop is created on the process main thread, and `cargo test` runs
+    // every case on a thread of its own; the Unix extension is the sanctioned way to allow it, and
+    // the loop then initialises GTK on this thread, which is the thread that opens and drops every
+    // window and therefore the only thread that ever touches GTK or WebKit.
+    #[cfg(target_os = "linux")]
+    builder.with_any_thread(true);
+    builder.build()
+}
+
+/// Runs on the host thread: reports its event loop, then owns it until the process ends.
+///
+/// `tao`'s `run` never returns, so this thread is deliberately never joined: the host lives exactly
+/// as long as the test process, and every window it created is dropped with it.
+fn run_host(ready: &Sender<Result<EventLoopProxy<HostCommand>, String>>) {
+    let event_loop = match std::panic::catch_unwind(build_event_loop) {
+        Ok(event_loop) => event_loop,
+        Err(payload) => {
+            // `tao` aborts inside `gtk::init` with a panicking `expect` on a host with no windowing
+            // system; catching it here turns that into the failing case `D-16` describes.
+            let _ = ready.send(Err(panic_message(payload.as_ref())));
+            return;
+        }
+    };
+    if ready.send(Ok(event_loop.create_proxy())).is_err() {
+        return;
+    }
+
+    let mut shell = Shell::default();
+    event_loop.run(move |event, target, control_flow| {
+        // The window must not burn CPU while it waits: a command arrives as a user event, which
+        // wakes the loop, and WebKit's own sources wake it while a page loads (`NFR-2`).
+        *control_flow = ControlFlow::Wait;
+        if let Event::UserEvent(command) = event {
+            shell.handle(command, target);
+        }
+    });
+}
+
+/// Recovers the message a caught panic carried, for the case that has to report it.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_owned();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "the windowing system could not be initialised".to_owned()
+}
+
+/// The one window and WebView the harness owns, plus the state an `Open` swaps.
+///
+/// The page is created once and reused by every case, deliberately: dropping a `tao` window and its
+/// `wry` WebView while the same event loop keeps running destroys X11 resources that loop still
+/// refers to, which the server reports as `BadWindow` and which takes the whole test process down.
+/// Reloading a swapped root gives each case a fresh document without destroying anything.
+struct Shell {
+    /// The page, created by the first `Open` and kept for the life of the process.
+    page: Option<Page>,
+    /// The site directory the `mkslides` handler serves; an `Open` replaces the path in place.
+    root: Arc<Mutex<PathBuf>>,
+    /// One-shot senders waiting for the page's next finished load.
+    loads: Arc<Mutex<Vec<Sender<()>>>>,
+    /// A counter that makes every entry URL unique, so WebKit cannot answer one case's entry page
+    /// from a document it loaded for another.
+    opens: u64,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Shell {
+            page: None,
+            root: Arc::new(Mutex::new(PathBuf::new())),
+            loads: Arc::new(Mutex::new(Vec::new())),
+            opens: 0,
+        }
+    }
+}
+
+/// The window and the WebView it renders, created together and kept together.
+struct Page {
+    /// The only handle that may script the page.
+    webview: WebView,
+    /// The window the page renders into, dropped after the WebView because it is declared after it.
+    _window: Window,
+}
+
+impl Shell {
+    /// Applies one command from a case's thread.
+    fn handle(&mut self, command: HostCommand, target: &EventLoopWindowTarget<HostCommand>) {
+        match command {
+            HostCommand::Open {
+                root,
+                loaded,
+                reply,
+            } => {
+                let _ = reply.send(self.open(root, loaded, target));
+            }
+            HostCommand::Load { url, loaded, reply } => {
+                let _ = reply.send(self.load(&url, loaded));
+            }
+            HostCommand::Reload { loaded, reply } => {
+                let _ = reply.send(self.reload(loaded));
+            }
+            HostCommand::Eval { script, reply } => self.eval(&script, reply),
+            HostCommand::Run { script } => {
+                if let Some(page) = self.page.as_ref() {
+                    let _ = page.webview.evaluate_script(&script);
+                }
+            }
+        }
+    }
+
+    /// Runs `script` in the page and reports wry's JSON encoding of the result.
+    ///
+    /// wry answers every evaluation, with an empty string when the script threw, so a case that polls
+    /// a page which is still loading sees an answer rather than a lost callback.
+    fn eval(&self, script: &str, reply: Sender<Result<String, String>>) {
+        let Some(page) = self.page.as_ref() else {
+            let _ = reply.send(Err("no page is open".to_owned()));
+            return;
+        };
+        let answer = reply.clone();
+        if let Err(error) = page
+            .webview
+            .evaluate_script_with_callback(script, move |value| {
+                let _ = answer.send(Ok(value));
+            })
+        {
+            let _ = reply.send(Err(format!("`{script}` could not be evaluated: {error}")));
+        }
+    }
+
+    /// Serves `root` from now on and loads its entry page.
+    ///
+    /// `loaded` is registered before the load starts and answered by that load's finished event; a
+    /// signal can only be delivered from this thread, so registering first is enough to be sure the
+    /// answer belongs to this load.
+    fn open(
+        &mut self,
+        root: PathBuf,
+        loaded: Sender<()>,
+        target: &EventLoopWindowTarget<HostCommand>,
+    ) -> Result<(), String> {
+        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = root;
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(loaded);
+        // A unique query keeps WebKit's cache from answering this case's entry page with the
+        // document another case loaded, while the path the handler maps stays `/` (AAP 0.9.3).
+        self.opens += 1;
+        let url = format!("{ENTRY_URL}?open={}", self.opens);
+
+        match self.page.as_ref() {
+            Some(page) => page
+                .webview
+                .load_url(&url)
+                .map_err(|error| format!("{url} could not be loaded: {error}")),
+            None => self.create(target, &url),
+        }
+    }
+
+    /// Loads `url` and registers `loaded` for the finished event of that load.
+    ///
+    /// The registration happens before the navigation starts and on this thread, so the answer can
+    /// only belong to this load.
+    fn load(&self, url: &str, loaded: Sender<()>) -> Result<(), String> {
+        let Some(page) = self.page.as_ref() else {
+            return Err("no page is open".to_owned());
+        };
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(loaded);
+        page.webview
+            .load_url(url)
+            .map_err(|error| format!("loading {url} failed: {error}"))
+    }
+
+    /// Reloads the page and registers `loaded` for the finished event of that load.
+    ///
+    /// The registration happens before the reload starts and on this thread, so the answer belongs to
+    /// this reload. A fire-and-forget reload would leave a navigation in flight past the end of the
+    /// case that started it, and that navigation would then land on the next case's page.
+    fn reload(&self, loaded: Sender<()>) -> Result<(), String> {
+        let Some(page) = self.page.as_ref() else {
+            return Err("no page is open".to_owned());
+        };
+        self.loads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(loaded);
+        page.webview
+            .evaluate_script(RELOAD_SCRIPT)
+            .map_err(|error| format!("{RELOAD_SCRIPT} could not be evaluated: {error}"))
+    }
+
+    /// Creates the one window and WebView, serving [`Shell::root`] through the production handler.
+    fn create(
+        &mut self,
+        target: &EventLoopWindowTarget<HostCommand>,
+        url: &str,
+    ) -> Result<(), String> {
+        let window = WindowBuilder::new()
+            .with_title(WINDOW_TITLE)
+            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
+            .build(target)
+            .map_err(|error| format!("the preview window could not be created: {error}"))?;
+
+        // The production handler, so a request path, a 404 and a `Content-Type` are the ones the
+        // shipped window serves. The root is behind a lock rather than captured by value so the same
+        // page can serve a different site for the next case without being destroyed.
+        let root = Arc::clone(&self.root);
+        let loads = Arc::clone(&self.loads);
+        let webview = WebViewBuilder::new()
+            .with_custom_protocol(PROTOCOL.to_owned(), move |_id, request| {
+                let root = root.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                protocol::handle(root.as_path(), request)
+            })
+            .with_url(url)
+            .with_on_page_load_handler(move |event, _url| {
+                // Only the finished event is reported: an evaluation issued after `Committed` can
+                // still be queued, but one issued after `Finished` always reports its result.
+                if let PageLoadEvent::Finished = event {
+                    let waiting: Vec<Sender<()>> = loads
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain(..)
+                        .collect();
+                    for sender in waiting {
+                        let _ = sender.send(());
+                    }
+                }
+            })
+            .build(&window)
+            .map_err(|error| format!("the WebView could not be created: {error}"))?;
+
+        self.page = Some(Page {
+            webview,
+            _window: window,
+        });
+        Ok(())
+    }
+}
+
+/// A case's handle on the preview window: every script it runs goes through the host thread.
+struct Harness {
+    /// The host the commands travel over.
+    owner: &'static Host,
+    /// Held for the case's whole run, so two cases can never interleave on the one window.
+    _exclusive: MutexGuard<'static, ()>,
+}
+
+impl Harness {
+    /// Opens a window serving `site` on `mkslides://localhost/` and waits for the entry page.
+    fn open(site: &Path) -> Harness {
+        let owner = host();
+        let exclusive = owner
+            .exclusive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        owner.send(HostCommand::Open {
+            root: site.to_path_buf(),
+            loaded: loaded_tx,
+            reply,
+        });
+        match answer.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(detail)) => {
+                panic!("error: no WebView runtime: {detail}\nhint: {WEBVIEW_GUIDANCE}")
+            }
+            Err(error) => panic!("the preview page never opened: {error}"),
+        }
+        match loaded_rx.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(()) => Harness {
+                owner,
+                _exclusive: exclusive,
+            },
+            Err(error) => panic!("{ENTRY_URL} never finished loading: {error}"),
+        }
+    }
+
+    /// Navigates the open page and waits until the new document has loaded.
+    fn load(&self, url: &str) {
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        self.owner.send(HostCommand::Load {
+            url: url.to_owned(),
+            loaded: loaded_tx,
+            reply,
+        });
+        match answer.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(detail)) => panic!("{detail}"),
+            Err(error) => panic!("loading {url} was never acknowledged: {error}"),
+        }
+        match loaded_rx.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(()) => {}
+            Err(error) => panic!("{url} never finished loading: {error}"),
+        }
+    }
+
+    /// Evaluates `script` and returns wry's JSON encoding of its result.
+    fn json(&self, script: &str) -> String {
+        let (reply, answer) = mpsc::channel();
+        self.owner.send(HostCommand::Eval {
+            script: script.to_owned(),
+            reply,
+        });
+        match answer.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(Ok(value)) => value,
+            Ok(Err(detail)) => panic!("{detail}"),
+            Err(error) => panic!("`{script}` was never answered: {error}"),
+        }
+    }
+
+    /// Evaluates `script` and returns the text it produced.
+    ///
+    /// wry serialises every result as JSON, so a string arrives quoted while a number or `true` does
+    /// not; both spellings come back as the text the page produced.
+    fn text(&self, script: &str) -> String {
+        let raw = self.json(script);
+        let decoded = serde_json::from_str::<String>(&raw);
+        decoded.unwrap_or(raw)
+    }
+
+    /// Evaluates `script` for its effect, without waiting for a result.
+    fn run(&self, script: &str) {
+        self.owner.send(HostCommand::Run {
+            script: script.to_owned(),
+        });
+    }
+
+    /// Reloads the page and waits until the reloaded document has loaded.
+    fn reload(&self) {
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let (reply, answer) = mpsc::channel();
+        self.owner.send(HostCommand::Reload {
+            loaded: loaded_tx,
+            reply,
+        });
+        match answer.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(detail)) => panic!("{detail}"),
+            Err(error) => panic!("{RELOAD_SCRIPT} was never acknowledged: {error}"),
+        }
+        match loaded_rx.recv_timeout(ANSWER_TIMEOUT) {
+            Ok(()) => {}
+            Err(error) => panic!("the reloaded page never finished loading: {error}"),
+        }
+    }
+
+    /// Waits until the open page has a ready reveal.js instance.
+    fn ready(&self) {
+        self.wait_until(
+            "Reveal.isReady()",
+            "typeof Reveal !== 'undefined' && Reveal.isReady()",
+            READY_TIMEOUT,
+            |value| value == "true",
+        );
+    }
+
+    /// Polls `script` every [`POLL_INTERVAL`] until `accept` takes its value.
+    ///
+    /// A deadline is mandatory: a smoke test that waits forever is worse than one that fails, and the
+    /// failure has to name the script that never satisfied the case.
+    fn wait_until(
+        &self,
+        what: &str,
+        script: &str,
+        timeout: Duration,
+        accept: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let value = self.text(script);
+            if accept(&value) {
+                return value;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "{what} was still {value:?} after {timeout:?}: `{script}` never satisfied it"
+                );
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+/// A temporary directory for one case's site, named in the failure it cannot happen.
+fn workspace() -> TempDir {
+    TempDir::new().unwrap_or_else(|error| panic!("a temporary directory for the site: {error}"))
+}
+
+/// The in-repo proof that a built site renders: a real window, real reveal.js, real slides.
+///
+/// `tests/e2e_reference.rs` proves the site's *structure* without a display; this is the case that
+/// proves the page, its embedded payload and the Markdown inside `<textarea data-template>` actually
+/// produce a reveal.js deck in a browser engine (`SC-1`'s second half, `AAP` 0.12.4).
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc1_reveal_initialises() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    build(&input, &site, true).unwrap_or_else(|error| {
+        panic!("the reference site must build before it is previewed: {error}")
+    });
+
+    let page = Harness::open(&site);
+    // The window opens on the index page, which is a plain list; reveal.js runs on a deck page, so
+    // the case enters one the way a reader would (`AAP` 0.9.4).
+    page.load(ENTRY_DECK);
+    page.ready();
+
+    assert_eq!(
+        page.text("document.title"),
+        DECK_TITLE,
+        "the deck page must carry its own title from the Markdown"
+    );
+    let total = page.text("Reveal.getTotalSlides()");
+    let total: u64 = total
+        .parse()
+        .unwrap_or_else(|error| panic!("Reveal.getTotalSlides() returned {total:?}: {error}"));
+    assert!(
+        total > 0,
+        "reveal.js must find the deck's slides in the embedded Markdown, but it reports {total}"
+    );
+}
+
+/// `SC-3`: the window opens on the index, follows a link into a deck, navigates, and the process
+/// behind it opens no listening socket.
+///
+/// The scripted half is Mechanism B; the socket half is Mechanism A, because only the child process
+/// has a pid that the host's listening-socket table can be searched for (`AAP` 0.12.4).
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc3_window_opens_index_and_navigates() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    build(&input, &site, true).unwrap_or_else(|error| {
+        panic!("the reference site must build before it is previewed: {error}")
+    });
+
+    let page = Harness::open(&site);
+    // The window opened on the index page: the fixture's `index.title`, and one link per deck.
+    page.wait_until("the index page", "document.title", READY_TIMEOUT, |value| {
+        value == INDEX_TITLE
+    });
+    assert_eq!(
+        page.text("document.querySelectorAll('ul a').length"),
+        "3",
+        "the index lists the fixture's three decks in discovery order"
+    );
+    assert_eq!(
+        page.text("document.querySelector('ul a').getAttribute('href')"),
+        "a.html",
+        "the first link is the first deck, relative to the site root"
+    );
+
+    // SC-3's other half: no listening socket, from a process of its own.
+    #[cfg(target_os = "linux")]
+    assert_serve_opens_no_listening_socket(fixture.path());
+
+    // Following that link is what opens a deck: a real navigation through the `mkslides` scheme.
+    page.run("document.querySelector('ul a').click()");
+    page.wait_until(
+        "the deck page the index links",
+        "document.title",
+        READY_TIMEOUT,
+        |value| value == DECK_TITLE,
+    );
+    page.ready();
+
+    // `a.md`'s first horizontal slide has a vertical child, so park on the last of them: `Reveal.next()`
+    // then crosses horizontally and `h` — not only `v` — changes, which is what this case asserts.
+    page.run("Reveal.slide(0, 1)");
+    page.wait_until(
+        "the first vertical slide",
+        INDICES,
+        READY_TIMEOUT,
+        |value| value == "0:1",
+    );
+    page.run("Reveal.next()");
+    let moved = page.wait_until(
+        "Reveal.next() to move the deck",
+        INDICES,
+        READY_TIMEOUT,
+        |value| value != "0:1",
+    );
+    assert_eq!(
+        moved, "1:0",
+        "Reveal.next() must advance exactly one horizontal slide"
+    );
+}
+
+/// `SC-3`'s teardown: `serve` exits `0` when its window closes and removes its temporary site dir.
+///
+/// Mechanism A only. The teardown cannot rely on a destructor — `tao`'s `run` never returns, so the
+/// process leaves from inside the event loop (`AAP` 0.9.1) — which means a process that closes its
+/// own window through `MKSLIDES_CLOSE_AFTER_MS` is the only way to observe it at all.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc3_window_close_exits_zero_and_removes_temp_dir() {
+    let _serialised = temp_dir_guard();
+    let fixture = fixture_copy();
+    let before = serve_temp_dirs();
+
+    let started = Instant::now();
+    let mut child = spawn_serve(fixture.path(), CLOSE_AFTER_MS);
+    let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
+    let elapsed = started.elapsed();
+
+    assert!(
+        status.success(),
+        "`serve` must exit 0 when its window closes (FR-2), got {status}; stderr: {stderr}"
+    );
+    // The window cannot have been closed before the hook fired, so a run shorter than the delay
+    // left through some other path and proves nothing about the teardown.
+    assert!(
+        elapsed >= Duration::from_millis(CLOSE_AFTER_MS),
+        "`serve` returned after {elapsed:?}, before the window could have closed; stderr: {stderr}"
+    );
+
+    let after = serve_temp_dirs();
+    let leaked: Vec<&String> = after.difference(&before).collect();
+    assert!(
+        leaked.is_empty(),
+        "the temporary site dir must be removed before the process exits (FR-2), but {leaked:?} \
+         survived a run that exited 0"
+    );
+}
+
+/// `SC-4`: an edit reaches the visible slide within 2 s at p95 and the reload keeps the slide.
+///
+/// The edit, the rebuild and the reload are reproduced here exactly as `preview::window` performs
+/// them (`AAP` 0.9.3): `build_site` into the same site dir, then `window.__mkslidesClear()`, then
+/// `location.reload()`. The worker's single-in-flight scheduling is `preview::window`'s own code and
+/// is observed through Mechanism A in [`sc3_window_close_exits_zero_and_removes_temp_dir`].
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_reload_latency_p95_and_hash_preserved() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    build(&input, &site, true).unwrap_or_else(|error| {
+        panic!("the reference site must build before it is previewed: {error}")
+    });
+
+    let page = Harness::open(&site);
+    page.load(ENTRY_DECK);
+    page.ready();
+
+    // Park on the fourth slide. The reload has to come back to it, which is what the `history: true`
+    // default and the URL hash are for (`FR-12`, DR-21).
+    page.run(&format!("Reveal.slide({RELOAD_SLIDE}, 0)"));
+    let parked = format!("{RELOAD_SLIDE}:0");
+    page.wait_until("the parked slide", INDICES, READY_TIMEOUT, |value| {
+        value == parked
+    });
+
+    let mut samples: Vec<Duration> = Vec::with_capacity(EDITS);
+    for edit in 0..EDITS {
+        // Every edit carries a text no earlier page holds, so "the new text is visible" cannot be
+        // satisfied by the page the reload replaced.
+        let sentinel = format!("mkslides-smoke-edit-{edit}");
+        write(&input.join("a.md"), &deck(&sentinel));
+        let written = Instant::now();
+
+        build(&input, &site, true)
+            .unwrap_or_else(|error| panic!("edit {edit} must build: {error}"));
+        page.run("window.__mkslidesClear()");
+        page.reload();
+        page.wait_until(
+            &format!("edit {edit} to reach the visible slide"),
+            CURRENT_SLIDE_TEXT,
+            RELOAD_TIMEOUT,
+            |value| value.contains(&sentinel),
+        );
+        samples.push(written.elapsed());
+
+        page.wait_until(
+            &format!("edit {edit} to keep slide {RELOAD_SLIDE}"),
+            INDICES,
+            RELOAD_TIMEOUT,
+            |value| value == parked,
+        );
+    }
+
+    samples.sort();
+    // Nearest rank: 95% of 20 samples is the 19th smallest, so one slow outlier cannot pass the case
+    // and one fast one cannot hide a systematic regression.
+    let rank = (EDITS * 95).div_ceil(100);
+    let p95 = samples[rank - 1];
+    assert!(
+        p95 <= RELOAD_BUDGET,
+        "the p95 reload latency must stay within {RELOAD_BUDGET:?} (SC-4), but the {rank}th of {} \
+         samples took {p95:?}; all samples, sorted: {samples:?}",
+        samples.len()
+    );
+}
+
+/// `SC-4`: invalid front matter shows the in-window overlay, and the fix clears it.
+///
+/// A failed rebuild keeps the last good page on screen (`AAP` 0.9.1's plan-then-commit split), prints
+/// the diagnostic on `stderr` and paints it into the overlay through `window.__mkslidesError`, which
+/// is the call this case reproduces with the same `serde_json` encoding `preview::window` uses.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_overlay_on_invalid_front_matter_then_clears() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    build(&input, &site, true).unwrap_or_else(|error| {
+        panic!("the reference site must build before it is previewed: {error}")
+    });
+
+    let page = Harness::open(&site);
+    page.load(ENTRY_DECK);
+    page.ready();
+    assert_eq!(
+        page.text(OVERLAY_EXPRESSION),
+        "false",
+        "a page built from a good deck carries no overlay"
+    );
+
+    // Front matter that does not parse. `build_site` refuses it as D-4 before it touches the site
+    // dir, so the page on screen stays the last good one.
+    write(
+        &input.join("a.md"),
+        "---\ntheme: [unclosed\n---\n\n# Reference Deck A\n\nA deck whose front matter cannot parse.\n",
+    );
+    let failure = build(&input, &site, true)
+        .expect_err("invalid front matter must fail the rebuild rather than replace the site");
+    assert!(
+        matches!(failure, MkslidesError::InvalidFrontMatterYaml { .. }),
+        "the rebuild must report D-4, got {failure}"
+    );
+    // `preview::window` prints the diagnostic on stderr and then paints it into the page, so the
+    // terminal and the overlay always show the user the same sentence.
+    eprintln!("error: {failure}");
+    page.run(&overlay_script(&failure.to_string()));
+
+    page.wait_until(
+        "the in-window overlay",
+        OVERLAY_EXPRESSION,
+        READY_TIMEOUT,
+        |value| value == "true",
+    );
+    let shown = page.text("document.getElementById('__mkslides-error').textContent");
+    assert!(
+        shown.contains("invalid YAML"),
+        "the overlay must carry the diagnostic the terminal got, but it shows {shown:?}"
+    );
+    assert!(
+        shown.contains("a.md"),
+        "the overlay must name the deck that failed, but it shows {shown:?}"
+    );
+
+    // The fix clears both: the rebuild succeeds, so the window clears the overlay and reloads onto
+    // the corrected deck.
+    write(&input.join("a.md"), &deck("mkslides-smoke-recovered"));
+    build(&input, &site, true).unwrap_or_else(|error| panic!("the fixed deck must build: {error}"));
+    page.run("window.__mkslidesClear()");
+    page.reload();
+    page.wait_until(
+        "the cleared overlay",
+        OVERLAY_EXPRESSION,
+        RELOAD_TIMEOUT,
+        |value| value == "false",
+    );
+    page.ready();
+}
+
+/// `SC-4`: with `--no-reload` the site carries no live client, so nothing can reload or report.
+///
+/// `--no-reload` starts no watcher and builds with `live` unset (`AAP` 0.4.1), and the observable
+/// consequences are exactly what this case checks: no `__mkslides/live.js` in the site, no
+/// `window.__mkslidesError` in the page, and an edited source that leaves the visible slide alone.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_no_reload_skips_watcher() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+
+    build(&input, &site, false).unwrap_or_else(|error| {
+        panic!("the reference site must build without the live client: {error}")
+    });
+    let live_client = site.join("__mkslides").join("live.js");
+    assert!(
+        !live_client.exists(),
+        "--no-reload must not emit the live client, but {} exists",
+        live_client.display()
+    );
+
+    let page = Harness::open(&site);
+    page.load(ENTRY_DECK);
+    page.ready();
+    assert_eq!(
+        page.text("typeof window.__mkslidesError"),
+        "undefined",
+        "without the live client a failed rebuild has nowhere to report to"
+    );
+    assert_eq!(
+        page.text("typeof window.__mkslidesClear"),
+        "undefined",
+        "without the live client nothing clears an overlay"
+    );
+
+    let before = page.text(CURRENT_SLIDE_TEXT);
+    assert!(
+        !before.is_empty() && before != "pending",
+        "the page must show a slide before the edit, got {before:?}"
+    );
+
+    write(&input.join("a.md"), &deck("mkslides-smoke-no-reload"));
+    thread::sleep(NO_RELOAD_SETTLE);
+
+    let after = page.text(CURRENT_SLIDE_TEXT);
+    assert_eq!(
+        before, after,
+        "with --no-reload nothing watches the sources and nothing reloads the page"
+    );
+    assert!(
+        !live_client.exists(),
+        "--no-reload must still not emit the live client after an edit"
+    );
+}
