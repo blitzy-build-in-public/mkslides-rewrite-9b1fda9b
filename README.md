@@ -1,5 +1,221 @@
-# mkslides-rewrite-9b1fda9b
-Created by Blitzy
+# mkslides
+
+`mkslides` renders Markdown decks to a static reveal.js site and previews them in a native window. It is a
+single Rust binary that rewrites the user-facing contract of the Python
+[`mkslides`](https://github.com/MartenBE/mkslides) static site generator — the same two commands, a YAML
+config file, per-deck front matter and a static output tree — with the HTTP preview server replaced by a
+Webview window. Where its behaviour differs from the Python tool, the difference is recorded in
+[`COMPATIBILITY.md`](COMPATIBILITY.md).
+
+`build` turns a directory of decks, or a single Markdown file, into a site: one HTML page per deck, an index
+page that lists them, and the reveal.js runtime beside them. `serve` builds the same site into a temporary
+directory and shows it in a native window that reloads when a source file changes. reveal.js renders the
+Markdown in the browser rather than the generator, so a deck page carries its Markdown as text, and neither
+command needs network access at run time.
+
+## Build and install
+
+The first version ships as a release binary built from this repository: there is no installer and no
+package-manager distribution.
+
+```bash
+cargo build --release
+```
+
+The binary is `target/release/mkslides`. The crate is Rust edition 2021 with `rust-version = "1.85"` on the
+stable toolchain: no nightly features, no `build.rs`, no build dependency. The reveal.js 5.2.1 and KaTeX
+0.16.47 payloads are committed under `vendor/` and embedded into the binary at compile time, so the build
+fetches nothing beyond the crates pinned in the committed `Cargo.lock`.
+
+From a directory that holds your decks and your `mkslides.yml`, both commands run without arguments:
+
+```bash
+cargo build --release
+./target/release/mkslides build    # writes the site to ./site
+./target/release/mkslides serve    # shows the same content in a window
+```
+
+## Commands
+
+Both commands take `[PATH]`: a directory of Markdown decks, or a single `.md` file. It defaults to the current
+working directory, which is also where the default config file is looked for. The two global options are
+`-h/--help` and `-V/--version`; both print to stdout and exit 0, and `--version` prints one line,
+`mkslides <crate version>`.
+
+### mkslides build
+
+```text
+mkslides build [PATH] [-f/--config-file <FILE>] [-d/--site-dir <DIR>] [-s/--strict]
+```
+
+| Argument or option | Default | Effect |
+|--------------------|---------|--------|
+| `[PATH]` | the current working directory | The deck source: a directory walked recursively, or a single `.md` file. A path that does not exist is an error. |
+| `-f, --config-file <FILE>` | `mkslides.yml` in the current working directory, used only when that file exists | The YAML config file to load. A `-f` file that does not exist is an error; an absent default is not. |
+| `-d, --site-dir <DIR>` | `site` | The output root: created if absent, emptied if present. A `PATH` that is the site dir or lies inside it is refused, because the site dir is emptied. |
+| `-s, --strict` | off | The first warning ends the run as an error, reported with the `error: ` prefix and exiting 1. |
+
+### mkslides serve
+
+```text
+mkslides serve [PATH] [-f/--config-file <FILE>] [-s/--strict] [--no-reload]
+```
+
+| Argument or option | Default | Effect |
+|--------------------|---------|--------|
+| `[PATH]` | the current working directory | As for `build`. |
+| `-f, --config-file <FILE>` | as for `build` | As for `build`. |
+| `-s, --strict` | off | As for `build`, applied to the first build and to every rebuild. |
+| `--no-reload` | off | Build without the live client and watch nothing: no reload script and no error overlay. The window still opens and the process still exits 0 when you close it. |
+
+`serve` builds once into a temporary directory, opens a native window on `mkslides://localhost/`, keeps running
+until you close that window, then deletes the temporary directory and exits 0. It starts no HTTP server and
+opens no listening socket. While it runs, editing a deck, the config file, a referenced local asset or a custom
+template rebuilds the site after a 200 ms debounce and reloads the window in place, keeping the slide you were
+on. A rebuild that fails leaves the last good site being served: the error goes to the terminal and to an
+overlay in the window, and the next successful rebuild clears both.
+
+### Exit codes and streams
+
+| Exit code | When | Output |
+|-----------|------|--------|
+| `0` | The command succeeded, or `--help` or `--version` was printed. | stdout empty; any warnings on stderr. |
+| `1` | A user or config error: missing path, missing `-f` config file, invalid YAML, unknown plugin, template error, unwritable site dir, no Webview runtime. | an `error: …` line on stderr. |
+| `2` | An argument error from the parser: unknown sub-command, unknown option, missing option value, unexpected extra positional. | the parser's message and a usage line on stderr. |
+
+stdout is deliberately empty on a successful run, so the tool composes in scripts. Every diagnostic goes to
+stderr, one line each, prefixed `warning: ` or `error: `, and names the file, path, template or plugin you have
+to change.
+
+### Not provided
+
+Neither command serves over HTTP: `serve` has no `-a/--dev-addr`, no `-o/--open` and no
+`--debounce-interval`, and the process opens no listening socket. Neither command has `-v/--verbose`. The
+hot-reload debounce is fixed at 200 ms.
+
+## Configuration
+
+The config file is YAML in UTF-8. It is read from `-f/--config-file`, otherwise from `mkslides.yml` in the
+current working directory when that file exists; when neither applies, the built-in defaults are used and
+nothing is reported. Every key is optional.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `index.title` | string | `Slides` | The `<title>` of `index.html`. |
+| `index.template` | path or null | `null` | A custom index template; the embedded template is used when absent. |
+| `slides.template` | path or null | `null` | A custom deck template; the embedded template is used when absent. |
+| `slides.theme` | string | `black` | reveal.js theme name: a stylesheet under `revealjs/dist/theme/`, without `.css`. |
+| `slides.highlight_theme` | string | `monokai` | highlight.js theme name: a stylesheet under `revealjs/plugin/highlight/`, without `.css`. |
+| `slides.favicon` | path or null | `null` | Copied to the site root and linked from every page. |
+| `slides.separator` | regex string | `^\r?\n---\r?\n$` | Horizontal slide separator, passed to reveal.js as `data-separator`. |
+| `slides.separator_vertical` | regex string | `^\r?\n--\r?\n$` | Vertical slide separator, passed as `data-separator-vertical`. |
+| `slides.separator_notes` | regex string | `^Notes?:` | Speaker-notes separator, passed as `data-separator-notes`. |
+| `revealjs` | map | `{history: true}` | Options handed to `Reveal.initialize`. Maps merge key by key; any other value replaces what it meets. |
+| `plugins` | list of strings | `[markdown, highlight, notes]` | The reveal.js plugins to load, from the allowlist `markdown`, `highlight`, `notes`, `search`, `zoom`, `math`. Any other name is an error that names the allowed set. |
+
+The bundled reveal.js themes are `beige`, `black`, `black-contrast`, `blood`, `dracula`, `league`, `moon`,
+`night`, `serif`, `simple`, `sky`, `solarized`, `white`, `white-contrast` and
+`white_contrast_compact_verbatim_headers`; the bundled highlight themes are `monokai` and `zenburn`. A theme
+name outside those sets is a warning that lists the bundled names.
+
+Three rules apply to the file as a whole:
+
+- A key the tool does not know is a warning naming the key and the config file; under `--strict` it is an error
+  and the run stops there. The check covers the top level and the inside of `index` and `slides`.
+- A relative `index.template`, `slides.template` or `slides.favicon` resolves against the directory of the
+  config file, not the current working directory.
+- A custom template replaces the embedded one completely; the two are never mixed.
+
+A complete `mkslides.yml`:
+
+```yaml
+index:
+  title: Lecture slides
+
+slides:
+  theme: dracula
+  highlight_theme: zenburn
+  separator_vertical: '^\r?\n--\r?\n$'
+
+revealjs:
+  history: true
+  slideNumber: c/t
+
+plugins:
+  - markdown
+  - highlight
+  - notes
+  - math
+```
+
+## Front matter
+
+A deck may open with a YAML block delimited by a first line `---` and the next line `---`. The block is
+removed from the Markdown before it is embedded in the page, a leading UTF-8 byte order mark is ignored, and a
+deck without front matter is valid.
+
+| Field | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `title` | string | none | The deck's title, used by the index page and the page `<title>`. Falls back to the text of the first line starting with `# `, then to the file name without its extension. |
+| `theme` | string | inherits `slides.theme` | The reveal.js theme for this deck. |
+| `highlight_theme` | string | inherits `slides.highlight_theme` | The highlight.js theme for this deck. |
+| `revealjs` | map | inherits `revealjs` | Merged into the config's map for this deck, key by key. |
+| `separator` | regex string | inherits `slides.separator` | The horizontal slide separator for this deck. |
+| `separator_vertical` | regex string | inherits `slides.separator_vertical` | The vertical slide separator for this deck. |
+| `separator_notes` | regex string | inherits `slides.separator_notes` | The speaker-notes separator for this deck. |
+
+Precedence is deck front matter, then the config file, then the built-in default, and `revealjs` maps merge key
+by key across the three layers with the deepest value winning. A key that belongs to the site rather than to a
+deck — `index.title`, the two templates, `slides.favicon` and `plugins` — has no front matter counterpart.
+
+A deck that overrides two of them:
+
+```markdown
+---
+title: Week 3 — Monte Carlo methods
+theme: moon
+---
+
+# Week 3 — Monte Carlo methods
+
+The first slide.
+```
+
+## Output layout
+
+For a directory `PATH`, every `*.md` file beneath it is a deck, discovered recursively and sorted by its
+relative path in byte order; the extension is compared case-insensitively, hidden entries and the site dir are
+skipped, and symlinked directories are not descended into. For a file `PATH`, that file is the only deck.
+`a/b/deck.md` becomes `a/b/deck.html`, and a deck at the root of a file `PATH` becomes `<name>.html`.
+
+```text
+<site>/
+├── index.html                  one page listing every deck, always written
+├── a.html                      a.md
+├── b.html                      b.md
+├── sub/c.html                  sub/c.md
+├── img/pic.png                 a local asset a deck references
+├── revealjs/                   the vendor/revealjs tree, mirrored
+│   ├── dist/reveal.js
+│   ├── dist/reveal.css
+│   ├── dist/reset.css
+│   ├── dist/theme/<theme>.css
+│   ├── dist/theme/fonts/…
+│   ├── plugin/highlight/<highlight_theme>.css
+│   └── katex/                  the vendor/katex tree
+└── __mkslides/live.js          serve without --no-reload only
+```
+
+`index.html` lists the decks in discovery order, each linked by a path relative to the site root and titled by
+its deck title. It is written even when no deck was found.
+
+Every local asset a deck references is copied to the same path relative to `PATH`: a relative path in a
+Markdown image or link, an HTML `src` or `href`, or a `data-background-*` attribute. Absolute URLs are left
+untouched. A referenced asset that does not exist is a warning naming the deck and the asset; one that resolves
+outside `PATH` is a warning and is not copied, because its destination would fall outside the site directory.
+
+Every link a generated page carries is relative to the page itself, so a built site works from `file://`, from
+the preview window and from any static host, with no configuration.
 
 ## Offline payload and network behaviour
 
@@ -28,3 +244,79 @@ release. A deck using one of those eight themes therefore asks the reader's brow
 Fonts; with no network the page still renders and text falls back to the font stack the theme itself
 declares. The other seven bundled themes make no external request, and no other file in a built site
 requests a network location when the shipped plugins are used as configured.
+
+## Platform requirements
+
+| Platform | Version floor | Runtime `serve` needs | Packages to build |
+|----------|---------------|-----------------------|-------------------|
+| Linux | Ubuntu 22.04 or newer, or any distribution with WebKitGTK 4.1 | `libwebkit2gtk-4.1` and `libgtk-3`; the window is built through `build_gtk`, so Wayland and X11 both work | `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `pkg-config` |
+| macOS | 11 or newer | The system WKWebView; nothing to install | Xcode command line tools |
+| Windows | 10 or newer | Microsoft Edge WebView2 Evergreen Runtime, preinstalled on Windows 11 | MSVC toolchain |
+
+Only `serve` needs a Webview runtime; `build` needs nothing beyond the binary on all three platforms. When the
+preview cannot start, the run prints `error: no WebView runtime: <detail>` followed by a guidance line naming
+what to install, and exits 1.
+
+On Linux the binary links `libwebkit2gtk-4.1` and `libgtk-3` dynamically, so a machine with neither aborts in
+the dynamic loader before `main` runs and cannot print that guidance line. Install `libwebkit2gtk-4.1-0` and
+`libgtk-3-0` on Debian or Ubuntu, or `webkit2gtk4.1` and `gtk3` on Fedora, in that case.
+
+## Behaviour worth knowing
+
+- **No decks is not a failure.** With no `*.md` found under `PATH`, `index.html` is still written, carrying the
+  message `No slideshows found. Add a Markdown file to the source directory and rebuild.`, and a warning names
+  the path. The run exits 0, or 1 under `--strict`.
+- **An absent default config file is silent.** A `mkslides.yml` missing from the current working directory
+  means the built-in defaults, with no diagnostic. Only a `-f` file that does not exist is an error.
+- **A `PATH` inside the site dir is refused.** A path that is the site dir or lies within it exits 1 before the
+  build, because the build empties that directory.
+- **`--strict` escalates every warning but one.** The first warning ends the run as an error with its text
+  unchanged. The exception is the file watcher: if it cannot start, `serve` warns
+  `file watching unavailable: …; continuing without hot reload` and opens the window anyway, even under
+  `--strict`, because a preview without hot reload is still useful and one that refuses to open is not.
+
+## Tests and development commands
+
+The default suite is the unit tests plus every integration test that needs no display:
+
+```bash
+cargo test --all
+```
+
+The four gates CI runs, in this order:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+cargo test --all
+```
+
+Three suites are marked `#[ignore]` because they need a display, a reference implementation or a wall clock.
+These are the commands CI runs on Linux:
+
+```bash
+xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1
+PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity -- --ignored
+xvfb-run -a cargo test --test perf -- --ignored
+```
+
+Elsewhere, drop the `xvfb-run -a` prefix; CI runs these three on Linux only. `tests/parity.rs` compares this
+build with an upstream Python build of the same input, so it needs CPython 3.13 or newer — which upstream
+2.0.24 declares — installs that release into `target/parity/venv` through
+`tests/parity/generate_upstream.sh`, and fails rather than skipping when Python is missing or too old. The
+window suite runs single-threaded because each of its tests opens a real window and edits the same reference
+fixture.
+
+## Compatibility
+
+The Python tool is the reference for everything this document does not state differently.
+[`COMPATIBILITY.md`](COMPATIBILITY.md) is the deviation register: one entry per difference from upstream
+`mkslides` 2.0.24 in a key name, a default, an option or the shape of the output, each with the chosen
+behaviour and its justification. Where this contract and upstream disagree, this contract is authoritative and
+every such difference belongs in that file; a difference that is not listed there is a defect, not a design
+choice.
+
+`tests/parity.rs` makes the comparison executable: it builds the same fixture with both tools and compares the
+set of deck page paths, the Markdown embedded in each page and the theme names each page links, so an
+accidental divergence fails the suite.
