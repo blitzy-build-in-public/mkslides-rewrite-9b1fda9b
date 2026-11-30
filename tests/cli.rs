@@ -504,82 +504,84 @@ fn build_no_markdown_strict_exits_1() {
 /// `D-3`: a config file that does not parse, and one whose key carries the wrong type.
 ///
 /// The line number is the parser's own and is pinned rather than ranged, because the whole point of
-/// the row is that a reader can open the file at that line.
+/// the row is that a reader can open the file at that line. The third case is the one a coerced
+/// scalar used to escape: `AAP` 0.4.4 declares `slides.theme` a `string`, so a number is the wrong
+/// type and the row names the key as well as the line.
 #[test]
 fn build_invalid_config_yaml_reports_file_and_line() {
     let workspace = fixture_copy();
     let config = workspace.path().join("mkslides.yml");
 
-    write(
-        &config,
-        r#"index:
-  title: Reference
-slides: [unclosed
-"#,
-    );
-    in_workspace(workspace.path())
-        .args(["build", ".", "-d", "site"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
+    let cases = [
+        (
+            "index:\n  title: Reference\nslides: [unclosed\n",
             "error: invalid YAML in mkslides.yml at line 4: ",
-        ));
-
-    write(
-        &config,
-        r#"index: []
-"#,
-    );
-    in_workspace(workspace.path())
-        .args(["build", ".", "-d", "site"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
+        ),
+        (
+            "index: []\n",
             "error: invalid YAML in mkslides.yml at line 1: ",
-        ));
+        ),
+        (
+            "slides:\n  theme: 5\n",
+            "error: invalid YAML in mkslides.yml at line 2: slides.theme: invalid type: integer \
+             `5`, expected a string",
+        ),
+    ];
+    for (yaml, expected) in cases {
+        write(&config, yaml);
+        in_workspace(workspace.path())
+            .args(["build", ".", "-d", "site"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(expected));
+    }
 }
 
 /// `D-4`: a deck whose front matter is invalid, reported at the line's position **in the deck**.
 ///
 /// The offending line is the fourth line of the file and the third line of the YAML block, so the
 /// assertion on `4` is what holds `D-4` to an absolute line number (`AAP` 0.4.7) instead of one
-/// relative to the block a reader would have to count out.
+/// relative to the block a reader would have to count out. The second case is a field of the wrong
+/// type — `theme` is a `string` in `AAP` 0.4.4 — and pins the same absolute line for it.
 #[test]
 fn build_invalid_front_matter_reports_deck_and_line() {
     let workspace = fixture_copy();
     let deck = workspace.path().join("bad.md");
-    write(
-        &deck,
-        r#"---
-theme: dracula
-title: Bad
-revealjs: [unclosed
----
 
-# Bad
-"#,
-    );
-
-    in_workspace(workspace.path())
-        .arg("build")
-        .arg(workspace.path())
-        .args(["-d", "site"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(format!(
-            "error: invalid YAML in {} at line 4: ",
-            shown(&deck)
-        )));
+    let cases = [
+        (
+            "---\ntheme: dracula\ntitle: Bad\nrevealjs: [unclosed\n---\n\n# Bad\n",
+            format!("error: invalid YAML in {} at line 4: ", shown(&deck)),
+        ),
+        (
+            "---\ntheme: 5\n---\n\n# Bad\n",
+            format!(
+                "error: invalid YAML in {} at line 2: theme: invalid type: integer `5`, expected \
+                 a string or null",
+                shown(&deck)
+            ),
+        ),
+    ];
+    for (text, expected) in cases {
+        write(&deck, text);
+        in_workspace(workspace.path())
+            .arg("build")
+            .arg(workspace.path())
+            .args(["-d", "site"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(expected));
+    }
 }
 
 /// `D-5`: an unknown config key warns at every level the contract checks, and fails under `--strict`.
 ///
-/// The three cases are the top level, `index` and `slides`, which are the three sets `AAP` 0.4.4
-/// defines; the fourth run shows `--strict` turning the same sentence into the run's failure with
-/// its text untouched (`0.4.8`).
+/// The first three cases are the top level, `index` and `slides`, which are the three sets `AAP`
+/// 0.4.4 defines; the next three are keys the document does not spell as strings, which the walk
+/// names by their own spelling because the typed parse ignores them silently. The `--strict` runs
+/// show the same sentences becoming the run's failure with their text untouched (`0.4.8`, DR-17).
 #[test]
 fn build_unknown_config_key_warns() {
     let cases = [
@@ -595,6 +597,18 @@ fn build_unknown_config_key_warns() {
             "index:\n  title: Reference\nslides:\n  bogus: 1\n",
             "warning: unknown config key 'slides.bogus' in mkslides.yml",
         ),
+        (
+            "index:\n  title: Reference\n1: x\n",
+            "warning: unknown config key '1' in mkslides.yml",
+        ),
+        (
+            "index:\n  title: Reference\n  1: x\n",
+            "warning: unknown config key 'index.1' in mkslides.yml",
+        ),
+        (
+            "index:\n  title: Reference\nslides:\n  true: y\n",
+            "warning: unknown config key 'slides.true' in mkslides.yml",
+        ),
     ];
     for (yaml, expected) in cases {
         let workspace = fixture_copy();
@@ -607,74 +621,93 @@ fn build_unknown_config_key_warns() {
             .stderr(predicate::str::contains(expected));
     }
 
-    let workspace = fixture_copy();
-    write(
-        &workspace.path().join("mkslides.yml"),
-        "index:\n  title: Reference\nbogus: 1\n",
-    );
-    in_workspace(workspace.path())
-        .args(["build", ".", "-d", "site", "--strict"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
+    for (yaml, expected) in [
+        (
+            "index:\n  title: Reference\nbogus: 1\n",
             "error: unknown config key 'bogus' in mkslides.yml",
-        ));
+        ),
+        (
+            "index:\n  title: Reference\n1: x\n",
+            "error: unknown config key '1' in mkslides.yml",
+        ),
+    ] {
+        let workspace = fixture_copy();
+        write(&workspace.path().join("mkslides.yml"), yaml);
+        in_workspace(workspace.path())
+            .args(["build", ".", "-d", "site", "--strict"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(expected));
+    }
 }
 
 /// `D-6`: an unknown front matter key warns and the deck is still built.
+///
+/// The second case is a key the block does not spell as a string: the typed parse takes it as an
+/// unknown field without a word, so the block walk is the only place the row can name it, and it
+/// names it by its own spelling (`AAP` 0.4.7, DR-17).
 #[test]
 fn build_unknown_front_matter_key_warns() {
     let workspace = fixture_copy();
     let deck = workspace.path().join("b.md");
-    write(
-        &deck,
-        r#"---
-theme: dracula
-nonsense: 1
----
 
-# Deck B
-"#,
-    );
-    in_workspace(workspace.path())
-        .arg("build")
-        .arg(workspace.path())
-        .args(["-d", "site"])
-        .assert()
-        .code(0)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(format!(
-            "warning: unknown front matter key 'nonsense' in {}",
-            shown(&deck)
-        )));
+    let cases = [
+        ("theme: dracula\nnonsense: 1\n", "nonsense"),
+        ("1: x\n", "1"),
+    ];
+    for (block, key) in cases {
+        write(&deck, &format!("---\n{block}---\n\n# Deck B\n"));
+        in_workspace(workspace.path())
+            .arg("build")
+            .arg(workspace.path())
+            .args(["-d", "site"])
+            .assert()
+            .code(0)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(format!(
+                "warning: unknown front matter key '{key}' in {}",
+                shown(&deck)
+            )));
 
-    let page = workspace.path().join("site").join("b.html");
-    assert!(
-        page.is_file(),
-        "an unknown front matter key must not stop the deck being built at {}",
-        shown(&page)
-    );
+        let page = workspace.path().join("site").join("b.html");
+        assert!(
+            page.is_file(),
+            "an unknown front matter key must not stop the deck being built at {}",
+            shown(&page)
+        );
+    }
 }
 
-/// `D-7`: a plugin outside the allowlist is an error even without `--strict`.
+/// `D-7`: a `plugins` entry that is not an allowlisted name is an error even without `--strict`.
+///
+/// The three inputs are the three shapes an entry reaches the loader in: an unknown name, a scalar
+/// that is not a name, and upstream 2.0.24's `{name, extra_css, extra_javascript}` mapping (`DR-5`,
+/// `DR-22`). The last one is why the row is reported before the typed parse: the parser's own
+/// `invalid type: map` would name neither a plugin nor the allowlist (`AAP` 0.4.7, `0.11.2`).
 #[test]
 fn build_unknown_plugin_exits_1() {
-    let workspace = fixture_copy();
-    write(
-        &workspace.path().join("mkslides.yml"),
-        r#"plugins: [markdown, bogus]
-"#,
-    );
-    in_workspace(workspace.path())
-        .args(["build", ".", "-d", "site"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
-            "error: unknown plugin 'bogus' in mkslides.yml; allowed: markdown, highlight, notes, \
-             search, zoom, math",
-        ));
+    let cases = [
+        ("plugins: [markdown, bogus]\n", "bogus"),
+        ("plugins:\n  - markdown\n  - 1\n", "1"),
+        (
+            "plugins:\n  - name: markdown\n    extra_css: extra.css\n",
+            "{name: markdown, extra_css: extra.css}",
+        ),
+    ];
+    for (yaml, name) in cases {
+        let workspace = fixture_copy();
+        write(&workspace.path().join("mkslides.yml"), yaml);
+        in_workspace(workspace.path())
+            .args(["build", ".", "-d", "site"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(format!(
+                "error: unknown plugin '{name}' in mkslides.yml; allowed: markdown, highlight, \
+                 notes, search, zoom, math"
+            )));
+    }
 }
 
 /// `D-8`: a theme name that is not bundled warns and lists the bundled names.

@@ -27,7 +27,8 @@
 //! * D-2 [`MkslidesError::ConfigFileNotFound`] — `-f` named a file that does not exist.
 //! * D-3 [`MkslidesError::InvalidConfigYaml`] — the file is not valid YAML, a key carries the wrong
 //!   type, or the file cannot be read as UTF-8 text.
-//! * D-7 [`MkslidesError::UnknownPlugin`] — `plugins` names something outside the allowlist.
+//! * D-7 [`MkslidesError::UnknownPlugin`] — `plugins` names something outside the allowlist, or
+//!   carries an entry that is not a name at all.
 //!
 //! Every message is [`MkslidesError`]'s to format, so nothing here composes an `error: …` line or
 //! chooses an exit code.
@@ -104,8 +105,8 @@ pub fn resolve_config_file(config_file: Option<&Path>) -> Result<Option<PathBuf>
 /// 4. Parse it into a [`Value`]; a document that is not valid YAML is D-3 with its line.
 /// 5. An empty or comment-only document is the defaults: there is no key to type-check.
 /// 6. Collect unknown keys into [`Config::unknown_keys`]; D-5 stays the caller's to report.
-/// 7. Reject a `plugins` name outside the allowlist — D-7 — before the typed parse can reject the
-///    same name as an unknown variant and lose the list of what is allowed.
+/// 7. Reject a `plugins` entry that is not an allowlisted name — D-7 — before the typed parse can
+///    reject the same entry as an unnamed type error and lose the list of what is allowed.
 /// 8. Deserialise the text into [`Config`], where a key of the wrong type is D-3 with its line.
 /// 9. Record the file on [`Config::source_file`] and return its directory.
 ///
@@ -166,12 +167,17 @@ pub fn load(config_file: Option<&Path>) -> Result<(Config, Option<PathBuf>), Mks
     Ok((config, Some(config_directory(&path))))
 }
 
-/// Rejects the first `plugins` name outside the allowlist (D-7).
+/// Rejects the first `plugins` entry that is not an allowlisted name (D-7).
 ///
 /// Runs before the typed parse so that `plugins: [bogus]` reports D-7 — which names the rejected
 /// plugin and lists what is allowed — instead of the D-3 an unknown enum variant would produce. An
-/// entry that is not a string at all, and a `plugins` key that is not a sequence, are left to the
-/// typed parse, which reports the wrong type as D-3.
+/// entry that is not a string at all is rejected here for the same reason, named by
+/// [`schema::spell_value`]'s spelling of it: upstream 2.0.24's `{name, extra_css,
+/// extra_javascript}` mapping (DR-5, DR-22) is the shape a user migrating from it is most likely to
+/// carry over, its per-plugin asset hooks are not modelled (AAP 0.11.2), and the typed parse would
+/// otherwise report it as `invalid type: map, expected a YAML tag starting with '!'`, which names
+/// neither a plugin nor the allowlist. A `plugins` key that is not a sequence has no entry to name,
+/// so it is left to the typed parse, which reports the wrong type as D-3.
 ///
 /// `plugins` has no front matter override and no default other than `[markdown, highlight, notes]`
 /// (AAP 0.4.5), so the config file is the only place a name can come from.
@@ -180,12 +186,13 @@ fn reject_unknown_plugins(document: &Value, file: &Path) -> Result<(), MkslidesE
         return Ok(());
     };
     for entry in entries {
-        let Some(name) = entry.as_str() else {
-            continue;
+        let name = match entry.as_str() {
+            Some(name) => name.to_owned(),
+            None => schema::spell_value(entry),
         };
-        if PluginName::from_name(name).is_none() {
+        if PluginName::from_name(&name).is_none() {
             return Err(MkslidesError::UnknownPlugin {
-                name: name.to_owned(),
+                name,
                 file: file.to_path_buf(),
             });
         }
@@ -520,6 +527,21 @@ mod tests {
             Err(MkslidesError::InvalidConfigYaml { line, .. }) => assert_eq!(line, 2),
             other => panic!("expected D-3 for a sequence theme, got {other:?}"),
         }
+
+        // A scalar of another kind is the same row, and keeps the line: serde_yaml_ng would coerce
+        // `theme: 5` into "5", so the schema's strict deserialiser refuses it (AAP 0.4.4, 0.4.7).
+        let (_dir, numeric_theme) =
+            config_file("mkslides.yml", "index:\n  title: T\nslides:\n  theme: 5\n");
+        match load(Some(&numeric_theme)) {
+            Err(MkslidesError::InvalidConfigYaml { line, detail, .. }) => {
+                assert_eq!(line, 4);
+                assert_eq!(
+                    detail,
+                    "slides.theme: invalid type: integer `5`, expected a string"
+                );
+            }
+            other => panic!("expected D-3 for a numeric theme, got {other:?}"),
+        }
     }
 
     #[test]
@@ -587,13 +609,47 @@ mod tests {
     }
 
     #[test]
-    fn a_plugins_entry_that_is_not_a_string_is_a_type_error() {
-        // Not D-7: there is no name to report. The typed parse reports D-3 with the file and line.
-        let (_dir, path) = config_file("mkslides.yml", "plugins:\n  - 1\n");
+    fn a_plugins_entry_that_is_not_a_string_is_d7() {
+        // A mapping entry is upstream 2.0.24's `{name, extra_css, extra_javascript}` shape (DR-5,
+        // DR-22), which a migrating user carries over. Its asset hooks are not modelled (AAP
+        // 0.11.2), so it cannot become a plugin name; D-7 names the entry as written and lists the
+        // allowlist, where the typed parse would say only `invalid type: map` (AAP 0.4.7).
+        let (_dir, mapping) = config_file(
+            "mkslides.yml",
+            "plugins:\n  - name: markdown\n    extra_css: extra.css\n",
+        );
 
-        let error = load(Some(&path)).expect_err("a non-string plugin entry is D-3");
+        let error = load(Some(&mapping)).expect_err("a mapping plugin entry is D-7");
 
-        assert!(matches!(error, MkslidesError::InvalidConfigYaml { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unknown plugin '{{name: markdown, extra_css: extra.css}}' in {}; allowed: \
+                 {ALLOWED_PLUGINS}",
+                mapping.display()
+            )
+        );
+        assert!(matches!(error, MkslidesError::UnknownPlugin { .. }));
+        assert_eq!(error.exit_code(), 1);
+
+        // A scalar that is not a name is named the same way, by its own spelling.
+        let (_dir, number) = config_file("mkslides.yml", "plugins:\n  - markdown\n  - 1\n");
+        let error = load(Some(&number)).expect_err("a numeric plugin entry is D-7");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unknown plugin '1' in {}; allowed: {ALLOWED_PLUGINS}",
+                number.display()
+            )
+        );
+
+        // A `plugins` value that is not a sequence has no entry to name, so the typed parse still
+        // reports the wrong type as D-3.
+        let (_dir, scalar) = config_file("mkslides.yml", "plugins: 5\n");
+        assert!(matches!(
+            load(Some(&scalar)).expect_err("a scalar plugins value is D-3"),
+            MkslidesError::InvalidConfigYaml { .. }
+        ));
     }
 
     #[test]

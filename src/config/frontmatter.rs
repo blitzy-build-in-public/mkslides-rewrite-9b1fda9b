@@ -31,7 +31,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
-use crate::config::schema::{merge_revealjs, Config, RevealjsMap};
+use crate::config::schema::{
+    merge_revealjs, spell_value, strict_optional_string, Config, RevealjsMap,
+};
 use crate::error::MkslidesError;
 
 /// The line that opens and closes a front matter block (AAP 0.4.4).
@@ -65,6 +67,11 @@ pub const FRONT_MATTER_KEYS: [&str; 7] = [
 /// title chain of [`deck_title`] falls through a blank `title`, and a blank `theme` reaches the
 /// deck page as it was written, which is what lets a user template decide what a blank means.
 ///
+/// A field the block writes with a value of another type is D-4 rather than a coerced value: the
+/// six string fields go through `schema::strict_optional_string`, so `theme: 5` names the field and
+/// the line in the deck instead of reaching the page as the theme `5` (AAP 0.4.4, 0.4.7). A field
+/// written with no value at all is `None`, which inherits.
+///
 /// Unknown keys are not rejected — the struct denies no unknown field, unlike upstream, which
 /// refuses them outright (AAP 0.3.1, DR-17). They are collected into [`FrontMatter::unknown_keys`]
 /// so that `crate::builder::render` can report each as the D-6 warning rather than dropping it.
@@ -73,15 +80,15 @@ pub const FRONT_MATTER_KEYS: [&str; 7] = [
 pub struct FrontMatter {
     /// The deck's title, used by the index and the page `<title>`. Absent means the title chain of
     /// [`deck_title`] applies.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub title: Option<String>,
 
     /// reveal.js theme for this deck, overriding `slides.theme` (AAP 0.4.5).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub theme: Option<String>,
 
     /// highlight.js theme for this deck, overriding `slides.highlight_theme` (AAP 0.4.5).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub highlight_theme: Option<String>,
 
     /// reveal.js options merged over the config's map for this deck, deepest value winning
@@ -90,15 +97,15 @@ pub struct FrontMatter {
     pub revealjs: RevealjsMap,
 
     /// Horizontal slide separator, overriding `slides.separator`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub separator: Option<String>,
 
     /// Vertical slide separator, overriding `slides.separator_vertical`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub separator_vertical: Option<String>,
 
     /// Speaker-notes separator, overriding `slides.separator_notes`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_string")]
     pub separator_notes: Option<String>,
 
     /// The block's keys that are not among [`FRONT_MATTER_KEYS`], in document order.
@@ -465,8 +472,12 @@ fn is_digits(text: &str) -> bool {
 /// Collects the top-level keys of a block that [`FRONT_MATTER_KEYS`] does not list (D-6).
 ///
 /// Only the block's own keys are walked, so any key inside `revealjs` is valid by construction. A
-/// document that is not a mapping — a scalar or a sequence — yields nothing here; the typed parse
-/// has already refused it as D-4 by the time this runs.
+/// key the block does not spell as a string is as far outside the contract as an unrecognised name
+/// is — the typed parse takes it as an unknown field and the key takes no part in the deck's
+/// settings — so it is reported too, named by its own spelling ([`spell_value`]): `1`, `true`,
+/// `null`. D-6 stays a warning for it, because DR-17 makes no unknown key a hard error. A key the
+/// typed parse cannot take at all — a sequence or a mapping key — is already D-4 by the time this
+/// runs, and a document that is not a mapping yields nothing here for the same reason.
 fn unknown_front_matter_keys(document: &Value) -> Vec<String> {
     let Some(mapping) = document.as_mapping() else {
         return Vec::new();
@@ -475,6 +486,10 @@ fn unknown_front_matter_keys(document: &Value) -> Vec<String> {
     let mut unknown = Vec::new();
     for key in mapping.keys() {
         let Some(name) = key.as_str() else {
+            // A key the block does not spell as a string is outside the contract too, and the
+            // typed parse takes it as an unknown field without a word, so the walk is the only
+            // place D-6 can name it.
+            unknown.push(spell_value(key));
             continue;
         };
         if !FRONT_MATTER_KEYS.contains(&name) {
@@ -621,7 +636,47 @@ mod tests {
         assert_eq!(error.line, 2, "the block's first YAML line is deck line 2");
         assert_eq!(
             error.detail,
-            "title: invalid type: sequence, expected a string"
+            "title: invalid type: sequence, expected a string or null"
+        );
+    }
+
+    #[test]
+    fn a_field_that_is_not_a_string_is_refused_and_a_null_field_inherits() {
+        // AAP 0.4.4 declares the six string fields `string`; AAP 0.4.7 makes a field of the wrong
+        // type D-4, naming the field and the line in the deck. Only a string or null is admitted:
+        // a null field is absent, and an absent field inherits the config value (AAP 0.4.5).
+        let cases = [
+            (
+                "---\ntheme: 5\n---\n",
+                "theme: invalid type: integer `5`, expected a string or null",
+            ),
+            (
+                "---\ntitle: 7\n---\n",
+                "title: invalid type: integer `7`, expected a string or null",
+            ),
+            (
+                "---\ntitle: T\nhighlight_theme: true\n---\n",
+                "highlight_theme: invalid type: boolean `true`, expected a string or null",
+            ),
+            (
+                "---\nseparator: 1.5\n---\n",
+                "separator: invalid type: floating point `1.5`, expected a string or null",
+            ),
+        ];
+        for (deck, expected) in cases {
+            let error = split_error(deck);
+            assert_eq!(error.detail, expected, "{deck:?}");
+        }
+
+        let front_matter = front_matter_from("theme:\ntitle: \"7\"\n");
+        assert_eq!(
+            front_matter.theme, None,
+            "a null field is absent and inherits the config value"
+        );
+        assert_eq!(
+            front_matter.title.as_deref(),
+            Some("7"),
+            "a quoted scalar is the string it spells"
         );
     }
 
@@ -632,7 +687,7 @@ mod tests {
         assert_eq!(error.line, 3, "the block's second YAML line is deck line 3");
         assert_eq!(
             error.detail,
-            "theme: invalid type: sequence, expected a string"
+            "theme: invalid type: sequence, expected a string or null"
         );
     }
 
@@ -666,7 +721,8 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid YAML in sub/c.md at line 2: title: invalid type: sequence, expected a string"
+            "invalid YAML in sub/c.md at line 2: title: invalid type: sequence, expected a string or \
+             null"
         );
         assert!(!error.is_strict_warning());
         assert_eq!(error.exit_code(), 1);
@@ -691,10 +747,21 @@ mod tests {
     fn unknown_keys_are_the_block_keys_the_contract_does_not_define() {
         let front_matter = front_matter_from(
             "title: T\ntheme: dracula\nhighlight_theme: zenburn\nseparator: a\n\
-             separator_vertical: b\nseparator_notes: c\nrevealjs:\n  history: false\nbogus: 1\n",
+             separator_vertical: b\nseparator_notes: c\nrevealjs:\n  history: false\nbogus: 1\n\
+             1: x\ntrue: y\nnull: z\n",
         );
 
-        assert_eq!(front_matter.unknown_keys, vec!["bogus".to_owned()]);
+        // A key the block does not spell as a string is outside the contract the same way an
+        // unrecognised name is, so it is reported by its own spelling, in document order (D-6).
+        assert_eq!(
+            front_matter.unknown_keys,
+            vec![
+                "bogus".to_owned(),
+                "1".to_owned(),
+                "true".to_owned(),
+                "null".to_owned()
+            ]
+        );
         assert_eq!(front_matter.theme.as_deref(), Some("dracula"));
     }
 

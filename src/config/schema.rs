@@ -5,6 +5,12 @@
 //! paths and JavaScript globals AAP 0.9.3 needs, and [`unknown_config_keys`] performs the walk
 //! behind the D-5 unknown-key warning.
 //!
+//! The declared type of every key is enforced rather than coerced: the `string` and `path or null`
+//! keys of both sections go through the strict deserialisers below, so a value of another kind is
+//! D-3 carrying the line the parser reported (AAP 0.4.4, 0.4.7). A key the document does not spell
+//! as a string is named by `spell_value`'s spelling of it, the same spelling `config::mod` uses
+//! for a `plugins` entry that is not a name.
+//!
 //! Every built-in default lives here: [`Config::default`] is the value a key absent from both the
 //! config file and a deck's front matter resolves to (AAP 0.4.5), and it equals the document `{}`.
 //! The module reads no file, parses nothing and imports nothing from the rest of the crate —
@@ -21,6 +27,7 @@ use std::{
     str::FromStr,
 };
 
+use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::map::Entry;
 
@@ -156,19 +163,135 @@ where
     Ok(merged)
 }
 
+/// Deserialises a config `string` key, refusing every value that is not a string (AAP 0.4.4, D-3).
+///
+/// `serde_yaml_ng` treats a YAML scalar as untyped, so a plain `String` field would take `theme: 5`
+/// as `"5"` and the `string` type AAP 0.4.4 declares would never be enforced. The visitor implements
+/// the two string entry points and nothing else, so the parser itself raises
+/// ``invalid type: integer `5`, expected a string`` with the mark of the line the key is written on
+/// — the line `config::mod` puts into D-3. A hand-written check would have to raise the same error
+/// itself, and `serde_yaml_ng`'s `de::Error` carries no position for a message it composes, so the
+/// line would be lost. Null is the wrong type here too: a `string` key has no null state, and only a
+/// key the document omits falls back to the built-in default.
+pub(crate) fn strict_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StrictString;
+
+    impl<'de> Visitor<'de> for StrictString {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(value.to_owned())
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+    }
+
+    deserializer.deserialize_any(StrictString)
+}
+
+/// Deserialises a nullable `string` field, refusing every value that is neither a string nor null
+/// (AAP 0.4.4, D-3, D-4).
+///
+/// The six string fields of a deck's front matter are of this shape: a string overrides the config
+/// value, while `null` — and a field the block writes with no value at all — means "absent", which
+/// is what inherits the config value (AAP 0.4.5). Anything else is refused exactly as
+/// [`strict_string`] refuses it, so a front-matter `theme: 5` is D-4 naming the field and the line
+/// in the deck instead of reaching the page as the theme `5`.
+pub(crate) fn strict_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StrictOptionalString;
+
+    impl<'de> Visitor<'de> for StrictOptionalString {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string or null")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StrictOptionalString)
+}
+
+/// Deserialises a `path or null` config key (AAP 0.4.4, D-3).
+///
+/// The declared type is a path and YAML has none, so a path is written as a string and anything
+/// else is refused with `expected a path or null`: `slides.template: 5` is D-3 naming the key and
+/// the line rather than a lookup of a template called `5`, which would fail later as D-12 with a
+/// message about `./5`. Null means "absent" — the embedded template, or no favicon link.
+pub(crate) fn strict_optional_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StrictOptionalPath;
+
+    impl<'de> Visitor<'de> for StrictOptionalPath {
+        type Value = Option<PathBuf>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a path or null")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(PathBuf::from(value)))
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(PathBuf::from(value)))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StrictOptionalPath)
+}
+
 /// The `index` section of the configuration file (AAP 0.4.4): the generated listing page.
 ///
-/// Every key is optional (FR-3); an absent key takes the value of [`Index::default`].
+/// Every key is optional (FR-3); an absent key takes the value of [`Index::default`]. A key that is
+/// present with a value of another type is D-3 rather than a coerced value (AAP 0.4.4, 0.4.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Index {
     /// `<title>` of `<site>/index.html`. Defaults to `Slides` (AAP 0.4.4, DR-2).
-    #[serde(default = "default_index_title")]
+    #[serde(default = "default_index_title", deserialize_with = "strict_string")]
     pub title: String,
 
     /// Custom index template, resolved relative to the config file. `None` selects the embedded
     /// `templates/index.html.j2`, and a supplied template replaces it completely (AAP 0.4.5).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_path")]
     pub template: Option<PathBuf>,
 }
 
@@ -185,41 +308,52 @@ impl Default for Index {
 ///
 /// Every key here is a site-wide default a deck may override in its own front matter — `theme`,
 /// `highlight_theme` and the three separators have a front matter counterpart (AAP 0.4.5); the
-/// templates and the favicon do not, because they belong to the site rather than to one deck.
+/// templates and the favicon do not, because they belong to the site rather than to one deck. A key
+/// that is present with a value of another type is D-3 rather than a coerced value (AAP 0.4.4,
+/// 0.4.7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Slides {
     /// Custom deck template, resolved relative to the config file. `None` selects the embedded
     /// `templates/slide.html.j2`, and a supplied template replaces it completely (AAP 0.4.5).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_path")]
     pub template: Option<PathBuf>,
 
     /// reveal.js theme name under `revealjs/dist/theme/`, without `.css`. Defaults to `black`;
     /// warning D-8 reports a name that is not bundled.
-    #[serde(default = "default_theme")]
+    #[serde(default = "default_theme", deserialize_with = "strict_string")]
     pub theme: String,
 
     /// highlight.js theme name under `revealjs/plugin/highlight/`, without `.css`. Defaults to
     /// `monokai`; warning D-9 reports a name that is not bundled.
-    #[serde(default = "default_highlight_theme")]
+    #[serde(
+        default = "default_highlight_theme",
+        deserialize_with = "strict_string"
+    )]
     pub highlight_theme: String,
 
     /// Favicon copied to the site root and linked from every page. `None` emits no link.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_optional_path")]
     pub favicon: Option<PathBuf>,
 
     /// Horizontal slide separator, passed to the reveal.js Markdown plugin as `data-separator`.
     /// Defaults to `^\r?\n---\r?\n$`.
-    #[serde(default = "default_separator")]
+    #[serde(default = "default_separator", deserialize_with = "strict_string")]
     pub separator: String,
 
     /// Vertical slide separator, passed as `data-separator-vertical`. Defaults to
     /// `^\r?\n--\r?\n$`.
-    #[serde(default = "default_separator_vertical")]
+    #[serde(
+        default = "default_separator_vertical",
+        deserialize_with = "strict_string"
+    )]
     pub separator_vertical: String,
 
     /// Speaker-notes separator, passed as `data-separator-notes`. Defaults to `^Notes?:`.
-    #[serde(default = "default_separator_notes")]
+    #[serde(
+        default = "default_separator_notes",
+        deserialize_with = "strict_string"
+    )]
     pub separator_notes: String,
 }
 
@@ -240,9 +374,12 @@ impl Default for Slides {
 /// The whole configuration file: the eleven keys of AAP 0.4.4 and their built-in defaults.
 ///
 /// Every key is optional (FR-3), so a partial document parses and keeps the defaults of the keys
-/// it omits. A key this struct does not know is reported as a warning by [`unknown_config_keys`]
-/// rather than rejected, which is why this module denies no unknown field anywhere and why the
-/// typed parse in `config::mod` must not either (AAP 0.3.1, DR-17).
+/// it omits. A key that is present with a value of the wrong type is D-3 (AAP 0.4.7): every
+/// `string`, `path or null`, map and list key refuses what its declared type does not admit —
+/// `theme: 5` included — through the strict deserialisers above, rather than being coerced into it.
+/// A key this struct does not know is reported as a warning by [`unknown_config_keys`] rather than
+/// rejected, which is why this module denies no unknown field anywhere and why the typed parse in
+/// `config::mod` must not either (AAP 0.3.1, DR-17).
 ///
 /// Precedence is front matter over config file over built-in default (AAP 0.4.5): `revealjs` is
 /// already merged over its default by `revealjs_over_default`, and merging a deck's front matter
@@ -470,6 +607,60 @@ pub const SLIDES_KEYS: [&str; 7] = [
     "separator_notes",
 ];
 
+/// Returns the one-line spelling a diagnostic uses to name a YAML value it cannot accept.
+///
+/// A string is spelled as written, a number or boolean as its own text, `null` as `null`, a
+/// sequence as `[a, b]`, a mapping as `{k: v, k2: v2}` in document order, and a tagged value as
+/// the value it tags. Only what [`serde_yaml_ng::Value`] itself holds appears: no quoting or block
+/// style is produced, and a control character in a string is escaped rather than written out
+/// (`a\nb`, not a two-line result), because the result is interpolated into one line of a
+/// diagnostic (AAP 0.4.7). Two callers name a value this way — [`unknown_config_keys`] for a config
+/// key the document does not spell as a string (D-5), and `config::mod` for a `plugins` entry that
+/// is not a name (D-7).
+pub(crate) fn spell_value(value: &serde_yaml_ng::Value) -> String {
+    match value {
+        serde_yaml_ng::Value::Null => "null".to_owned(),
+        serde_yaml_ng::Value::Bool(boolean) => boolean.to_string(),
+        serde_yaml_ng::Value::Number(number) => number.to_string(),
+        serde_yaml_ng::Value::String(text) => escaped(text),
+        serde_yaml_ng::Value::Sequence(items) => {
+            let spelled: Vec<String> = items.iter().map(spell_value).collect();
+            format!("[{}]", spelled.join(", "))
+        }
+        serde_yaml_ng::Value::Mapping(entries) => {
+            let spelled: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", spell_value(key), spell_value(value)))
+                .collect();
+            format!("{{{}}}", spelled.join(", "))
+        }
+        serde_yaml_ng::Value::Tagged(tagged) => spell_value(&tagged.value),
+    }
+}
+
+/// Returns `text` with the control characters that would break a one-line diagnostic escaped.
+///
+/// The spelling of a value is interpolated into one line of `warning: …` or `error: …` (AAP 0.4.7),
+/// so a newline inside an author's key or plugin entry is written as `\n` rather than ending the
+/// line and letting the rest of the value read as a diagnostic of its own. The escape is the one
+/// Rust and YAML agree on for the two line endings and the tab; any other control character is
+/// written as its code point.
+fn escaped(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            control if control.is_control() => {
+                escaped.push_str(&format!("\\u{{{:x}}}", control as u32));
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 /// Returns the keys a config document sets that the contract does not define (AAP 0.4.7, D-5).
 ///
 /// The walk covers the top level and the inside of `index` and `slides` only. Keys inside
@@ -478,6 +669,12 @@ pub const SLIDES_KEYS: [&str; 7] = [
 /// paths (`index.nav`, `slides.title`) and top-level keys by their bare name (`foo`), in document
 /// order and without duplicates. That string is exactly what `src/error.rs` interpolates into the
 /// D-5 warning, so `config::mod` and `src/cli.rs` pass it through unmodified.
+///
+/// A key the document spells as a number, a boolean, a null or a collection is as far outside the
+/// contract as an unrecognised name is — the typed parse takes it as an unknown field and the key
+/// takes no part in the configuration — so it is reported too, named by its own spelling
+/// (`spell_value`): `1` at the top level, `index.1` inside a section. D-5 stays a warning for it,
+/// because DR-17 makes no unknown key a hard error.
 ///
 /// A document that is not a mapping, or a section whose value is not a mapping, yields nothing
 /// here — neither is this function's to report, and the typed parse in `config::mod` reports the
@@ -490,6 +687,10 @@ pub fn unknown_config_keys(doc: &serde_yaml_ng::Value) -> Vec<String> {
     let mut unknown = Vec::new();
     for (key, value) in sections {
         let Some(name) = key.as_str() else {
+            // A key the document does not spell as a string is outside the contract too, and the
+            // typed parse takes it as an unknown field without a word, so the walk is the only
+            // place D-5 can name it.
+            push_unique(&mut unknown, spell_value(key));
             continue;
         };
         match name {
@@ -503,6 +704,9 @@ pub fn unknown_config_keys(doc: &serde_yaml_ng::Value) -> Vec<String> {
 }
 
 /// Collects the keys of one `index` or `slides` section that `known` does not list.
+///
+/// A key the document does not spell as a string is collected by its own spelling, the same way
+/// [`unknown_config_keys`] collects one at the top level: `index.1`, `slides.true`.
 fn collect_unknown_section_keys(
     section: &serde_yaml_ng::Value,
     prefix: &str,
@@ -513,10 +717,10 @@ fn collect_unknown_section_keys(
         return;
     };
     for key in section.keys() {
-        if let Some(name) = key.as_str() {
-            if !known.contains(&name) {
-                push_unique(unknown, format!("{prefix}.{name}"));
-            }
+        match key.as_str() {
+            Some(name) if known.contains(&name) => {}
+            Some(name) => push_unique(unknown, format!("{prefix}.{name}")),
+            None => push_unique(unknown, format!("{prefix}.{}", spell_value(key))),
         }
     }
 }
@@ -639,6 +843,95 @@ mod tests {
     }
 
     #[test]
+    fn a_string_key_refuses_a_scalar_that_is_not_a_string() {
+        // AAP 0.4.4 declares these keys `string`, so a scalar that is not one is the wrong type
+        // (AAP 0.4.7 D-3). serde_yaml_ng would otherwise coerce `theme: 5` into "5" and the
+        // declared type would never be enforced.
+        let cases = [
+            (
+                "slides:\n  theme: 5\n",
+                "slides.theme: invalid type: integer `5`, expected a string",
+            ),
+            (
+                "slides:\n  highlight_theme: true\n",
+                "slides.highlight_theme: invalid type: boolean `true`, expected a string",
+            ),
+            (
+                "index:\n  title: 1.5\n",
+                "index.title: invalid type: floating point `1.5`, expected a string",
+            ),
+            (
+                "slides:\n  separator:\n",
+                "slides.separator: invalid type: unit value, expected a string",
+            ),
+            (
+                "slides:\n  separator_notes: [a]\n",
+                "slides.separator_notes: invalid type: sequence, expected a string",
+            ),
+        ];
+        for (document, expected) in cases {
+            let error = serde_yaml_ng::from_str::<Config>(document)
+                .expect_err("a value of another type is not the declared string");
+            assert!(
+                error.to_string().contains(expected),
+                "{document:?} reported {error}"
+            );
+        }
+
+        // A float is a number, not a separator; the three separator keys are strings.
+        for key in ["separator", "separator_vertical", "separator_notes"] {
+            let document = format!("slides:\n  {key}: 5\n");
+            assert!(
+                serde_yaml_ng::from_str::<Config>(&document).is_err(),
+                "{key}"
+            );
+        }
+
+        // A quoted scalar is the string it spells, which is how an author keeps `5` as a name.
+        let config = config_from("slides:\n  theme: \"5\"\n");
+        assert_eq!(config.slides.theme, "5");
+    }
+
+    #[test]
+    fn a_path_key_accepts_a_string_or_null_and_refuses_anything_else() {
+        let config =
+            config_from("slides:\n  template: deck.j2\n  favicon:\nindex:\n  template: null\n");
+        assert_eq!(
+            config.slides.template.as_deref(),
+            Some(Path::new("deck.j2")),
+            "a path is written as a string"
+        );
+        assert!(config.slides.favicon.is_none(), "null selects no favicon");
+        assert!(
+            config.index.template.is_none(),
+            "null selects the embedded template"
+        );
+
+        let cases = [
+            (
+                "slides:\n  template: 5\n",
+                "slides.template: invalid type: integer `5`, expected a path or null",
+            ),
+            (
+                "slides:\n  favicon: true\n",
+                "slides.favicon: invalid type: boolean `true`, expected a path or null",
+            ),
+            (
+                "index:\n  template: [a]\n",
+                "index.template: invalid type: sequence, expected a path or null",
+            ),
+        ];
+        for (document, expected) in cases {
+            let error = serde_yaml_ng::from_str::<Config>(document)
+                .expect_err("a value of another type is not a path");
+            assert!(
+                error.to_string().contains(expected),
+                "{document:?} reported {error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_documents_revealjs_merges_over_the_default() {
         let config = config_from("revealjs:\n  transition: none\n");
 
@@ -756,6 +1049,61 @@ mod tests {
         assert!(unknown_config_keys(&value_from("plain")).is_empty());
         assert!(unknown_config_keys(&value_from("42")).is_empty());
         assert!(unknown_config_keys(&value_from("index: 3\nslides: [a]\n")).is_empty());
+    }
+
+    #[test]
+    fn keys_the_document_does_not_spell_as_strings_are_reported_by_their_spelling() {
+        // AAP 0.4.7 D-5 makes any key outside the contract a warning, and DR-17 keeps it a
+        // warning. A numeric, boolean, null or collection key is outside the contract as surely as
+        // an unrecognised name is — the typed parse takes it as an unknown field — so the walk is
+        // the only place it can be named, and it names it by its own spelling.
+        let keys = unknown_config_keys(&value_from("1: x\ntrue: y\nnull: z\n3.5: w\n"));
+        assert_eq!(
+            keys,
+            vec![
+                "1".to_owned(),
+                "true".to_owned(),
+                "null".to_owned(),
+                "3.5".to_owned(),
+            ]
+        );
+
+        let keys = unknown_config_keys(&value_from(
+            "index:\n  1: x\n  true: y\n  title: T\nslides:\n  3.5: z\n  theme: black\n",
+        ));
+        assert_eq!(
+            keys,
+            vec![
+                "index.1".to_owned(),
+                "index.true".to_owned(),
+                "slides.3.5".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn spell_value_renders_a_value_on_one_line() {
+        let cases = [
+            ("plain", "plain"),
+            ("42", "42"),
+            ("3.5", "3.5"),
+            ("true", "true"),
+            ("null", "null"),
+            ("[markdown, 1]", "[markdown, 1]"),
+            (
+                "name: markdown\nextra_css: extra.css\n",
+                "{name: markdown, extra_css: extra.css}",
+            ),
+            ("!custom 7", "7"),
+            // A control character is escaped, so a value can never end the diagnostic's line.
+            ("\"a\\nb\"", "a\\nb"),
+            ("{name: \"a\\tb\"}", "{name: a\\tb}"),
+        ];
+        for (source, expected) in cases {
+            let spelled = spell_value(&value_from(source));
+            assert_eq!(spelled, expected, "{source:?}");
+            assert!(!spelled.contains('\n'), "{source:?} spelled {spelled:?}");
+        }
     }
 
     #[test]
