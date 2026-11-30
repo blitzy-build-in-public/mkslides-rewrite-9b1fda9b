@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::TypedValueParser;
 use clap::{Args, Parser, Subcommand};
 
-use crate::builder::discover::lexical_absolute;
+use crate::builder::discover;
 use crate::builder::{build_site, BuildOptions};
 use crate::config::{load, report_unknown_keys, resolve_config_file};
 use crate::error::{Diagnostics, MkslidesError};
@@ -130,7 +130,7 @@ pub struct BuildArgs {
     /// A directory of Markdown decks, or a single `.md` file.
     ///
     /// Defaults to the current working directory, which is where a project's `mkslides.yml` is
-    /// looked for as well (DR-1).
+    /// looked for as well.
     #[arg(value_name = "PATH", default_value = ".", value_parser = PathValueParser)]
     pub path: PathBuf,
 
@@ -170,7 +170,7 @@ pub struct BuildArgs {
 pub struct ServeArgs {
     /// A directory of Markdown decks, or a single `.md` file.
     ///
-    /// Defaults to the current working directory (DR-1).
+    /// Defaults to the current working directory.
     #[arg(value_name = "PATH", default_value = ".", value_parser = PathValueParser)]
     pub path: PathBuf,
 
@@ -322,14 +322,17 @@ fn input_inside_site_dir(input: &Path, site_dir: &Path) -> bool {
 /// Whether `input` is the site dir itself or lies inside it (`D-14`).
 ///
 /// The row exists because `build` empties the site dir before it writes: an input inside it would
-/// take the user's own sources with it. Both sides go through
-/// [`lexical_absolute`](crate::builder::discover::lexical_absolute), the crate's one
-/// lexical-normalisation helper, so the guard agrees with the builder's own `D-14` check and with
-/// the walk's site-dir skip: `site/../site` and `site` compare equal without the filesystem being
-/// touched, which matters because the site dir usually does not exist on a first build.
-/// Comparison is component-wise ([`Path::starts_with`]) rather than by string prefix, so
-/// `site-archive` is a sibling and not a child. A site dir that is merely *inside* the input is
-/// allowed: discovery skips it (AAP 0.4.8).
+/// take the user's own sources with it. The decision is
+/// [`is_inside_dir`](crate::builder::discover::is_inside_dir)'s, so this guard agrees with the
+/// builder's own `D-14` check and with the walk's site-dir skip, and a site dir that reaches the
+/// input through a symlink — or that differs from it only in case, on a filesystem that ignores
+/// case — is recognised as the same directory instead of being waved through to the build that would
+/// empty it. Both sides are compared in the shape
+/// [`resolved_location`](crate::builder::discover::resolved_location) defines, which resolves the
+/// part of the path that exists and folds the rest, so `site/../site` and `site` compare equal even
+/// before the first build has created the site dir. Comparison is component-wise
+/// ([`Path::starts_with`]) rather than by string prefix, so `site-archive` is a sibling and not a
+/// child. A site dir that is merely *inside* the input is allowed: discovery skips it (AAP 0.4.8).
 ///
 /// An empty site dir names nothing and therefore contains nothing: `-d ''` is `D-13`, which the
 /// builder raises, not this guard ([`input_inside_site_dir`] keeps that spelling away from it).
@@ -337,9 +340,7 @@ fn is_inside(input: &Path, site_dir: &Path) -> bool {
     if site_dir.as_os_str().is_empty() {
         return false;
     }
-    let site_dir = lexical_absolute(site_dir);
-    // `..` alone folds to the empty path, which `starts_with` treats as a prefix of everything.
-    !site_dir.as_os_str().is_empty() && lexical_absolute(input).starts_with(&site_dir)
+    discover::is_inside_dir(site_dir, input)
 }
 
 #[cfg(test)]
@@ -701,6 +702,35 @@ mod tests {
                 "input {input}, site dir {site_dir}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_inside_recognises_a_site_dir_reached_through_a_symlink() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let real = root.path().join("real");
+        fs::create_dir_all(real.join("sub")).expect("create the deck directory");
+        fs::write(real.join("sub").join("deck.md"), "# Deck").expect("write the deck");
+        let alias = root.path().join("alias");
+        symlink(&real, &alias).expect("a symlink to the deck directory");
+
+        // The site dir spelled through the link, and the input spelled through the directory it
+        // names: the guard has to see that the two are one directory, or the build would empty it.
+        assert!(is_inside(&real.join("sub"), &alias), "alias -> real");
+        assert!(
+            is_inside(&alias, &real),
+            "both spellings name one directory"
+        );
+
+        let other = root.path().join("other");
+        fs::create_dir_all(&other).expect("create an unrelated directory");
+        assert!(
+            !is_inside(&other, &alias),
+            "a directory that is not the link's target is not inside it"
+        );
     }
 
     #[test]

@@ -12,9 +12,11 @@
 //!   fork is never mistaken for a deck. The test applies below the root only: `PATH` itself may
 //!   legitimately be `.`.
 //! * **The site dir is skipped.** A build into `./site` must never discover the pages an earlier
-//!   build wrote there. Both sides are compared after a *lexical* normalisation — see
-//!   `lexical_absolute` — because on a first build the site dir does not exist yet, which is
-//!   exactly when `fs::canonicalize` would fail.
+//!   build wrote there. The site dir and every entry are compared in the one shape
+//!   [`resolved_location`] defines, so a spelling that reaches the same directory through a symlink,
+//!   or through a different case where the filesystem ignores case, is still recognised: the
+//!   filesystem decides the identity of a location that exists, and the lexical fold answers the
+//!   site dir that does not exist yet, which is exactly when `fs::canonicalize` would fail.
 //! * **Symbolic links are not followed.** A symlinked directory is never descended into, so a link
 //!   cycle terminates instead of turning the walk into an unbounded one. A symlink that names a
 //!   regular `.md` file is accepted as a deck: it cannot cycle, and authors do keep a deck beside
@@ -88,7 +90,9 @@ pub fn discover(input: &Path, site_dir: &Path) -> Result<Vec<Deck>, MkslidesErro
         ))));
     }
 
-    let site_dir_abs = lexical_absolute(site_dir);
+    // The shape every containment decision compares in, and the name the site dir is spelled with:
+    // the walk prunes the directory `site_dir` resolves to, however the user reached it.
+    let site_dir_abs = resolved_location(site_dir);
     let site_dir_name = site_dir_abs.file_name().map(OsStr::to_os_string);
     let mut found: Vec<(String, Deck)> = Vec::new();
     let walk = WalkDir::new(input)
@@ -182,8 +186,12 @@ fn keep_entry(entry: &DirEntry, site_dir_abs: &Path, site_dir_name: Option<&OsSt
     if is_hidden(entry.file_name()) {
         return false;
     }
-    if site_dir_name.is_some_and(|name| entry.file_name() == name) {
-        return lexical_absolute(entry.path()).as_path() != site_dir_abs;
+    if site_dir_name.is_some_and(|name| entry.file_name().eq_ignore_ascii_case(name)) {
+        // The name gate above is only the cheap half: it narrows the candidates to the entries a
+        // site dir could be spelled as, in any case, and the resolved path then decides whether the
+        // entry really is that directory. A link to the site dir, or a case-differing spelling of it
+        // on a case-insensitive filesystem, resolves to the same location and is pruned.
+        return resolved_location(entry.path()).as_path() != site_dir_abs;
     }
     true
 }
@@ -237,18 +245,19 @@ fn deck_for(source: PathBuf, relative: &Path) -> Deck {
 
 /// Resolves `path` against the current directory and folds its `.` and `..` components lexically.
 ///
-/// This is the crate's one lexical-normalisation helper. The walk's site-dir comparison
-/// ([`keep_entry`]), the input and site-dir guards, the path set `serve` watches and asset
-/// resolution all call it, so two spellings of one location are put in one shape wherever
-/// containment is decided, and no two stages can disagree about it.
+/// This is the crate's lexical normalisation. The absolute spellings the pipeline carries, the path
+/// set `serve` watches, asset resolution and [`resolved_location`]'s fallback all call it, so two
+/// spellings of one location are put in one shape wherever the filesystem is not consulted.
 ///
-/// Not `fs::canonicalize`: the site dir usually does not exist on a first build, so canonicalising
-/// it would fail exactly when the site-dir skip rule and the `D-14` guard have to work; it also
-/// fails for an asset that is missing, which `D-10` still has to name by its intended location; and
-/// following links would compare the site dir by its target while the walk compares entry paths as
-/// spelled. Folding components instead puts both sides in the same shape without touching the
-/// filesystem. The cost is that a location reached through a symlink is compared as written, which
-/// no build depends on.
+/// Containment is decided in [`resolved_location`]'s shape rather than here, because a lexical fold
+/// cannot see that a symlink, or a second case of the same name on a case-insensitive filesystem,
+/// reaches the directory it holds: the fold answers a location that does not exist yet, which is why
+/// it is [`resolved_location`]'s fallback and not the rule itself.
+///
+/// Not `fs::canonicalize`, for that reason: the site dir usually does not exist on a first build, so
+/// canonicalising it would fail exactly when the site-dir skip rule and the `D-14` guard have to
+/// work, and it also fails for an asset that is missing, which `D-10` still has to name by its
+/// intended location.
 pub(crate) fn lexical_absolute(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -289,6 +298,75 @@ fn fold_components(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// The shape a containment decision compares a location in.
+///
+/// This is the crate's one answer to "which directory does this spelling name", and every place
+/// that decides whether one location is inside another compares in it: the walk's site-dir skip
+/// ([`keep_entry`]), the builder's `D-14` guard and its refusals for a source the commit would
+/// delete, and the command line's `D-14` check.
+///
+/// The part of the path that exists is resolved by the filesystem, so a location reached through a
+/// symlink, or spelled in a different case on a filesystem that ignores case, is put in the same
+/// shape as the directory it names. A lexical comparison cannot do that, and the difference is
+/// exactly what a guard on the site dir turns on: one that sees a site dir spelled as a link refuses
+/// the build, and one that does not lets the build empty the directory the link names.
+///
+/// A location that does not exist yet is answered by its nearest existing ancestor plus the rest of
+/// the path as written, then folded. Canonicalising the whole path would be the direct answer, but
+/// it fails for the case the site-dir rules have to answer most often: on a first build the site dir
+/// does not exist, and `fs::canonicalize` refuses a path that is not there.
+///
+/// Nothing here panics. A path with no resolvable ancestor at all falls back to
+/// [`lexical_absolute`], so two locations the filesystem will not describe still compare by their
+/// spelling rather than aborting.
+pub(crate) fn resolved_location(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(current) => current.join(path),
+            // Without a current directory there is nothing to join to, and the lexical fold below
+            // is the same answer `lexical_absolute` gives.
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    // The nearest ancestor the filesystem will describe, `absolute` itself first: canonicalising
+    // resolves every link on the way and gives back the directory's own spelling. Every ancestor of
+    // `absolute` is its prefix, so `strip_prefix` cannot disagree with it.
+    for ancestor in absolute.ancestors() {
+        if let (Ok(base), Ok(remainder)) =
+            (fs::canonicalize(ancestor), absolute.strip_prefix(ancestor))
+        {
+            return fold_components(&base.join(remainder));
+        }
+    }
+    lexical_absolute(path)
+}
+
+/// Whether `path` is `dir` itself or lies inside it — the containment rule `D-14` is decided by.
+///
+/// `D-14` refuses an input inside the site dir because `build` empties that dir before it writes: a
+/// source there would go with it, which is the outcome AAP 0.4.8 gives the row to prevent. The
+/// comparison therefore answers what the filesystem answers rather than what the spelling says, so a
+/// site dir reached through a symlink, or spelled in a different case where the filesystem ignores
+/// case, contains what the directory it names contains.
+///
+/// Both sides go through [`resolved_location`], and the comparison is component-wise
+/// ([`Path::starts_with`]) rather than by string prefix, so `site-archive` stays a sibling of `site`
+/// instead of being read as a child of it.
+///
+/// An empty spelling names no directory, so nothing is inside it: `-d ''` is the `D-13` the builder
+/// answers (`AAP` 0.4.3), which is the row that spelling belongs to rather than this one.
+pub(crate) fn is_inside_dir(dir: &Path, path: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let dir = resolved_location(dir);
+    // A directory that resolves to nothing names none either: `starts_with` reads the empty path as
+    // a prefix of everything.
+    !dir.as_os_str().is_empty() && resolved_location(path).starts_with(&dir)
 }
 
 /// Converts a walk failure into the generic diagnostic, naming the path that could not be read.
@@ -420,6 +498,23 @@ mod tests {
             pages(&discover(root.path(), &relative).expect("discover")),
             ["a.html"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_site_dir_is_skipped_when_it_is_reached_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = workspace();
+        write(root.path(), "a.md", "# A");
+        write(root.path(), "site/deck.md", "# Page an earlier build wrote");
+        symlink(root.path().join("site"), root.path().join("link")).expect("symlink dir");
+
+        // `-d` spelled as the link: the directory it names is the one the walk has to prune, or the
+        // build would read the pages of its own earlier output as decks.
+        let decks = discover(root.path(), &root.path().join("link")).expect("discover");
+
+        assert_eq!(pages(&decks), ["a.html"]);
     }
 
     #[test]
@@ -587,6 +682,59 @@ mod tests {
             PathBuf::from("/a/c")
         );
         assert_eq!(lexical_absolute(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn resolved_location_answers_a_path_that_does_not_exist_with_the_lexical_fold() {
+        let root = workspace();
+        // A canonical base, so the comparison is about the missing components rather than about
+        // whether the temporary directory's own path reaches its directory through a link.
+        let base = fs::canonicalize(root.path()).expect("canonical workspace");
+        let missing = base.join("site").join("open").join("..").join("open");
+        assert!(
+            !base.join("site").exists(),
+            "the fixture must not exist yet"
+        );
+
+        assert_eq!(resolved_location(&missing), lexical_absolute(&missing));
+        assert_eq!(resolved_location(&missing), base.join("site").join("open"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_location_resolves_a_symlinked_path_to_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = workspace();
+        write(root.path(), "site/deck.md", "# Deck");
+        symlink(root.path().join("site"), root.path().join("link")).expect("symlink dir");
+        let base = fs::canonicalize(root.path()).expect("canonical workspace");
+
+        assert_eq!(
+            resolved_location(&root.path().join("link")),
+            base.join("site"),
+            "a link to the site dir resolves to the directory itself"
+        );
+        assert_eq!(
+            resolved_location(&root.path().join("link/deck.md")),
+            base.join("site/deck.md"),
+            "the components below the link are kept"
+        );
+        assert_ne!(
+            lexical_absolute(&root.path().join("link")),
+            base.join("site"),
+            "the lexical fold is the comparison that cannot see the link"
+        );
+    }
+
+    #[test]
+    fn a_containment_check_never_reads_an_empty_spelling_as_a_directory() {
+        // `-d ''` names no directory: made absolute it would be the working directory, and an input
+        // there would be reported as inside "a directory the user never spelled". That spelling is
+        // the `D-13` the builder answers instead, so containment has to say no to it.
+        assert!(!is_inside_dir(Path::new(""), Path::new("/")));
+        assert!(!is_inside_dir(Path::new(""), Path::new("deck.md")));
+        assert!(is_inside_dir(Path::new("/a/b"), Path::new("/a/b/deck.md")));
     }
 
     #[test]

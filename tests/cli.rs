@@ -153,6 +153,10 @@ fn happy_path(command: &mut Command) -> assert_cmd::assert::Assert {
 // ---------------------------------------------------------------------------------------------
 
 /// `build --help` names the four inputs `AAP` 0.4.1 gives it and writes to `stdout` at exit `0`.
+///
+/// The help text is user-facing (`AAP` 0.4.2), so an internal deviation-register identifier must
+/// never reach it: the register lives in `COMPATIBILITY.md` and in this crate's module docs, never
+/// in what the binary prints.
 #[test]
 fn build_help_lists_options() {
     mkslides()
@@ -163,6 +167,7 @@ fn build_help_lists_options() {
         .stdout(predicate::str::contains("--site-dir"))
         .stdout(predicate::str::contains("--strict"))
         .stdout(predicate::str::contains("PATH"))
+        .stdout(predicate::str::contains("DR-").not())
         .stderr(predicate::str::is_empty());
 }
 
@@ -171,6 +176,9 @@ fn build_help_lists_options() {
 /// `--dev-addr`, `--open` and `--debounce-interval` are absent because there is no HTTP server, no
 /// browser to open and a fixed 200 ms debounce (`DR-9`); `--verbose` is absent from both
 /// sub-commands (`DR-11`).
+///
+/// `DR-9` and `DR-11` are named here, in the source, not in the printed text: the help output is
+/// user-facing (`AAP` 0.4.2), so no deviation-register identifier may reach it.
 #[test]
 fn serve_help_lists_options() {
     mkslides()
@@ -184,6 +192,7 @@ fn serve_help_lists_options() {
         .stdout(predicate::str::contains("--open").not())
         .stdout(predicate::str::contains("--debounce-interval").not())
         .stdout(predicate::str::contains("--verbose").not())
+        .stdout(predicate::str::contains("DR-").not())
         .stderr(predicate::str::is_empty());
 }
 
@@ -411,7 +420,8 @@ fn build_path_missing_exits_1() {
 ///
 /// The guard exists because `build` empties the site dir before writing: an input inside it would
 /// take the user's own sources with it. Both spellings are given relative to the working directory,
-/// which is how a user writes them and how `D-14` prints them back.
+/// which is how a user writes them and how `D-14` prints them back, and the last case reaches the
+/// two through a symlink, which gives one directory two names.
 #[test]
 fn build_input_inside_site_dir_exits_1() {
     let workspace = fixture_copy();
@@ -437,6 +447,46 @@ fn build_input_inside_site_dir_exits_1() {
         .stderr(predicate::str::contains(
             "error: input path site/slides is inside the site dir site",
         ));
+
+    // A site dir that is a symlink to the input names the same directory, and the guard has to fire
+    // before the build empties it. This is the class of the same defect on every platform; the
+    // case-differing spelling of it needs a case-insensitive filesystem to name one directory twice.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let linked = TempDir::new().expect("a temporary directory");
+        let real = linked.path().join("real");
+        fs::create_dir_all(real.join("sub")).expect("the deck directory the link points at");
+        fs::write(real.join("a.md"), "# Deck A\n").expect("write the deck");
+        fs::write(real.join("sub").join("b.md"), "# Deck B\n").expect("write the deck");
+        symlink(&real, linked.path().join("alias")).expect("a symlink to the deck directory");
+
+        let refusal = in_workspace(linked.path())
+            .args(["build", "alias", "-d", "real"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains(
+                "error: input path alias is inside the site dir real",
+            ));
+        assert_eq!(
+            String::from_utf8_lossy(&refusal.get_output().stderr),
+            "error: input path alias is inside the site dir real\n",
+            "D-14 is the only line the run prints"
+        );
+
+        assert!(
+            real.join("a.md").is_file(),
+            "the guard must leave {} where it is",
+            shown(&real.join("a.md"))
+        );
+        assert!(
+            real.join("sub").join("b.md").is_file(),
+            "the guard must leave {} where it is",
+            shown(&real.join("sub").join("b.md"))
+        );
+    }
 }
 
 /// `--strict` changes nothing on an input that produces no warning (`AAP` 0.4.8).

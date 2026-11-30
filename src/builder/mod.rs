@@ -155,7 +155,7 @@ pub fn build_site(
     let input = checked_input(&options.input)?;
     let site_dir = checked_site_dir(&options.site_dir)?;
 
-    if input.starts_with(&site_dir) {
+    if inside_site_dir(&site_dir, &input) {
         return Err(MkslidesError::InputInsideSiteDir {
             path: options.input.clone(),
             dir: options.site_dir.clone(),
@@ -624,14 +624,20 @@ fn collision(message: String) -> MkslidesError {
     MkslidesError::Other(anyhow::Error::msg(message))
 }
 
-/// True when `path` is the site dir or lies inside it, compared by path components.
+/// True when `path` is the site dir or lies inside it, by the crate's one containment rule.
 ///
-/// Both sides are folded with `discover::lexical_absolute`, the way discovery folds the site dir it
-/// prunes and the CLI folds the `PATH` it holds against `D-14`, so `slides/site/../site/x` and
-/// `slides/site/x` compare alike and a sibling directory whose name merely starts the same —
-/// `slides/site-2` beside `slides/site` — is not mistaken for a file the emptying would delete.
+/// [`is_inside_dir`](discover::is_inside_dir) compares both sides in `resolved_location`'s shape, so
+/// the three places that ask this question — the `D-14` guard above, and the two plan refusals for an
+/// asset source and a favicon the commit's emptying would delete — agree with each other and with the
+/// walk's site-dir skip. A source that reaches the site dir through a symlink, or through a
+/// case-differing spelling of it on a filesystem that ignores case, is therefore refused rather than
+/// deleted before it can be read, and a sibling whose name merely starts the same — `slides/site-2`
+/// beside `slides/site` — is still recognised as the sibling it is.
+///
+/// The rule is `D-14`'s, which AAP 0.4.8 keeps because the commit empties the site dir: whatever is
+/// inside it at that moment is gone.
 fn inside_site_dir(site_dir: &Path, path: &Path) -> bool {
-    discover::lexical_absolute(path).starts_with(discover::lexical_absolute(site_dir))
+    discover::is_inside_dir(site_dir, path)
 }
 
 /// Runs the commit half: empties the site dir and writes the plan.
@@ -1098,6 +1104,39 @@ mod tests {
         );
         assert!(
             input.join("a.md").is_file(),
+            "the sources survive the refusal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_site_dir_that_is_a_symlink_to_the_input_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        fixture(&input);
+        let site = workspace.path().join("alias");
+        symlink(&input, &site).expect("a symlink to the deck directory");
+
+        // The two spellings name one directory, so emptying the site dir would delete the decks the
+        // build just discovered: the guard has to see through the link (`D-14`, AAP 0.4.8).
+        let refusal = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect_err("a site dir that is the input would be emptied");
+        assert!(
+            matches!(refusal, MkslidesError::InputInsideSiteDir { .. }),
+            "{refusal}"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "input path {} is inside the site dir {}",
+                input.display(),
+                site.display()
+            )
+        );
+        assert!(
+            input.join("a.md").is_file() && input.join("sub/c.md").is_file(),
             "the sources survive the refusal"
         );
     }
