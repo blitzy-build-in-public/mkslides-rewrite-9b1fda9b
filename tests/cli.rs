@@ -210,6 +210,33 @@ fn version_prints_single_line() {
         .stderr(predicate::str::is_empty());
 }
 
+/// `-V/--version` is a global option: both sub-commands answer it exactly as the top level does.
+///
+/// `AAP` 0.4.1 makes it apply to both sub-commands, and `DR-12` fixes the text as the single line
+/// `mkslides <crate version>`, so the sub-command spellings are asserted against the same expected
+/// bytes rather than merely against a non-empty `stdout`: a `clap`-default rendering would print the
+/// sub-command's own display name here. Every case exits `0` with `stderr` empty (`AAP` 0.4.2).
+#[test]
+fn version_option_is_global() {
+    let expected = format!("mkslides {}\n", env!("CARGO_PKG_VERSION"));
+    let invocations: [&[&str]; 6] = [
+        &["-V"],
+        &["--version"],
+        &["build", "-V"],
+        &["build", "--version"],
+        &["serve", "-V"],
+        &["serve", "--version"],
+    ];
+    for argv in invocations {
+        mkslides()
+            .args(argv)
+            .assert()
+            .code(0)
+            .stdout(predicate::eq(expected.clone()))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
 /// An unknown option is a `clap` argument error: exit `2`, `stdout` empty, usage on `stderr`.
 #[test]
 fn unknown_argument_exits_2() {
@@ -230,6 +257,36 @@ fn unknown_subcommand_exits_2() {
         .code(2)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("Usage:"));
+}
+
+/// `help` is not a third verb: the two sub-commands of `AAP` 0.4.1 are the whole surface.
+///
+/// `clap` would otherwise synthesise its own `help` sub-command and advertise it under `Commands:`.
+/// With that disabled, both spellings are the unknown-sub-command argument error of `AAP` 0.4.2 —
+/// exit `2`, `stdout` empty, `clap`'s message and a usage line on `stderr` — while `--help` keeps
+/// answering at exit `0` and lists only `build` and `serve`.
+#[test]
+fn help_is_not_a_subcommand() {
+    for argv in [&["help"][..], &["help", "build"][..]] {
+        mkslides()
+            .args(argv)
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("Usage:"));
+    }
+
+    mkslides()
+        .arg("--help")
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("build"))
+        .stdout(predicate::str::contains("serve"))
+        .stdout(
+            predicate::str::contains("Print this message or the help of the given subcommand(s)")
+                .not(),
+        )
+        .stderr(predicate::str::is_empty());
 }
 
 /// A missing option value is a `clap` argument error: exit `2`, `stdout` empty, complaint on `stderr`.

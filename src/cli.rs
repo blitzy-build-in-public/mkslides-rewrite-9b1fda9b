@@ -15,9 +15,12 @@
 //! * `1` — a user or config error: every row of AAP 0.4.7.
 //! * `2` — an argument error, which `clap` produces and [`run`] never sees.
 //!
-//! `--help` and `--version` also exit `0` before [`run`] is reached, and write to `stdout`. This
-//! module prints nothing itself: the wording of every diagnostic is [`crate::error`]'s, and the only
-//! text it causes is the `warning: …` line [`Diagnostics::warn`] writes for `D-5`.
+//! `-h/--help` and `-V/--version` are global options that apply to both sub-commands (AAP 0.4.1):
+//! either one exits `0` before [`run`] is reached, at the top level and after `build` or `serve`
+//! alike, and writes to `stdout` — the version as the one line `mkslides <crate version>` (DR-12)
+//! wherever it is asked for. This module prints nothing itself: the wording of every diagnostic is
+//! [`crate::error`]'s, and the only text it causes is the `warning: …` line [`Diagnostics::warn`]
+//! writes for `D-5`.
 //!
 //! # Three readings this module fixes
 //!
@@ -52,14 +55,23 @@ use crate::preview::{serve, ServeOptions};
 
 /// The parsed command line: exactly one of [`Command`]'s two sub-commands (AAP 0.4.1).
 ///
-/// `clap` derives `-h/--help` and `-V/--version` here, and with them the exit codes of AAP 0.4.2:
-/// `0` for either of those, `2` for an unknown sub-command, an unknown option, a missing option
-/// value or an unexpected extra positional. None of those reach [`run`], so nothing in this module
-/// has to reproduce them.
+/// `clap` would add a third verb of its own — `help`, a synonym for `-h` — and AAP 0.4.1 fixes the
+/// binary at two sub-commands and no others, so that affordance is disabled: `-h/--help` stays the
+/// way to ask for help, and `mkslides help` is the unknown sub-command of AAP 0.4.2 like any other.
+///
+/// `clap` derives `-h/--help` and `-V/--version` here. Both are global (AAP 0.4.1, DR-12): every
+/// sub-command answers `-h` on its own, and `propagate_version` carries the version into them so
+/// `-V/--version` is accepted after `build` and after `serve` too — each writing to `stdout` and
+/// exiting `0`, and the version always the one line `mkslides <crate version>`. With them come the
+/// exit codes of AAP 0.4.2: `0` for either of those, `2` for an unknown sub-command, an unknown
+/// option, a missing option value or an unexpected extra positional. None of those reach [`run`], so
+/// nothing in this module has to reproduce them.
 #[derive(Debug, Parser)]
 #[command(
     name = "mkslides",
     version,
+    propagate_version = true,
+    disable_help_subcommand = true,
     about = "Render Markdown decks to a static reveal.js site, or preview them in a native window",
     long_about = None
 )]
@@ -70,12 +82,20 @@ pub struct Cli {
 }
 
 /// The two sub-commands and nothing else: the contract has no third verb and no aliases (AAP 0.4.1).
+///
+/// Each variant repeats the top-level display name, because `clap` renders a sub-command's
+/// `--version` as `<display name> <version>` and would otherwise spell this one `mkslides-build`.
+/// Repeating it is what makes the global `-V/--version` print the one line `mkslides <crate version>`
+/// (DR-12) after either verb, and it changes nothing else: usage lines and error messages are built
+/// from the command's name.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Render every Markdown deck under PATH into a static reveal.js site.
+    #[command(display_name = "mkslides")]
     Build(BuildArgs),
 
     /// Build into a temporary site dir and preview it in a native window.
+    #[command(display_name = "mkslides")]
     Serve(ServeArgs),
 }
 
@@ -623,17 +643,34 @@ mod tests {
 
     #[test]
     fn version_prints_one_line() {
-        let error = Cli::command()
-            .try_get_matches_from(["mkslides", "--version"])
-            .expect_err("--version is not a run");
-        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
-        let text = error.to_string();
-        assert_eq!(text.lines().count(), 1, "{text}");
-        assert_eq!(
-            text.trim_end(),
-            concat!("mkslides ", env!("CARGO_PKG_VERSION")),
-            "DR-12: one line, `<binary> <crate version>`"
-        );
+        // Global per AAP 0.4.1: the same one line wherever the option is spelled, at the top level
+        // and after either sub-command.
+        let invocations: [&[&str]; 6] = [
+            &["mkslides", "-V"],
+            &["mkslides", "--version"],
+            &["mkslides", "build", "-V"],
+            &["mkslides", "build", "--version"],
+            &["mkslides", "serve", "-V"],
+            &["mkslides", "serve", "--version"],
+        ];
+        for argv in invocations {
+            let error = Cli::command()
+                .try_get_matches_from(argv)
+                .expect_err("--version is not a run");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayVersion,
+                "{argv:?}"
+            );
+            assert_eq!(error.exit_code(), 0, "{argv:?}");
+            let text = error.to_string();
+            assert_eq!(text.lines().count(), 1, "{argv:?}: {text}");
+            assert_eq!(
+                text.trim_end(),
+                concat!("mkslides ", env!("CARGO_PKG_VERSION")),
+                "DR-12: one line, `<binary> <crate version>`, after the sub-commands too"
+            );
+        }
     }
 
     #[test]
@@ -655,6 +692,27 @@ mod tests {
             assert_eq!(error.exit_code(), 0, "{argv:?}");
             assert!(!error.use_stderr(), "{argv:?} prints to stdout");
         }
+    }
+
+    #[test]
+    fn help_is_not_a_subcommand() {
+        // `clap`'s built-in `help` verb would be a third command beside the two AAP 0.4.1 fixes, so
+        // it is disabled and both spellings become the argument error of AAP 0.4.2.
+        for argv in [
+            &["mkslides", "help"][..],
+            &["mkslides", "help", "build"][..],
+        ] {
+            let error = Cli::try_parse_from(argv).expect_err("this is not a sub-command");
+            assert_eq!(error.exit_code(), 2, "{argv:?}: {error}");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{argv:?}"
+            );
+            assert!(error.to_string().contains("Usage:"), "{argv:?}: {error}");
+        }
+        // The surviving help affordance is `-h`/`--help`, covered by
+        // `help_prints_to_stdout_and_exits_zero` at the top level and on both sub-commands.
     }
 
     #[test]
