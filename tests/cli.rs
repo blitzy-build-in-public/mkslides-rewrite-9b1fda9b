@@ -566,10 +566,10 @@ fn build_no_markdown_strict_exits_1() {
 ///
 /// The line number is the parser's own and is pinned rather than ranged, because the whole point of
 /// the row is that a reader can open the file at that line. The third case is the one a coerced
-/// scalar used to escape: `AAP` 0.4.4 declares `slides.theme` a `string`, so a number is the wrong
-/// type and the row names the key as well as the line. The last case applies the same rule to the
-/// `revealjs` map: a key present with a null is a wrong-typed `map` rather than an absent key, so it
-/// is D-3 instead of a silent inheritance of the built-in default.
+/// scalar would otherwise reach: `AAP` 0.4.4 declares `slides.theme` a `string`, so a number is the
+/// wrong type and the row names the key as well as the line. The last case applies the same rule to
+/// the `revealjs` map: a key present with a null is a wrong-typed `map` rather than an absent key,
+/// so it is D-3 instead of a silent inheritance of the built-in default.
 #[test]
 fn build_invalid_config_yaml_reports_file_and_line() {
     let workspace = fixture_copy();

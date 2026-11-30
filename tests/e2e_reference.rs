@@ -451,9 +451,11 @@ fn fold(path: &Path) -> PathBuf {
 
 /// `SC-1`: `mkslides build` on the reference fixture writes the site `AAP` 0.12.5 enumerates.
 ///
-/// The numbered assertions are that sub-section's seven bullets, in order, and each names the
-/// artefact it inspected so a failure says which part of the output broke rather than only that
-/// something did.
+/// The numbered assertions are the artefacts of `AAP` 0.4.6 and `AAP` 0.12.5 that this test
+/// inspects, numbered so a failure names which part of the output broke rather than only that
+/// something did. Two of 0.12.5's bullets are carried by sibling cases in this file: the
+/// relative-URL one by `sc1_pages_use_only_relative_urls`, the two `SC-2` cases by
+/// `sc2_lenient_missing_asset_warns` and `sc2_strict_missing_asset`.
 #[test]
 fn sc1_reference_build() {
     let workspace = fixture_copy();
