@@ -289,14 +289,20 @@ The default suite is the unit tests plus every integration test that needs no di
 cargo test --all
 ```
 
-The four gates CI runs, in this order:
+The five gates CI runs, in this order:
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo build --release
+cargo tree -i raw-window-handle
 cargo test --all
 ```
+
+The fourth is the `wry` and `tao` co-resolution gate. `cargo tree -i raw-window-handle` has to print exactly
+one `raw-window-handle v0.6.2` line: a second line, or another patch, is the nearest-pair contingency, and that
+change has to be recorded in the register before the pins in `Cargo.toml` move. The Ubuntu job runs all five;
+the macOS and Windows jobs run the four that need nothing installed beyond the toolchain.
 
 Three suites are marked `#[ignore]` because they need a display, a reference implementation or a wall clock.
 These are the commands CI runs on Linux:
@@ -341,21 +347,55 @@ accidental divergence fails the suite.
 
 ### How each claim is verified, and what happens when a check disagrees
 
-Every row of the register rests on a check run against the installed 2.0.24, never on recall.
+Every row of the register rests on a check run against the installed 2.0.24, never on recall, and the checks
+are executable: the deviation-register stage of `tests/parity/generate_upstream.sh` reads the release it has
+just installed and asserts each row's upstream column against it. Each check prints one line on stderr naming
+its row, and a contradiction fails the run quoting the row, the value recorded in the register and the value
+the installed package actually gives. DR-20 is the one row that rests on no upstream read — it records a pin
+this project holds for its own MSRV — and `cargo +1.85.0 build --locked` is what checks it.
 
 | Claim class | Check | If the check contradicts the register |
 |-------------|-------|----------------------------------------|
-| CLI surface and option defaults (DR-1, DR-9, DR-11, DR-12) | `mkslides --help`, `mkslides build --help` and `mkslides serve --help` from `target/parity/venv` | The upstream column of the affected rows is corrected. The Rust CLI does not change: the request's CLI table is the contract. |
-| Config keys and defaults (DR-2, DR-5, DR-6, DR-17, DR-18) | Reading `mkslides/config.py` in the installed package | The upstream column is corrected; the contract is unchanged. |
-| Front-matter keys (DR-7) | Reading `FRONTMATTER_ALLOWED_KEYS` and the merge path in the installed `config.py` and `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. If 2.0.24 accepts a flat `theme`, the harness drops its translation step and the decks are compared directly. |
-| Asset paths and payload version (DR-3, DR-13) | Reading `constants.py` (`OUTPUT_ASSETS_DIRNAME`, `REVEALJS_VERSION`) and the `reveal.js/package.json` inside the installed package | The upstream column is corrected; the contract is unchanged. |
-| Single-file output (DR-8) | Reading the destination assignment for the one-file case in `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. |
-| Markdown rendering location (assumption A3) | Reading the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
-| `wry` and `tao` co-resolution (PA-7) | `cargo tree -i raw-window-handle` after resolution, expecting a single 0.6 line reachable from both | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
+| CLI surface and option defaults (DR-1, DR-9, DR-11, DR-12, DR-19; PA-2) | It calls `mkslides.__main__.get_input_path(None)` in a temporary directory holding both `slides/` and `docs/`, then only `docs/`, then neither, and reads that default out of `build --help`. It introspects the `build` and `serve` command objects for `-d/--site-dir` (`site`), `-a/--dev-addr` (`localhost:8000`), `-o/--open` and `--debounce-interval` (`1.0`), and runs `--help`, `build --help` and `serve --help` through `click.testing.CliRunner`. It checks `-v/--verbose` alongside `-V/--version` and `-h/--help`, reads `--version`'s three lines against `VERSION`, `REVEALJS_VERSION` and `HIGHLIGHTJS_THEMES_VERSION`, and reads `-s/--strict`'s help text. | The upstream column of the affected rows is corrected. The Rust CLI does not change: the request's CLI table is the contract. |
+| Config keys and defaults (DR-2, DR-5, DR-6, DR-17, DR-18, DR-21, DR-22; PA-6) | It constructs the installed `Index`, `Slides`, `Config` and `Plugin` dataclasses: `index.title`, the three separator fields, the `revealjs` map, the empty `plugins` default, `Plugin`'s three fields, the seven upstream-only key fields, and `OmegaConf.merge` of a structured `Config` with an unknown key. | The upstream column is corrected; the contract is unchanged. |
+| Front-matter keys (DR-7; PA-1) | It reads `FRONTMATTER_ALLOWED_KEYS` from the installed `config.py`. | The upstream column is corrected; the contract is unchanged. If 2.0.24 accepts a flat `theme`, the harness drops its translation step and the decks are compared directly. |
+| Asset paths and payload version (DR-3, DR-4, DR-13, DR-23; PA-3, PA-4) | It reads `OUTPUT_ASSETS_DIRNAME`, `REVEALJS_VERSION` and `HIGHLIGHTJS_THEMES_VERSION` from the installed `constants.py`, and those two versions out of the installed `reveal.js/package.json` and `highlight.js/build/package.json`. It checks that `assets/reveal.js/dist/plugin/` holds `<name>.js` and `<name>.mjs` for all six plugins and that the packaged slideshow template links `dist/plugin/<name>.js`. It checks `markupgenerator.py` for the `reveal-js` and `highlight-js-themes` children of the assets directory and for an asset-copy destination taken from `self.md_root_path`. It checks that `constants.gather_themes` exists and that `REVEALJS_THEMES_LIST` and `HIGHLIGHTJS_THEMES_LIST` equal the `.css` stems of the installed theme directories. | The upstream column is corrected; the contract is unchanged. |
+| Single-file output (DR-8; PA-5) | It checks the installed `markupgenerator.py` for `destination_path = self.output_directory_path / "index.html"` and for the `md_files[0].destination_path` reassignment. | The upstream column is corrected; the contract is unchanged. |
+| Template variables and index links (DR-14, DR-15, DR-16) | It reads the packaged `index.html.jinja` and `slideshow.html.jinja` and asserts every variable each row names, plus the `?showNotes=true`, `?print-pdf` and `?print-pdf&showNotes=separate-page` link suffixes. | The upstream column is corrected; the contract is unchanged. |
+| Preview transport (DR-10) | It checks that the installed `mkslides/serve.py` is built on `livereload`, a local HTTP server. | The upstream column is corrected; the contract is unchanged. The request's core objective and assumption A1 fix the Webview here. |
+| Markdown rendering location (assumption A3) | It reads the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it. | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
+| `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle`, failing unless exactly one `raw-window-handle v` line appears and it reads `raw-window-handle v0.6.2`. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
+
+Every check but the last is performed on every parity run —
+`PARITY_PYTHON="$(command -v python3)" cargo test --test parity -- --ignored`, which the Ubuntu job in
+`.github/workflows/ci.yml` runs — because the harness runs the stage against the release it has just installed.
 
 Apart from the Markdown row, a contradicting check corrects the upstream column of the
 register and nothing else: AAP A2 makes the request's contract authoritative, so the Rust
 implementation is never changed to follow upstream.
+
+### What the parity comparison normalises
+
+`tests/parity.rs` compares the Markdown each deck page embeds in `<textarea data-template>`. The comparison
+itself normalises line endings and trailing whitespace and nothing else, as AAP 0.5.5 fixes; two steps that
+belong to the page rather than to the deck happen while the body is extracted:
+
+- **The page's own framing is removed when the body is extracted**, one blank line at each end, never more.
+  Upstream's template writes a newline before the body and an indented `</textarea>` after it, and upstream's
+  own front-matter parser has already stripped the deck body at both ends; the template here writes no
+  framing, but the body it embeds still carries the deck file's terminating line break and, for a deck with
+  front matter, the blank line that follows the closing delimiter. Removing that one line per side is what
+  makes the two bodies comparable, and it is capped at one so that a deck which gained or lost a blank line
+  beyond it still compares unequal. What no comparison against upstream can observe is a single leading blank
+  line, because upstream's parser strips it; a second one is caught.
+- **Character references are decoded before the comparison.** This product neutralises a `</textarea>` inside
+  a deck by writing its `<` as `&lt;` (FR-6), while upstream emits the sequence unescaped, so without decoding
+  the same Markdown would compare unequal on that one sequence; a named or numeric reference a template emits
+  for a quote is decoded for the same reason.
+
+Everything else stays outside the comparison, as the comparison scope states: the HTML is not compared byte
+for byte, and neither are the index page's contents, the asset directory names, or anything reveal.js renders
+in the browser.
 
 ### Build-tool and pairing notes
 

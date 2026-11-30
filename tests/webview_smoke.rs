@@ -1,11 +1,12 @@
 //! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
 //!
-//! The six cases here prove **SC-3** — the window opens on the index page, follows a link into a
+//! The seven cases here prove **SC-3** — the window opens on the index page, follows a link into a
 //! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
 //! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
-//! within 2 s at p95 without losing the current slide, invalid front matter shows the in-window
-//! overlay and the fix clears it, and `--no-reload` starts no watcher. `AAP` 0.12.4 states each case;
-//! 0.12.8 runs this file on the Ubuntu job only:
+//! within 2 s at p95 without losing the current slide, a real `serve` picks an edit up in its served
+//! site within the same budget, invalid front matter shows the in-window overlay and the fix clears
+//! it, and `--no-reload` starts no watcher. `AAP` 0.12.4 states each case; 0.12.8 runs this file on
+//! the Ubuntu job only:
 //! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 //!
 //! # Two mechanisms, because a window cannot be scripted from outside
@@ -15,9 +16,13 @@
 //! uses one of two mechanisms:
 //!
 //! * **Mechanism A — the compiled binary as a child process**, used by
-//!   [`sc3_window_close_exits_zero_and_removes_temp_dir`] and by the socket clause of
-//!   [`sc3_window_opens_index_and_navigates`]. Only a separate process has an exit status, a
-//!   temporary site directory of its own and an entry in the host's listening-socket table.
+//!   [`sc3_window_close_exits_zero_and_removes_temp_dir`], by the socket clause of
+//!   [`sc3_window_opens_index_and_navigates`], by [`sc4_edit_reaches_the_served_site_end_to_end`]
+//!   and by the child part of [`sc4_no_reload_skips_watcher`]. Only a separate process has an exit
+//!   status, a temporary site directory of its own and an entry in the host's listening-socket
+//!   table, and only a real `serve` runs the shipped watcher and its 200 ms debounce, which
+//!   [`sc4_edit_reaches_the_served_site_end_to_end`] times by watching the page the child serves
+//!   change.
 //! * **Mechanism B — the in-process harness**, used by every scripted assertion. It builds the
 //!   reference fixture with the library and drives one real `tao` window and `wry` WebView over
 //!   `mkslides://localhost/`, created once and reused with a swapped site root, delegating every
@@ -29,8 +34,13 @@
 //!
 //! Mechanism B reproduces `preview::window`'s only choreography — rebuild, then
 //! `window.__mkslidesClear()`, then `location.reload()`, or the overlay call on failure — so the
-//! reload and overlay cases assert the same script sequence the shipped window sends. The worker's
-//! single-in-flight scheduling is `preview::window`'s own and is observed through Mechanism A.
+//! reload and overlay cases assert the same script sequence the shipped window sends. What it does
+//! not reproduce is the loop around that choreography: the `EventLoopProxy` hop, the worker thread a
+//! rebuild runs on, and the single-in-flight coalescing of a change that arrives mid-rebuild
+//! (`pending` in `preview::window`). No scripted assertion here isolates any of the three. A real
+//! child runs the hop and the worker inside the latency
+//! [`sc4_edit_reaches_the_served_site_end_to_end`] measures; the coalescing needs a second change
+//! inside one rebuild, and no case here produces one.
 //!
 //! # A machine without a display fails, it never skips
 //!
@@ -42,9 +52,10 @@
 //! `xvfb-run -a`, which allocates a free one; `build`-only suites need no display at all.
 //!
 //! `--test-threads=1` is how CI runs this file, because the scripted cases share one real window and
-//! two of them compare `serve`'s temporary directories. It stays a convention rather than a
-//! correctness requirement: every case builds into its own [`TempDir`], [`Harness`] holds an exclusive
-//! lock on the window for its whole run, and the two comparisons hold a second lock.
+//! the cases that inspect `serve`'s temporary directories must not see a sibling's. It stays a
+//! convention rather than a correctness requirement: every case builds into its own [`TempDir`],
+//! [`Harness`] holds an exclusive lock on the window for its whole run, and [`temp_dir_guard`]
+//! serialises the cases that snapshot `serve`'s directories.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -54,7 +65,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tao::dpi::LogicalSize;
 use tao::event::Event;
@@ -72,7 +83,8 @@ use wry::{PageLoadEvent, WebView, WebViewBuilder};
 use mkslides::builder::{build_site, BuildOptions, BuildOutcome};
 use mkslides::config::{self, Config};
 use mkslides::error::{Diagnostics, MkslidesError};
-use mkslides::preview::{protocol, TEMP_DIR_PREFIX};
+use mkslides::preview::{protocol, TEMP_DIR_PREFIX, WATCH_DEBOUNCE};
+use mkslides::watcher::{self, WatchHandle};
 
 /// The committed reference fixture every case is built from (`AAP` 0.12.5).
 const FIXTURE: &str = "tests/fixtures/reference";
@@ -152,6 +164,21 @@ const SOCKET_CLOSE_AFTER_MS: u64 = 5_000;
 
 /// How long the socket clause lets the child settle after its site directory appears.
 const SOCKET_SETTLE: Duration = Duration::from_secs(1);
+
+/// The delay `MKSLIDES_CLOSE_AFTER_MS` gives the two cases that edit a source under a real `serve`.
+///
+/// Long enough for the initial build, one edit and the observation of what it did to the served
+/// site, and short enough that neither case sits on an idle window afterwards.
+const EDIT_CLOSE_AFTER_MS: u64 = 10_000;
+
+/// How long a serving child gets, once its page is on disk, before a case edits a source.
+///
+/// `serve` commits the initial build, builds its event loop and arms the watcher before the window
+/// is created, but only the site directory and the page inside it are visible from outside the
+/// child: an edit written while that setup is still running reaches a directory nobody is watching
+/// yet, and is lost with no event to report. The gap is milliseconds of work in the child, so this
+/// settle is generous, and waiting it out is what makes an edit land on a running watcher.
+const WATCH_ARM_SETTLE: Duration = Duration::from_secs(1);
 
 /// The quiet period the `--no-reload` case waits before it asserts nothing changed (`AAP` 0.12.4).
 const NO_RELOAD_SETTLE: Duration = Duration::from_millis(2_500);
@@ -263,6 +290,27 @@ fn build(input: &Path, site: &Path, live: bool) -> Result<BuildOutcome, Mkslides
     build_site(&options, &mut diagnostics)
 }
 
+/// Arms the watcher `serve` arms, over the paths a build reported, and hands back its notifications.
+///
+/// The debounce is [`WATCH_DEBOUNCE`], the value `src/preview/mod.rs` passes in the shipped command,
+/// so a case that waits on this receiver waits exactly as long as `serve` waits before it rebuilds
+/// (`FR-12`). The callback only forwards on a channel: what a real notification triggers — the
+/// rebuild, the clear and the reload — stays with the case, which is what keeps the measurement
+/// honest without giving the harness a second event loop.
+///
+/// The handle has to outlive every wait, because dropping it stops the watcher and joins its thread
+/// (`FR-12`).
+fn watch(paths: &[PathBuf]) -> (WatchHandle, mpsc::Receiver<()>) {
+    let (changes, notifications) = mpsc::channel();
+    let handle = watcher::spawn(paths, WATCH_DEBOUNCE, move || {
+        // The receiver is gone only once the case has finished and dropped it, which leaves nothing
+        // to deliver and nothing to report.
+        let _ = changes.send(());
+    })
+    .unwrap_or_else(|error| panic!("the watcher `serve` would arm could not start: {error}"));
+    (handle, notifications)
+}
+
 /// Writes `body` to `path`, creating the directories above it.
 fn write(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
@@ -318,11 +366,12 @@ fn serve_temp_dirs() -> BTreeSet<String> {
         .collect()
 }
 
-/// Serialises the two cases that compare `serve`'s temporary directories.
+/// Serialises every case that snapshots `serve`'s temporary directories.
 ///
-/// Those comparisons are set differences, so a directory another case's `serve` creates between the
-/// two snapshots would look like a leak. Holding this guard keeps `--test-threads=1` a convention
-/// rather than a requirement here too.
+/// Those snapshots are set differences, so a directory another case's `serve` creates between the two
+/// would look like a leak — and a case that has to recognise its own child's directory would be
+/// reading a sibling's. Holding this guard keeps `--test-threads=1` a convention rather than a
+/// requirement here too.
 fn temp_dir_guard() -> MutexGuard<'static, ()> {
     static GUARD: Mutex<()> = Mutex::new(());
     GUARD.lock().unwrap_or_else(PoisonError::into_inner)
@@ -334,10 +383,13 @@ fn temp_dir_guard() -> MutexGuard<'static, ()> {
 /// `std::process::Command` rather than through `assert_cmd`: the socket clause attributes listening
 /// sockets by pid and assert_cmd keeps its `Child` private. `dir` is the child's working directory,
 /// so `PATH` defaults to it and its `mkslides.yml` is the config file it reads (`PF-4`).
-fn spawn_serve(dir: &Path, close_after_ms: u64) -> Child {
+/// `extra_args` are appended to `serve`, which is how a case runs the option under test — `--no-reload`
+/// here — instead of a build that only resembles it.
+fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Child {
     let binary = env!("CARGO_BIN_EXE_mkslides");
     Command::new(binary)
         .arg("serve")
+        .args(extra_args)
         .current_dir(dir)
         .env("MKSLIDES_CLOSE_AFTER_MS", close_after_ms.to_string())
         .stdin(Stdio::null())
@@ -408,6 +460,108 @@ fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: D
     }
 }
 
+/// A text no other run of a case can produce, so a served page that carries it is this run's.
+///
+/// Two suites share the host and both spawn `serve`, whose site directories are named from one
+/// prefix; a marker built from this process's id and the clock is how a case finds the directory its
+/// own child built rather than a neighbour's.
+fn unique_text(label: &str) -> String {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("mkslides-smoke-{label}-{}-{epoch}", std::process::id())
+}
+
+/// The temporary site directory `child` built, found by the `marker` its served `a.html` carries.
+///
+/// `serve` names its directory with [`TEMP_DIR_PREFIX`] under `std::env::temp_dir()` and builds into
+/// it before it enters the window loop, so the directory is one of the entries that were not there
+/// before the child started. `marker` says which of them is this child's: the site directories of
+/// other `serve` processes on the host look alike, and only the page inside tells them apart.
+fn served_site_dir(
+    child: &mut Child,
+    baseline: &BTreeSet<String>,
+    marker: &str,
+    timeout: Duration,
+) -> PathBuf {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = take_stderr(child);
+                panic!(
+                    "`mkslides serve` exited with {status} before it served a page carrying \
+                     {marker:?}; stderr: {stderr}"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => panic!("cannot wait for the preview process: {error}"),
+        }
+        for name in serve_temp_dirs().difference(baseline) {
+            let candidate = std::env::temp_dir().join(name);
+            let page = fs::read_to_string(candidate.join("a.html"));
+            if page.is_ok_and(|page| page.contains(marker)) {
+                return candidate;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`mkslides serve` served no page carrying {marker:?} within {timeout:?}");
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Waits until the file `name` in the site `serve` serves carries `wanted`, and returns its text.
+///
+/// Each attempt is a plain read, so a page that does not exist yet or is being replaced by a rebuild
+/// answers "not yet" rather than failing. A child that exits first is a failure here rather than
+/// something to wait out, and a deadline is mandatory so a `serve` that never rebuilds fails instead
+/// of hanging the suite.
+fn await_served_text(
+    child: &mut Child,
+    site: &Path,
+    name: &str,
+    wanted: &str,
+    timeout: Duration,
+) -> String {
+    let path = site.join(name);
+    let deadline = Instant::now() + timeout;
+    let mut last = String::new();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = take_stderr(child);
+                panic!(
+                    "`mkslides serve` exited with {status} before {} carried {wanted:?}; stderr: \
+                     {stderr}",
+                    path.display()
+                );
+            }
+            Ok(None) => {}
+            Err(error) => panic!("cannot wait for the preview process: {error}"),
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.contains(wanted) {
+                return text;
+            }
+            last = text;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{} did not carry {wanted:?} within {timeout:?}; it last held {} bytes",
+                path.display(),
+                last.len()
+            );
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 /// The listening TCP sockets on this host, one line each, with the program that owns them.
 ///
 /// Sampled with `ss -ltnH` before and after the child starts (`AAP` 0.12.4), plus `-p` so that a
@@ -445,7 +599,7 @@ fn assert_serve_opens_no_listening_socket(fixture: &Path) {
     let _serialised = temp_dir_guard();
     let dirs_before = serve_temp_dirs();
     let sockets_before = listening_sockets();
-    let mut child = spawn_serve(fixture, SOCKET_CLOSE_AFTER_MS);
+    let mut child = spawn_serve(fixture, SOCKET_CLOSE_AFTER_MS, &[]);
     let pid = child.id();
 
     // The initial build has to finish before the event loop starts, so the window being up is the
@@ -470,6 +624,58 @@ fn assert_serve_opens_no_listening_socket(fixture: &Path) {
     assert!(
         status.success(),
         "the preview process must exit 0 when its window closes, got {status}; stderr: {stderr}"
+    );
+}
+
+/// Asserts that a real `serve --no-reload` serves a site with no live client and leaves it alone when
+/// a source changes (`AAP` 0.4.1, 0.12.4).
+///
+/// The temporary-directory guard is held for this run only, so the caller can take the window lock
+/// afterwards: [`sc3_window_opens_index_and_navigates`] takes those two the other way round, and no
+/// case may wait for both.
+fn assert_no_reload_child_ignores_edits(input: &Path) {
+    let _serialised = temp_dir_guard();
+    let marker = unique_text("no-reload-owner");
+    write(&input.join("a.md"), &deck(&marker));
+
+    let before = serve_temp_dirs();
+    let mut child = spawn_serve(input, EDIT_CLOSE_AFTER_MS, &["--no-reload"]);
+    await_serve_window(&mut child, &before, SERVE_TIMEOUT);
+    let served = served_site_dir(&mut child, &before, &marker, SERVE_TIMEOUT);
+    // The served page is on disk before the child has finished starting up, so give it the same
+    // settle the end-to-end case does: what this part observes is what the child does after that.
+    thread::sleep(WATCH_ARM_SETTLE);
+
+    let live_client = served.join("__mkslides").join("live.js");
+    assert!(
+        !live_client.exists(),
+        "`serve --no-reload` must serve a site without the live client (FR-10), but {} exists",
+        live_client.display()
+    );
+    let original = await_served_text(&mut child, &served, "a.html", &marker, SERVE_TIMEOUT);
+
+    write(&input.join("a.md"), &deck(&unique_text("no-reload-edit")));
+    thread::sleep(NO_RELOAD_SETTLE);
+
+    let page = served.join("a.html");
+    let after = fs::read_to_string(&page)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", page.display()));
+    assert_eq!(
+        original, after,
+        "`serve --no-reload` starts no watcher (AAP 0.4.1), so an edit must leave the page it serves \
+         byte for byte as it was"
+    );
+    assert!(
+        !live_client.exists(),
+        "`serve --no-reload` must still serve no live client after an edit, but {} exists",
+        live_client.display()
+    );
+
+    let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
+    assert!(
+        status.success(),
+        "`serve --no-reload` must exit 0 when its window closes (FR-2), got {status}; stderr: \
+         {stderr}"
     );
 }
 
@@ -1104,7 +1310,7 @@ fn sc3_window_close_exits_zero_and_removes_temp_dir() {
     let before = serve_temp_dirs();
 
     let started = Instant::now();
-    let mut child = spawn_serve(fixture.path(), CLOSE_AFTER_MS);
+    let mut child = spawn_serve(fixture.path(), CLOSE_AFTER_MS, &[]);
     let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
     let elapsed = started.elapsed();
 
@@ -1130,10 +1336,30 @@ fn sc3_window_close_exits_zero_and_removes_temp_dir() {
 
 /// `SC-4`: an edit reaches the visible slide within 2 s at p95 and the reload keeps the slide.
 ///
-/// The edit, the rebuild and the reload are reproduced here exactly as `preview::window` performs
-/// them (`AAP` 0.9.3): `build_site` into the same site dir, then `window.__mkslidesClear()`, then
-/// `location.reload()`. The worker's single-in-flight scheduling is `preview::window`'s own code and
-/// is observed through Mechanism A in [`sc3_window_close_exits_zero_and_removes_temp_dir`].
+/// # What one sample spans
+///
+/// A sample is timed from the completion of the write to `a.md` to the moment the open page shows
+/// the new text, and the sequence between those two points is the shipped one: the production
+/// watcher, [`mkslides::watcher::spawn`], armed over the paths the initial build reported
+/// ([`BuildOutcome::watch_paths`]) and debounced by [`WATCH_DEBOUNCE`], which is the 200 ms
+/// `src/preview/mod.rs` passes; then the rebuild that notification triggers, then
+/// `window.__mkslidesClear()`, then `location.reload()` (`FR-12`, `AAP` 0.9.3). The debounce is
+/// inside every sample, so the budget is asserted against the wait the shipped command imposes and
+/// not against a rebuild alone.
+///
+/// # What one sample does not span
+///
+/// The `EventLoopProxy` hop that carries a notification into `preview::window`'s loop, and the
+/// hand-off of each rebuild to the worker thread that loop starts. The rebuild itself is inside the
+/// sample — this case runs it inline — but neither the hop nor the hand-off is, because
+/// `preview::window::run` owns an event loop that never returns.
+/// [`sc4_edit_reaches_the_served_site_end_to_end`] covers the whole chain by timing a real `serve`
+/// child's served page instead of the page this case drives.
+///
+/// The single-in-flight coalescing of a change that arrives mid-rebuild (`pending` in
+/// `preview::window`) needs a second change inside one rebuild, and no case here produces one: this
+/// case waits each rebuild out before it writes the next, which is what makes twenty samples twenty
+/// clean measurements.
 ///
 /// Needs a display and a WebView runtime, and on Linux a display server: run it with
 /// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
@@ -1144,9 +1370,12 @@ fn sc4_reload_latency_p95_and_hash_preserved() {
     let input = fixture.path().to_path_buf();
     let workspace = workspace();
     let site = site_dir(&workspace);
-    build(&input, &site, true).unwrap_or_else(|error| {
+    let outcome = build(&input, &site, true).unwrap_or_else(|error| {
         panic!("the reference site must build before it is previewed: {error}")
     });
+    // Armed over the paths `serve` itself would watch, before the first edit, so a sample can only
+    // end once the production watcher has reported the write it belongs to.
+    let (_watch, changes) = watch(&outcome.watch_paths);
 
     let page = Harness::open(&site);
     page.load(ENTRY_DECK);
@@ -1162,11 +1391,26 @@ fn sc4_reload_latency_p95_and_hash_preserved() {
 
     let mut samples: Vec<Duration> = Vec::with_capacity(EDITS);
     for edit in 0..EDITS {
+        // A batch from the edit before this one can still be on its way. One debounce is the longest
+        // it can be late by, so waiting that out and dropping whatever arrived keeps a stale
+        // notification from ending this sample before its own rebuild has started.
+        thread::sleep(WATCH_DEBOUNCE);
+        while changes.try_recv().is_ok() {}
+
         // Every edit carries a text no earlier page holds, so "the new text is visible" cannot be
         // satisfied by the page the reload replaced.
         let sentinel = format!("mkslides-smoke-edit-{edit}");
         write(&input.join("a.md"), &deck(&sentinel));
         let written = Instant::now();
+
+        // The shipped debounce, inside the sample: a write the watcher never reports is a failure
+        // naming the edit, not a reload the case waits out and times as if it had happened.
+        if let Err(error) = changes.recv_timeout(RELOAD_TIMEOUT) {
+            panic!(
+                "edit {edit} did not reach the watcher within {RELOAD_TIMEOUT:?}: {error}; the \
+                 shipped command would never have rebuilt it"
+            );
+        }
 
         build(&input, &site, true)
             .unwrap_or_else(|error| panic!("edit {edit} must build: {error}"));
@@ -1198,6 +1442,64 @@ fn sc4_reload_latency_p95_and_hash_preserved() {
         "the p95 reload latency must stay within {RELOAD_BUDGET:?} (SC-4), but the {rank}th of {} \
          samples took {p95:?}; all samples, sorted: {samples:?}",
         samples.len()
+    );
+}
+
+/// `SC-4` end to end: an edit reaches the site a real `serve` serves within the 2 s budget.
+///
+/// Mechanism A only, and the one case here that times the shipped chain rather than a reproduction
+/// of it. The child arms `src/watcher.rs` over the paths its own build reported and rebuilds from a
+/// worker thread of its own, so the two instants this case records — the completed write to `a.md`
+/// and the child's served `a.html` carrying the new slide — have the watcher thread, the 200 ms
+/// debounce ([`WATCH_DEBOUNCE`]), the `EventLoopProxy` hop and the rebuild worker between them.
+/// What lies beyond the second instant, the clear-and-reload scripting the WebView performs
+/// afterwards, is [`sc4_reload_latency_p95_and_hash_preserved`]'s half of `SC-4`.
+///
+/// The child's site directory is found by a text only this run writes, so a `serve` another suite on
+/// the host is running at the same moment can never be mistaken for this one.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_edit_reaches_the_served_site_end_to_end() {
+    let _serialised = temp_dir_guard();
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let marker = unique_text("owner");
+    write(&input.join("a.md"), &deck(&marker));
+
+    let before = serve_temp_dirs();
+    let mut child = spawn_serve(&input, EDIT_CLOSE_AFTER_MS, &[]);
+    await_serve_window(&mut child, &before, SERVE_TIMEOUT);
+    let served = served_site_dir(&mut child, &before, &marker, SERVE_TIMEOUT);
+    // A lost first edit would read as a slow one, so let the child finish arming its watcher.
+    thread::sleep(WATCH_ARM_SETTLE);
+
+    // The edit is measured from a source write that has already returned, which is the instant
+    // `SC-4`'s budget is about; everything the shipped command does to make it visible follows.
+    let sentinel = unique_text("edit");
+    write(&input.join("a.md"), &deck(&sentinel));
+    let written = Instant::now();
+
+    let served_page = await_served_text(&mut child, &served, "a.html", &sentinel, RELOAD_TIMEOUT);
+    let latency = written.elapsed();
+
+    assert!(
+        latency <= RELOAD_BUDGET,
+        "an edit must reach the site a real `serve` serves within {RELOAD_BUDGET:?} (SC-4), but \
+         a.html took {latency:?} to carry the new slide"
+    );
+    assert!(
+        !served_page.contains(&marker),
+        "the rebuild must replace the page served before the edit, but a.html still carries the text \
+         the earlier deck's last slide held"
+    );
+
+    let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
+    assert!(
+        status.success(),
+        "the preview process must exit 0 when its window closes, got {status}; stderr: {stderr}"
     );
 }
 
@@ -1277,11 +1579,24 @@ fn sc4_overlay_on_invalid_front_matter_then_clears() {
     page.ready();
 }
 
-/// `SC-4`: with `--no-reload` the site carries no live client, so nothing can reload or report.
+/// `SC-4`: with `--no-reload` the site carries no live client and no watcher, so nothing can reload
+/// or report.
 ///
-/// `--no-reload` starts no watcher and builds with `live` unset (`AAP` 0.4.1), and the observable
-/// consequences are exactly what this case checks: no `__mkslides/live.js` in the site, no
-/// `window.__mkslidesError` in the page, and an edited source that leaves the visible slide alone.
+/// `--no-reload` starts no watcher and builds with `live` unset (`AAP` 0.4.1). The observable
+/// consequences are exactly what this case checks, and each mechanism observes the clauses only it
+/// can see:
+///
+/// * **Mechanism A**, a real `serve --no-reload` child ([`assert_no_reload_child_ignores_edits`]):
+///   its temporary site directory carries no `__mkslides/live.js`, and an edited `a.md` leaves the
+///   page the child serves byte for byte as it was, because the watcher that would have rebuilt it
+///   was never started.
+/// * **Mechanism B**, the in-process harness: a build with `live` unset emits no
+///   `__mkslides/live.js`, the page carries no `window.__mkslidesError` and no
+///   `window.__mkslidesClear`, and the visible slide text is unchanged after the same kind of edit,
+///   which is the consequence a reader of the window sees.
+///
+/// Mechanism A runs first, so a host with no display or no WebView runtime fails here — with the
+/// child's own `stderr` in the failure — rather than passing on the scripted half alone.
 ///
 /// Needs a display and a WebView runtime, and on Linux a display server: run it with
 /// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
@@ -1292,6 +1607,10 @@ fn sc4_no_reload_skips_watcher() {
     let input = fixture.path().to_path_buf();
     let workspace = workspace();
     let site = site_dir(&workspace);
+
+    // Mechanism A first, and finished before the harness takes the window lock: the two locks this
+    // file holds are acquired in the opposite order there, and no case may wait for both.
+    assert_no_reload_child_ignores_edits(&input);
 
     build(&input, &site, false).unwrap_or_else(|error| {
         panic!("the reference site must build without the live client: {error}")

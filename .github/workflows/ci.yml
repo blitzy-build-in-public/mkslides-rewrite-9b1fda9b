@@ -39,6 +39,23 @@ jobs:
       - name: Build the release binary
         run: cargo build --release
 
+      # PA-7, the `wry` and `tao` co-resolution row of COMPATIBILITY.md: both crates must
+      # agree on a single raw-window-handle 0.6 line. A second line, or a different
+      # patch, means the request's nearest-pair contingency has been triggered and that
+      # change has to be recorded in COMPATIBILITY.md before the pins in Cargo.toml move.
+      # awk counts, because a `grep -c` that finds nothing exits 1 and would end the step
+      # with a misleading status under the runner's `bash -e`.
+      - name: Check the wry/tao raw-window-handle resolution
+        run: |
+          tree=$(cargo tree -i raw-window-handle)
+          printf '%s\n' "$tree"
+          count=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { n++ } END { print n + 0 }')
+          first=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { print; exit }')
+          if [ "$count" -ne 1 ] || [ "$first" != "raw-window-handle v0.6.2" ]; then
+            echo "PA-7 (COMPATIBILITY.md, 'wry and tao co-resolution'): expected exactly one 'raw-window-handle v' line in v0.6.2; found $count line(s), first '$first'. The nearest-pair contingency must be recorded in COMPATIBILITY.md before the pins move." >&2
+            exit 1
+          fi
+
       - name: Run the default test suite
         run: cargo test --all
 

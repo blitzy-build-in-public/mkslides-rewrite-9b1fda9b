@@ -9,7 +9,9 @@
 //! directory, and compares exactly the three things AAP 0.5.5 says must match:
 //!
 //! 1. the set of deck `.html` paths each build produced;
-//! 2. per deck, the Markdown embedded in `<textarea data-template>`, after normalisation;
+//! 2. per deck, the Markdown embedded in `<textarea data-template>`, compared after normalising
+//!    line endings and trailing whitespace, with the blank lines each page wraps it in removed at
+//!    extraction rather than by the comparison (`AAP` 0.5.5);
 //! 3. per deck, the theme and highlight-theme names, compared as file stems.
 //!
 //! Everything else is explicitly **not** compared, because it belongs to a recorded deviation or to
@@ -118,8 +120,8 @@ fn sc7_parity_reference_fixture() {
         let theirs = read_text(&page_path(&upstream_site, deck));
 
         assert_eq!(
-            embedded_markdown(&ours, deck),
-            embedded_markdown(&theirs, deck),
+            embedded_markdown(&ours, deck, Frame::ThisBuild),
+            embedded_markdown(&theirs, deck, Frame::Upstream),
             "the Markdown embedded in deck '{deck}' differs from upstream mkslides {version}"
         );
         assert_eq!(
@@ -267,26 +269,26 @@ fn build_upstream(interpreter: &str, version: &str) -> PathBuf {
 /// to skip. The input comes from `tests/fixtures/reference/` and never from the harness's
 /// `target/parity/input`, which holds upstream's translated schema (DR-7): this product's contract
 /// is the flat front matter.
+///
+/// The binary is run through `assert_cmd`, which `AAP` 0.7.2 names the harness for the compiled
+/// binary in this suite, with the upstream version attached to the assertion so a failing build is
+/// attributable to the comparison it was made for. The harness script and the interpreter stay on
+/// `std::process::Command` ([`build_upstream`], [`require_cpython`]): neither is the binary under
+/// test, so there is no invocation of it to assert on.
 fn build_rust_site(version: &str) -> (TempDir, PathBuf) {
     let workspace = TempDir::new().expect("a temporary workspace for the reference build");
     let input = workspace.path().join("input");
     copy_tree(&repo_root().join(FIXTURE), &input);
     let site = workspace.path().join("site");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_mkslides"))
+    assert_cmd::Command::new(env!("CARGO_BIN_EXE_mkslides"))
         .current_dir(&input)
         .arg("build")
         .arg("--site-dir")
         .arg(&site)
-        .output()
-        .expect("the mkslides binary runs");
-    assert!(
-        output.status.success(),
-        "the reference build failed (exit {:?}), so there is nothing to compare with upstream \
-         mkslides {version}:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .assert()
+        .append_context("upstream", format!("mkslides {version}"))
+        .success();
     assert!(
         site.is_dir(),
         "the reference build reported success but {} does not exist",
@@ -330,8 +332,36 @@ fn embeds_markdown(html: &str) -> bool {
     find(&html.to_ascii_lowercase(), "<textarea data-template", 0).is_some()
 }
 
-/// Extracts the Markdown a deck page embeds in its `<textarea data-template>`, normalised for
-/// comparison.
+/// How a deck page wraps the Markdown it embeds, and therefore what extraction has to remove.
+///
+/// The comparison `AAP` 0.5.5 fixes is of the deck's Markdown, normalised for line endings and
+/// trailing whitespace. Neither page holds that Markdown untouched, so taking off the boundary
+/// whitespace each page adds is the extraction's job, and what that whitespace is depends on which
+/// tool wrote the page:
+///
+/// * [`Frame::ThisBuild`] — `templates/slide.html.j2` writes
+///   `<textarea data-template>{{ markdown }}</textarea>` with `markdown` passed as a safe string
+///   (FR-6), so the template contributes nothing around the body. What the body does carry besides
+///   the deck's Markdown is the deck file's own framing: the blank line that may follow the closing
+///   front-matter delimiter, and the line break that terminates the file.
+/// * [`Frame::Upstream`] — the packaged `slideshow.html.jinja` writes a line break after the opening
+///   tag and an indented `</textarea>` line after the body, around a body its own front-matter
+///   parser has already stripped at both ends, so its extracted text holds exactly one blank first
+///   line and one whitespace-only last line that are the page's.
+///
+/// Exactly one line goes at each end, never more, and only when it is blank once trailing
+/// whitespace is removed. A blank line the deck keeps beyond the one a page accounts for therefore
+/// still compares unequal, which is what keeps the comparison within `AAP` 0.5.5.
+#[derive(Clone, Copy)]
+enum Frame {
+    /// A deck page this build wrote, from `templates/slide.html.j2`.
+    ThisBuild,
+    /// A deck page upstream `mkslides` wrote, from its packaged `slideshow.html.jinja`.
+    Upstream,
+}
+
+/// Extracts the Markdown a deck page embeds in its `<textarea data-template>`, unframed and
+/// normalised for comparison.
 ///
 /// The scan is hand-written because the dependency list excludes both an HTML parser and a `regex`
 /// crate: it locates `<section data-markdown`, then the `<textarea data-template>` that follows it,
@@ -340,9 +370,13 @@ fn embeds_markdown(html: &str) -> bool {
 /// length as the original because it only folds `A`–`Z`, so an index found there is valid in the
 /// original.
 ///
+/// The extracted text then passes through [`unframe`], which takes off the boundary blank lines
+/// `frame` attributes to the page, then [`decode_entities`], then [`normalise`] — nothing wider
+/// than the normalisation `AAP` 0.5.5 states.
+///
 /// An empty body is a failure rather than an equality: a scanner that matched nothing would
 /// otherwise compare two empty strings and report agreement.
-fn embedded_markdown(html: &str, page: &str) -> String {
+fn embedded_markdown(html: &str, page: &str, frame: Frame) -> String {
     let lowered = html.to_ascii_lowercase();
     let section = find(&lowered, "<section data-markdown", 0).unwrap_or_else(|| {
         panic!("deck '{page}' has no <section data-markdown> to take Markdown from")
@@ -357,7 +391,8 @@ fn embedded_markdown(html: &str, page: &str) -> String {
         panic!("the <textarea data-template> of deck '{page}' has no closing </textarea>")
     });
 
-    let body = normalise(&decode_entities(&html[body_start..body_end]));
+    let unframed = unframe(&html[body_start..body_end], page, frame);
+    let body = normalise(&decode_entities(&unframed));
     assert!(
         !body.is_empty(),
         "deck '{page}' embeds an empty Markdown body, so nothing was compared"
@@ -365,25 +400,46 @@ fn embedded_markdown(html: &str, page: &str) -> String {
     body
 }
 
-/// Normalises an extracted body so that differences of layout and line endings do not count.
+/// Takes off the boundary blank lines `frame` attributes to the page or to the deck file.
 ///
-/// Two normalisations, each of them a difference the surrounding HTML template produces rather than
-/// a difference in the Markdown:
-///
-/// * Trailing whitespace is stripped from every line, which is also what turns a CRLF line ending
-///   into LF: the `\r` is the line's trailing whitespace. Upstream may be checked out on Windows, so
-///   the comparison must never see a line-ending difference (AAP 0.5.5).
-/// * Leading and trailing blank lines are dropped. Upstream's template emits a newline before the
-///   body and an indented `</textarea>` after it, so its extracted text carries a blank first line
-///   and an indentation-only last line that are the template's, not the author's.
-fn normalise(body: &str) -> String {
-    let lines: Vec<&str> = body.split('\n').map(str::trim_end).collect();
-    let first = lines.iter().position(|line| !line.is_empty());
-    let last = lines.iter().rposition(|line| !line.is_empty());
-    match (first, last) {
-        (Some(first), Some(last)) => lines[first..=last].join("\n"),
-        _ => String::new(),
+/// One line goes at each end, and only when it is blank — empty once trailing whitespace is
+/// removed — so nothing the author wrote inside the Markdown is touched. Under
+/// [`Frame::Upstream`] both of them must be there: if either is missing, upstream's template no
+/// longer writes the framing this rule assumes, and the test fails naming the deck instead of
+/// comparing two bodies extracted under a stale assumption.
+fn unframe(body: &str, page: &str, frame: Frame) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let leading = lines.len() > 1 && lines.first().is_some_and(|line| line.trim_end().is_empty());
+    let start = usize::from(leading);
+    let trailing =
+        lines.len() - start > 1 && lines.last().is_some_and(|line| line.trim_end().is_empty());
+    let end = lines.len() - usize::from(trailing);
+
+    if matches!(frame, Frame::Upstream) {
+        assert!(
+            leading && trailing,
+            "deck '{page}' was written by upstream mkslides, whose template is expected to put a \
+             blank first line and a whitespace-only last line around the Markdown; it no longer \
+             does, so the framing this comparison removes has changed and the two bodies cannot be \
+             compared"
+        );
     }
+    lines[start..end].join("\n")
+}
+
+/// Normalises an extracted body for comparison: line endings and trailing whitespace, nothing else.
+///
+/// Trailing whitespace is stripped from every line, which is also what turns a CRLF line ending
+/// into LF: the `\r` is the line's trailing whitespace. Upstream may be checked out on Windows, so
+/// the comparison must never see a line-ending difference (`AAP` 0.5.5). Nothing is added or
+/// dropped at either end here — the blank lines the two pages wrap the Markdown in were removed by
+/// [`unframe`] at extraction — so a deck that gained or lost a blank line inside its Markdown, or a
+/// second one at either end, still compares unequal.
+fn normalise(body: &str) -> String {
+    body.split('\n')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Restores the character references a page may carry, so the comparison sees the author's text.

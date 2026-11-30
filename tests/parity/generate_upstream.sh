@@ -11,6 +11,11 @@
 # accepts only `slides`, `revealjs` and `plugins` there. A key the translator does not
 # know is a hard failure naming the key and its line, never a silent drop.
 #
+# It also re-checks the upstream column of COMPATIBILITY.md's deviation register against
+# the release it has just installed, so a pinned upstream that renamed a constant, moved
+# a default or changed a template fails the parity run instead of leaving the register
+# silently stale.
+#
 # It installs nothing globally, writes only under target/parity/, keeps stdout empty,
 # and never skips: a missing or too-old interpreter, a failed install and a failed
 # upstream build are all exit 1 with a diagnostic on stderr.
@@ -157,6 +162,600 @@ fi
 
 "$VENV/bin/mkslides" --version >&2 ||
     fail "the mkslides $UPSTREAM_VERSION entry point failed to report its version"
+
+# --- Deviation register claims ---------------------------------------------------
+#
+# COMPATIBILITY.md's register records what upstream does in its upstream column. This
+# stage reads the same facts back out of the release just installed, so a pin that
+# renamed a constant, moved a default or changed a template fails the parity run here
+# instead of leaving that column silently stale. Each check prints one line on stderr
+# naming its register row; a contradiction names the row, quotes the value the register
+# records and the value the installed package gives, and exits 1. The stage writes
+# nothing to disk and nothing to stdout, so target/parity/ still holds only venv, input
+# and upstream. DR-20 is the one row no upstream read can settle — it records a pin this
+# project holds for its own MSRV, and README.md says what checks it instead.
+
+"$VENV/bin/python" - "$UPSTREAM_VERSION" <<'PY' || fail "the deviation register claims do not hold for mkslides $UPSTREAM_VERSION"
+"""Re-read COMPATIBILITY.md's deviation register out of the installed upstream release.
+
+`COMPATIBILITY.md` records what upstream `mkslides` 2.0.24 does; this stage reads the
+same facts back out of the release the harness has just installed, so a pinned release
+that renamed a constant, moved a default or changed its templates fails the parity run
+instead of leaving the register's upstream column silently stale. Every check prints
+one line on stderr naming its register row; a contradiction quotes the row, the value
+the register records and the value the installed package gives, and names that column
+as what must be corrected. Nothing is written to disk and stdout stays empty.
+"""
+
+import dataclasses
+import importlib.resources as resources
+import inspect
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from click.testing import CliRunner
+from omegaconf import OmegaConf
+
+import mkslides.__main__ as upstream_main
+import mkslides.config as upstream_config
+import mkslides.constants as upstream_constants
+import mkslides.markupgenerator as upstream_markupgenerator
+import mkslides.serve as upstream_serve
+
+PLUGIN_NAMES = ("highlight", "markdown", "math", "notes", "search", "zoom")
+
+INDEX_TEMPLATE_VARIABLES = (
+    "favicon",
+    "theme",
+    "title",
+    "navtree",
+    "build_datetime",
+    "enable_footer",
+)
+
+DECK_TEMPLATE_VARIABLES = (
+    "favicon",
+    "theme",
+    "highlight_theme",
+    "title",
+    "revealjs_path",
+    "markdown_data_options",
+    "markdown",
+    "revealjs_config",
+    "plugins",
+)
+
+INDEX_LINK_SUFFIXES = (
+    "?showNotes=true",
+    "?print-pdf",
+    "?print-pdf&showNotes=separate-page",
+)
+
+UPSTREAM_ONLY_KEYS = (
+    ("index", upstream_config.Index, ("favicon", "theme", "nav", "enable_footer")),
+    ("slides", upstream_config.Slides, ("charset", "preprocess_script", "title")),
+)
+
+
+def contradict(row, recorded, installed):
+    """Report the register row the installed release contradicts, and stop the harness."""
+    sys.stderr.write(
+        "generate_upstream.sh: error: register check %s contradicts COMPATIBILITY.md: "
+        "the register records %s; the installed mkslides %s gives %s. "
+        "Correct that row's upstream column in COMPATIBILITY.md.\n"
+        % (row, recorded, upstream_constants.VERSION, installed)
+    )
+    raise SystemExit(1)
+
+
+def confirm(row, recorded):
+    """Report the one register row this check settled."""
+    sys.stderr.write("generate_upstream.sh: register check %s holds: %s\n" % (row, recorded))
+
+
+def same(row, recorded, expected, actual):
+    """Fail the row unless the installed release gives `expected`."""
+    if actual != expected:
+        contradict(row, recorded, repr(actual))
+
+
+def packaged_text(*parts):
+    """Read a file the installed package ships, as UTF-8 text."""
+    return resources.files("mkslides").joinpath(*parts).read_text(encoding="utf-8")
+
+
+def css_stems(*parts):
+    """Return the sorted stems of the `.css` files in a directory the package ships."""
+    directory = resources.files("mkslides").joinpath(*parts)
+    return sorted(
+        Path(entry.name).stem
+        for entry in directory.iterdir()
+        if entry.name.endswith(".css")
+    )
+
+
+def collapsed(source):
+    """Return `source` with every run of whitespace reduced to one space."""
+    return " ".join(source.split())
+
+
+def field_names(dataclass_type):
+    """Return the dataclass field names of `dataclass_type`, in declaration order."""
+    return [field.name for field in dataclasses.fields(dataclass_type)]
+
+
+def option_declaring(command, declaration):
+    """Return the click option of `command` that declares `declaration`, or None."""
+    for parameter in command.params:
+        if declaration in getattr(parameter, "opts", ()):
+            return parameter
+    return None
+
+
+def help_text(row, *args):
+    """Return the text of `mkslides <args> --help`, run in process, failing the row otherwise."""
+    result = CliRunner().invoke(upstream_main.cli, list(args) + ["--help"])
+    if result.exit_code != 0:
+        contradict(
+            row,
+            "the sub-command prints its help and exits 0",
+            "exit %d from '%s'" % (result.exit_code, " ".join(("mkslides",) + args)),
+        )
+    return result.output
+
+
+def check_default_path():
+    """DR-1 / PA-2: the default PATH is `slides/`, then `docs/`, else an error."""
+    row = "DR-1 / PA-2"
+    recorded = "the default PATH is slides/, then docs/, else an error"
+    with tempfile.TemporaryDirectory() as root:
+        slides = Path(root) / "slides"
+        docs = Path(root) / "docs"
+        slides.mkdir()
+        docs.mkdir()
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            same(row, recorded, slides.resolve(), upstream_main.get_input_path(None))
+            slides.rmdir()
+            same(row, recorded, docs.resolve(), upstream_main.get_input_path(None))
+            docs.rmdir()
+            try:
+                upstream_main.get_input_path(None)
+            except FileNotFoundError:
+                pass
+            else:
+                contradict(row, recorded, "a path although neither directory exists")
+        finally:
+            os.chdir(previous)
+    if "default to 'slides', or 'docs'" not in help_text(row, "build"):
+        contradict(row, recorded, "a build --help that names no such default")
+    confirm(row, recorded)
+
+
+def check_index_title():
+    """DR-2: the `index.title` default is `Index`."""
+    row = "DR-2"
+    recorded = "the index.title default is Index"
+    same(row, recorded, "Index", upstream_config.Index().title)
+    confirm(row, recorded)
+
+
+def check_payload():
+    """DR-3: reveal.js 6.0.2 with the full highlight.js 11.12.0 theme set."""
+    row = "DR-3"
+    recorded = "reveal.js 6.0.2 with the full highlight.js 11.12.0 theme set"
+    reveal_package = json.loads(packaged_text("assets", "reveal.js", "package.json"))
+    highlight_package = json.loads(
+        packaged_text("assets", "highlight.js", "build", "package.json")
+    )
+    same(
+        row,
+        recorded,
+        upstream_constants.REVEALJS_VERSION,
+        reveal_package.get("version", "no version field"),
+    )
+    same(
+        row,
+        recorded,
+        upstream_constants.HIGHLIGHTJS_THEMES_VERSION,
+        highlight_package.get("version", "no version field"),
+    )
+    same(row, recorded, "6.0.2", upstream_constants.REVEALJS_VERSION)
+    same(row, recorded, "11.12.0", upstream_constants.HIGHLIGHTJS_THEMES_VERSION)
+    highlight_count = len(upstream_constants.HIGHLIGHTJS_THEMES_LIST)
+    reveal_count = len(upstream_constants.REVEALJS_THEMES_LIST)
+    if highlight_count <= reveal_count:
+        contradict(
+            row,
+            recorded,
+            "a highlight theme set of %d, no larger than the %d reveal.js themes"
+            % (highlight_count, reveal_count),
+        )
+    confirm(row, recorded)
+
+
+def check_plugin_layout():
+    """DR-4: `dist/plugin/<name>.js` and `.mjs` for the six plugins, linked by the deck template."""
+    row = "DR-4"
+    recorded = (
+        "dist/plugin/<name>.js and dist/plugin/<name>.mjs for the six plugins, "
+        "with the deck template linking dist/plugin/<name>.js"
+    )
+    shipped = {
+        entry.name
+        for entry in resources.files("mkslides")
+        .joinpath("assets", "reveal.js", "dist", "plugin")
+        .iterdir()
+    }
+    deck_template = packaged_text("assets", "templates", "slideshow.html.jinja")
+    for name in PLUGIN_NAMES:
+        for suffix in (".js", ".mjs"):
+            if name + suffix not in shipped:
+                contradict(row, recorded, "no dist/plugin/%s%s" % (name, suffix))
+        if "dist/plugin/%s.js" % name not in deck_template:
+            contradict(
+                row,
+                recorded,
+                "a deck template that links no dist/plugin/%s.js" % name,
+            )
+    confirm(row, recorded)
+
+
+def check_plugin_config():
+    """DR-5 / PA-6 / DR-22: `Plugin`'s three fields and the empty `plugins` default."""
+    row = "DR-5 / PA-6 / DR-22"
+    recorded = (
+        "Plugin holds exactly name, extra_css and extra_javascript, "
+        "and the plugins default is an empty list"
+    )
+    same(
+        row,
+        recorded,
+        ["name", "extra_css", "extra_javascript"],
+        field_names(upstream_config.Plugin),
+    )
+    same(row, recorded, [], upstream_config.Config().plugins)
+    confirm(row, recorded)
+
+
+def check_separator_defaults():
+    """DR-6: all three separator defaults are null."""
+    row = "DR-6"
+    recorded = "all three separator defaults are null"
+    slides = upstream_config.Slides()
+    for name in ("separator", "separator_vertical", "separator_notes"):
+        same(row, recorded, None, getattr(slides, name))
+    confirm(row, recorded)
+
+
+def check_front_matter_keys():
+    """DR-7 / PA-1: `FRONTMATTER_ALLOWED_KEYS` is the three upstream keys."""
+    row = "DR-7 / PA-1"
+    recorded = 'FRONTMATTER_ALLOWED_KEYS is ["slides", "revealjs", "plugins"]'
+    same(
+        row,
+        recorded,
+        ["slides", "revealjs", "plugins"],
+        list(upstream_config.FRONTMATTER_ALLOWED_KEYS),
+    )
+    confirm(row, recorded)
+
+
+def check_single_file_output():
+    """DR-8 / PA-5: a single-file PATH is always written to `index.html`."""
+    row = "DR-8 / PA-5"
+    recorded = "a single-file PATH is always written to index.html"
+    source = inspect.getsource(upstream_markupgenerator)
+    for assignment in (
+        'destination_path = self.output_directory_path / "index.html"',
+        'md_files[0].destination_path = self.output_directory_path / "index.html"',
+    ):
+        if assignment not in source:
+            contradict(row, recorded, "no assignment reading '%s'" % assignment)
+    confirm(row, recorded)
+
+
+def check_serve_options():
+    """DR-9: `build`'s site dir and `serve`'s three options, with their defaults."""
+    row = "DR-9"
+    recorded = (
+        "build's -d/--site-dir defaults to site, and serve has -a/--dev-addr defaulting "
+        "to localhost:8000, -o/--open and --debounce-interval defaulting to 1.0"
+    )
+    build = upstream_main.cli.commands["build"]
+    serve = upstream_main.cli.commands["serve"]
+    site_dir = option_declaring(build, "--site-dir")
+    if site_dir is None:
+        contradict(row, recorded, "a build command without -d/--site-dir")
+    same(row, recorded, "site", site_dir.default)
+    dev_addr = option_declaring(serve, "--dev-addr")
+    if dev_addr is None:
+        contradict(row, recorded, "a serve command without -a/--dev-addr")
+    same(row, recorded, "localhost:8000", dev_addr.default)
+    if option_declaring(serve, "--open") is None:
+        contradict(row, recorded, "a serve command without -o/--open")
+    debounce = option_declaring(serve, "--debounce-interval")
+    if debounce is None:
+        contradict(row, recorded, "a serve command without --debounce-interval")
+    same(row, recorded, 1.0, debounce.default)
+
+    build_help = help_text(row, "build")
+    serve_help = help_text(row, "serve")
+    if "[default: site]" not in build_help:
+        contradict(row, recorded, "a build --help without the site default")
+    for declaration in ("-a, --dev-addr", "-o, --open", "--debounce-interval"):
+        if declaration not in serve_help:
+            contradict(row, recorded, "a serve --help without %s" % declaration)
+    if "[default: localhost:8000]" not in serve_help:
+        contradict(row, recorded, "a serve --help without the dev-addr default")
+    confirm(row, recorded)
+
+
+def check_preview_transport():
+    """DR-10: `serve` is a local HTTP server, built on `livereload`."""
+    row = "DR-10"
+    recorded = "the preview transport is a local HTTP server (livereload)"
+    if "livereload" not in inspect.getsource(upstream_serve):
+        contradict(row, recorded, "a serve module that does not use livereload")
+    confirm(row, recorded)
+
+
+def check_global_options():
+    """DR-11: `-v/--verbose` in addition to `-V/--version` and `-h/--help`."""
+    row = "DR-11"
+    recorded = "the group carries -v/--verbose in addition to -V/--version and -h/--help"
+    if option_declaring(upstream_main.cli, "--verbose") is None:
+        contradict(row, recorded, "a group without -v/--verbose")
+    group_help = help_text(row)
+    for declaration in ("-v, --verbose", "-V, --version", "-h, --help"):
+        if declaration not in group_help:
+            contradict(row, recorded, "a group --help without %s" % declaration)
+    confirm(row, recorded)
+
+
+def check_version_output(pinned):
+    """DR-12: `--version` prints three lines carrying the three version constants."""
+    row = "DR-12"
+    recorded = (
+        "--version prints three lines carrying the mkslides, reveal.js and "
+        "highlight.js themes versions"
+    )
+    same(row, recorded, pinned, upstream_constants.VERSION)
+    result = CliRunner().invoke(upstream_main.cli, ["--version"])
+    if result.exit_code != 0:
+        contradict(row, recorded, "exit %d from --version" % result.exit_code)
+    lines = result.output.splitlines()
+    if len(lines) != 3:
+        contradict(row, recorded, "%d lines from --version" % len(lines))
+    for version in (
+        upstream_constants.VERSION,
+        upstream_constants.REVEALJS_VERSION,
+        upstream_constants.HIGHLIGHTJS_THEMES_VERSION,
+    ):
+        if version not in result.output:
+            contradict(row, recorded, "a --version output without %s" % version)
+    confirm(row, recorded)
+
+
+def check_asset_paths():
+    """DR-13 / PA-3: assets under `mkslides-assets/` with the two child directories."""
+    row = "DR-13 / PA-3"
+    recorded = (
+        "assets are written under mkslides-assets/, reveal.js into a reveal-js child "
+        "and the highlight themes into a highlight-js-themes child"
+    )
+    same(row, recorded, "mkslides-assets", upstream_constants.OUTPUT_ASSETS_DIRNAME)
+    source = collapsed(inspect.getsource(upstream_markupgenerator))
+    for snippet in (
+        'self.output_assets_path / "reveal-js"',
+        'self.output_assets_path / "highlight-js-themes"',
+    ):
+        if snippet not in source:
+            contradict(row, recorded, "no '%s' in markupgenerator" % snippet)
+    confirm(row, recorded)
+
+
+def check_index_template():
+    """DR-14: the index template's variable set."""
+    row = "DR-14"
+    recorded = "the index template carries %s" % ", ".join(INDEX_TEMPLATE_VARIABLES)
+    template = packaged_text("assets", "templates", "index.html.jinja")
+    missing = [name for name in INDEX_TEMPLATE_VARIABLES if name not in template]
+    if missing:
+        contradict(row, recorded, "an index template without %s" % ", ".join(missing))
+    confirm(row, recorded)
+
+
+def check_deck_template():
+    """DR-15: the deck template's variable set."""
+    row = "DR-15"
+    recorded = "the deck template carries %s" % ", ".join(DECK_TEMPLATE_VARIABLES)
+    template = packaged_text("assets", "templates", "slideshow.html.jinja")
+    missing = [name for name in DECK_TEMPLATE_VARIABLES if name not in template]
+    if missing:
+        contradict(row, recorded, "a deck template without %s" % ", ".join(missing))
+    confirm(row, recorded)
+
+
+def check_index_links():
+    """DR-16: the index template's notes and PDF links."""
+    row = "DR-16"
+    recorded = "the index template links %s" % ", ".join(INDEX_LINK_SUFFIXES)
+    template = packaged_text("assets", "templates", "index.html.jinja")
+    missing = [suffix for suffix in INDEX_LINK_SUFFIXES if suffix not in template]
+    if missing:
+        contradict(row, recorded, "an index template without %s" % ", ".join(missing))
+    confirm(row, recorded)
+
+
+def rejects_unknown_key():
+    """Return True when the structured-config merge refuses an unknown top-level key."""
+    try:
+        OmegaConf.merge(OmegaConf.structured(upstream_config.Config), {"unknown_key": 1})
+    except Exception:  # any rejection settles the row; an accepted key contradicts it
+        return True
+    return False
+
+
+def check_unknown_config_key():
+    """DR-17: an unknown top-level config key is a hard error."""
+    row = "DR-17"
+    recorded = "an unknown top-level config key is a hard error"
+    if not rejects_unknown_key():
+        contradict(row, recorded, "a merge that accepts an unknown top-level key")
+    confirm(row, recorded)
+
+
+def check_upstream_only_keys():
+    """DR-18: the seven upstream-only config keys exist as dataclass fields."""
+    row = "DR-18"
+    recorded = (
+        "index.favicon, index.theme, index.nav, index.enable_footer, slides.charset, "
+        "slides.preprocess_script and slides.title are supported"
+    )
+    for section, dataclass_type, names in UPSTREAM_ONLY_KEYS:
+        fields = field_names(dataclass_type)
+        for name in names:
+            if name not in fields:
+                contradict(row, recorded, "no %s.%s field" % (section, name))
+    confirm(row, recorded)
+
+
+def check_strict_help():
+    """DR-19: `--strict` escalates only a relative link that cannot be resolved."""
+    row = "DR-19"
+    recorded = (
+        "build's -s/--strict help limits escalation to a relative link that cannot "
+        "be resolved"
+    )
+    build_help = help_text(row, "build")
+    if "-s, --strict" not in build_help:
+        contradict(row, recorded, "a build --help without -s/--strict")
+    if "a relative link cannot be resolved" not in build_help:
+        contradict(row, recorded, "a --strict help text without that limit")
+    confirm(row, recorded)
+
+
+def check_revealjs_default():
+    """DR-21: the `revealjs` default is `{history: true, slideNumber: "c/t"}`."""
+    row = "DR-21"
+    recorded = 'the revealjs default is {"history": true, "slideNumber": "c/t"}'
+    same(
+        row,
+        recorded,
+        {"history": True, "slideNumber": "c/t"},
+        dict(upstream_config.Config().revealjs),
+    )
+    confirm(row, recorded)
+
+
+def check_asset_root():
+    """DR-23: non-Markdown assets are copied to a path taken from the source root."""
+    row = "DR-23"
+    recorded = "referenced assets are resolved against the source root and copied"
+    source = collapsed(inspect.getsource(upstream_markupgenerator))
+    if (
+        "destination_path = self.output_directory_path / file.relative_to( "
+        "self.md_root_path, )"
+    ) not in source:
+        contradict(
+            row,
+            recorded,
+            "an asset-copy destination that is not derived from self.md_root_path",
+        )
+    confirm(row, recorded)
+
+
+def check_theme_lists():
+    """PA-4: theme names are enumerated from the installed theme directories."""
+    row = "PA-4"
+    recorded = (
+        "theme names are enumerated at runtime by constants.gather_themes from "
+        "dist/theme and from highlight.js's styles directory"
+    )
+    if not hasattr(upstream_constants, "gather_themes"):
+        contradict(row, recorded, "no constants.gather_themes")
+    reveal_dir = resources.files("mkslides").joinpath(
+        "assets", "reveal.js", "dist", "theme"
+    )
+    gathered = sorted(upstream_constants.gather_themes(reveal_dir))
+    same(row, recorded, css_stems("assets", "reveal.js", "dist", "theme"), gathered)
+    same(
+        row,
+        recorded,
+        gathered,
+        sorted(upstream_constants.REVEALJS_THEMES_LIST),
+    )
+    same(
+        row,
+        recorded,
+        css_stems("assets", "highlight.js", "build", "styles"),
+        sorted(upstream_constants.HIGHLIGHTJS_THEMES_LIST),
+    )
+    confirm(row, recorded)
+
+
+def check_client_side_markdown():
+    """A3: the deck template embeds the Markdown in `textarea data-template`."""
+    row = "A3"
+    recorded = (
+        "the deck template embeds the Markdown in a textarea data-template, so "
+        "reveal.js renders it in the browser"
+    )
+    template = packaged_text("assets", "templates", "slideshow.html.jinja")
+    opening = template.find("<textarea data-template>")
+    closing = template.find("</textarea>", opening + 1)
+    if opening < 0 or closing < 0:
+        contradict(row, recorded, "a deck template without a textarea data-template")
+    if template.count("{{ markdown }}") != 1:
+        contradict(
+            row,
+            recorded,
+            "%d occurrences of the markdown variable" % template.count("{{ markdown }}"),
+        )
+    if "{{ markdown }}" not in template[opening:closing]:
+        contradict(row, recorded, "the markdown variable outside the textarea")
+    confirm(row, recorded)
+
+
+def main(argv):
+    if len(argv) != 2:
+        sys.stderr.write(
+            "generate_upstream.sh: error: the deviation register stage expects one "
+            "argument, the installed upstream version\n"
+        )
+        raise SystemExit(1)
+    check_default_path()
+    check_index_title()
+    check_payload()
+    check_plugin_layout()
+    check_plugin_config()
+    check_separator_defaults()
+    check_front_matter_keys()
+    check_single_file_output()
+    check_serve_options()
+    check_preview_transport()
+    check_global_options()
+    check_version_output(argv[1])
+    check_asset_paths()
+    check_index_template()
+    check_deck_template()
+    check_index_links()
+    check_unknown_config_key()
+    check_upstream_only_keys()
+    check_strict_help()
+    check_revealjs_default()
+    check_asset_root()
+    check_theme_lists()
+    check_client_side_markdown()
+
+
+main(sys.argv)
+PY
 
 # --- target/parity/input/ --------------------------------------------------------
 #
