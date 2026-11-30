@@ -152,6 +152,10 @@ impl ServeOptions {
 ///    uses it rather than never (`FR-12`); a failed rebuild retargets nothing, leaving the last good
 ///    site's watch set beside the site itself.
 ///
+/// The window owns the watcher below, because it is the frame that ends the process: its teardown
+/// drops the handle — stopping the debouncer and joining both of the watcher's threads — before it
+/// removes the temporary site directory, so no callback outlives the tree it reports on (`AAP 0.9.1`).
+///
 /// # Errors
 ///
 /// Returns the initial build's diagnostic — `D-1`, `D-4`, `D-7`, `D-12`, `D-13`, `D-14` or an
@@ -191,13 +195,13 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
     // server answers exits 1 with the guidance line instead of panicking at exit 101.
     let event_loop = window::build_event_loop()?;
 
-    // This is the only thing that ever sends `CustomEvent::Changed` (AAP 0.9.2). The handle is
-    // bound rather than dropped: while it lives the watcher keeps watching, and it must stay alive
-    // until the loop takes over, which is why this local is never dropped early. The route to the
-    // watcher's tracked set travels beside it: it is `Some` exactly when a watcher started, so a
-    // rebuild retargets the watcher that exists and nothing at all under `--no-reload` or after
-    // `D-17` (`FR-12`).
-    let (_watcher, tracked) = if options.no_reload {
+    // This is the only thing that ever sends `CustomEvent::Changed` (AAP 0.9.2). The handle travels
+    // into the window below rather than staying here: this frame never runs again, so the window's
+    // teardown is the only place the watcher can be stopped, and it drops the handle before it
+    // removes the served tree. The route to the watcher's tracked set travels beside it: it is
+    // `Some` exactly when a watcher started, so a rebuild retargets the watcher that exists and
+    // nothing at all under `--no-reload` or after `D-17` (`FR-12`).
+    let (watcher, tracked) = if options.no_reload {
         (None, None)
     } else {
         let proxy = event_loop.create_proxy();
@@ -229,8 +233,9 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
 
     // Nothing follows the hand-off: `run` ends the process from inside the event loop, so the
     // temporary directory is removed and the watcher stopped by that loop's teardown rather than by
-    // a destructor of this frame, which never runs (AAP 0.3.2, 0.9.1). The `TempDir` moves into
-    // the window for exactly that reason; do not close it here.
+    // a destructor of this frame, which never runs (AAP 0.3.2, 0.9.1). The `TempDir` and the
+    // `WatchHandle` both move into the window for exactly that reason; do not close or drop either
+    // here.
     //
     // The window receives the `-f` argument, not the path this run resolved from it: a rebuild
     // re-resolves the default itself, so a default `mkslides.yml` deleted while serving falls back
@@ -245,6 +250,7 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
         strict: options.strict,
         live: !options.no_reload,
         tracked,
+        watcher,
     })
 }
 

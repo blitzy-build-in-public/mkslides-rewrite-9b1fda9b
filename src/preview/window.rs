@@ -82,7 +82,7 @@ use crate::builder::{build_site, BuildOptions, BuildOutcome};
 use crate::config::{load, report_unknown_keys};
 use crate::error::{report_error, Diagnostics, MkslidesError, Warning};
 use crate::preview::protocol;
-use crate::watcher::TrackedSet;
+use crate::watcher::{TrackedSet, WatchHandle};
 
 /// The OS window title.
 ///
@@ -202,10 +202,10 @@ pub enum CustomEvent {
 /// `src/preview/mod.rs` builds the event loop, because the watcher must be armed with a proxy that
 /// only exists once the loop has been built, while the loop itself cannot start until the site and
 /// the watcher are ready. It builds the initial site, creates the temporary directory and passes
-/// both here, along with the four inputs every rebuild reuses and the route to the armed watcher's
-/// tracked set. The configuration is not among them: `rebuild_options` re-reads the config file on
-/// every rebuild, so what travels here is the `-f` argument that selects it, not the values read from
-/// it (`FR-12`).
+/// both here, along with the four inputs every rebuild reuses, the armed watcher itself and the
+/// route to its tracked set. The configuration is not among them: `rebuild_options` re-reads the
+/// config file on every rebuild, so what travels here is the `-f` argument that selects it, not the
+/// values read from it (`FR-12`).
 #[derive(Debug)]
 pub struct WindowConfig {
     /// The typed loop, already built so an `EventLoopProxy` could be handed to the watcher.
@@ -248,6 +248,14 @@ pub struct WindowConfig {
     /// custom template or a referenced local asset the configuration names only after startup is
     /// watched from the rebuild that reads it instead of never (`FR-12`).
     pub tracked: Option<TrackedSet>,
+
+    /// The running watcher itself, `None` in the same two cases as [`WindowConfig::tracked`] (`FR-12`).
+    ///
+    /// It travels here for the teardown and for nothing else. This window is what ends the process,
+    /// so it is the only frame whose teardown can stop the watcher: dropping the handle stops the
+    /// debouncer and joins both threads the watcher owns, so no callback can run once the WebView is
+    /// gone and while the served tree is being removed (`AAP 0.9.1`).
+    pub watcher: Option<WatchHandle>,
 }
 
 /// Owns the preview window until the user closes it (`FR-2`).
@@ -281,6 +289,7 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
         strict,
         live,
         tracked,
+        watcher,
     } = cfg;
 
     // The window must outlive the WebView, and both may only be touched from this thread. Neither
@@ -310,6 +319,7 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
         strict,
         live,
         tracked,
+        watcher,
         building: false,
         pending: false,
     };
@@ -669,12 +679,12 @@ type RebuildResult = Result<BuildOutcome, String>;
 
 /// Everything the event loop carries from one iteration to the next.
 ///
-/// One instance lives for the whole loop, owned by the closure [`run`] hands to `tao`. The WebView
-/// and the temporary site directory sit in `Option`s so the teardown path can take them and drop
-/// them in the order the platform requires. Those two `Option`s are also the whole of the loop's
-/// teardown state: the `TempDir` is `Some` from construction until the teardown takes it, so its
-/// absence is what makes a second close event a no-op, and `building`/`pending` are the only flags
-/// kept beside it (AAP 0.9.2).
+/// One instance lives for the whole loop, owned by the closure [`run`] hands to `tao`. The WebView,
+/// the running watcher and the temporary site directory sit in `Option`s so the teardown path can
+/// take them and drop them in the order the platform requires: the WebView first, then the watcher,
+/// then the site tree whose changes the watcher reported. The `TempDir` is `Some` from construction
+/// until the teardown takes it, so its absence is what makes a second close event a no-op, and
+/// `building`/`pending` are the only flags kept beside it (AAP 0.9.2).
 ///
 /// What a rebuild reads is fixed for the life of the loop — the input, the `-f` argument that
 /// selects the config file, `--strict` and `live` — while everything else it needs, the
@@ -717,6 +727,12 @@ struct Shell {
     /// `None` is the two no-hot-reload cases — `--no-reload` and `D-17` — where there is nothing to
     /// retarget.
     tracked: Option<TrackedSet>,
+    /// The running watcher, dropped by [`Shell::teardown`] before the served tree goes (`FR-12`).
+    ///
+    /// Its drop is what stops the debouncer and joins both threads the watcher owns, so the teardown
+    /// takes it exactly once and drops it before `TempDir::close()`: no callback can then be running
+    /// over a site tree that is being removed. `None` is the same two cases as [`Shell::tracked`].
+    watcher: Option<WatchHandle>,
     /// A rebuild is in flight.
     building: bool,
     /// A change arrived while a rebuild was in flight, so exactly one more run is owed.
@@ -850,14 +866,19 @@ impl Shell {
     ///
     /// Called from both close paths — the window's own `CloseRequested` and the debug-build
     /// auto-close event — and idempotent, because a second close event can arrive before the loop
-    /// ends: both resources sit in `Option`s this path takes, so the drop and the removal each
-    /// happen at most once however many close events arrive, and no flag is kept to gate them
-    /// (AAP 0.9.2). The WebView is dropped first, since the platform libraries require the web view
-    /// to go before the window it renders into. Neither would be dropped otherwise: `run` ends the
-    /// process rather than returning, so no destructor of the enclosing frame ever runs (AAP 0.3.2,
-    /// 0.9.1).
+    /// ends: every resource sits in an `Option` this path takes, so each drop and the removal happen
+    /// at most once however many close events arrive, and no flag is kept to gate them (AAP 0.9.2).
+    /// The WebView is dropped first, since the platform libraries require the web view to go before
+    /// the window it renders into; the watcher is dropped next and before the site tree, so no
+    /// callback can run over a directory that is being removed. None of the three would be dropped
+    /// otherwise: `run` ends the process rather than returning, so no destructor of the enclosing
+    /// frame ever runs (AAP 0.3.2, 0.9.1).
     fn teardown(&mut self, control_flow: &mut ControlFlow) {
         drop(self.webview.take());
+
+        // The watcher next: its drop stops the debouncer and joins both of its threads, so from here
+        // no callback can fire while the served tree is being removed below.
+        drop(self.watcher.take());
 
         // A rebuild may still be writing into the directory as this runs; the process exits
         // immediately afterwards, so a removal that loses that race is reported and not retried.

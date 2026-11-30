@@ -556,7 +556,9 @@ fn build_no_markdown_strict_exits_1() {
 /// The line number is the parser's own and is pinned rather than ranged, because the whole point of
 /// the row is that a reader can open the file at that line. The third case is the one a coerced
 /// scalar used to escape: `AAP` 0.4.4 declares `slides.theme` a `string`, so a number is the wrong
-/// type and the row names the key as well as the line.
+/// type and the row names the key as well as the line. The last case applies the same rule to the
+/// `revealjs` map: a key present with a null is a wrong-typed `map` rather than an absent key, so it
+/// is D-3 instead of a silent inheritance of the built-in default.
 #[test]
 fn build_invalid_config_yaml_reports_file_and_line() {
     let workspace = fixture_copy();
@@ -576,6 +578,11 @@ fn build_invalid_config_yaml_reports_file_and_line() {
             "error: invalid YAML in mkslides.yml at line 2: slides.theme: invalid type: integer \
              `5`, expected a string",
         ),
+        (
+            "revealjs: null\n",
+            "error: invalid YAML in mkslides.yml at line 1: revealjs: invalid type: unit value, \
+             expected a map",
+        ),
     ];
     for (yaml, expected) in cases {
         write(&config, yaml);
@@ -593,7 +600,9 @@ fn build_invalid_config_yaml_reports_file_and_line() {
 /// The offending line is the fourth line of the file and the third line of the YAML block, so the
 /// assertion on `4` is what holds `D-4` to an absolute line number (`AAP` 0.4.7) instead of one
 /// relative to the block a reader would have to count out. The second case is a field of the wrong
-/// type — `theme` is a `string` in `AAP` 0.4.4 — and pins the same absolute line for it.
+/// type — `theme` is a `string` in `AAP` 0.4.4 — and pins the same absolute line for it. The third is
+/// the `revealjs` field, typed a `map` by `AAP` 0.9.2: a null is a field of the wrong type there, the
+/// same refusal the config file's key makes as `D-3`.
 #[test]
 fn build_invalid_front_matter_reports_deck_and_line() {
     let workspace = fixture_copy();
@@ -612,6 +621,14 @@ fn build_invalid_front_matter_reports_deck_and_line() {
                 shown(&deck)
             ),
         ),
+        (
+            "---\nrevealjs: null\n---\n\n# Bad\n",
+            format!(
+                "error: invalid YAML in {} at line 2: revealjs: invalid type: unit value, expected \
+                 a map",
+                shown(&deck)
+            ),
+        ),
     ];
     for (text, expected) in cases {
         write(&deck, text);
@@ -624,6 +641,66 @@ fn build_invalid_front_matter_reports_deck_and_line() {
             .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains(expected));
     }
+}
+
+/// The two layers agree on the `revealjs` map: a present null is refused in the config file and in a
+/// deck's front matter alike (`AAP` 0.4.4, 0.4.5, `D-3`, `D-4`).
+///
+/// `AAP` 0.4.4 types the key and the field a `map`, so a null is a wrong-typed key in the config file
+/// (`D-3`) and a wrong-typed field in front matter (`D-4`), both at exit 1 — neither layer may read it
+/// as an absent key and inherit. A map is what both layers do admit, and it merges over the built-in
+/// `{"history": true}` rather than replacing it, so the page always carries `history` (`0.4.5`).
+#[test]
+fn revealjs_null_is_refused_in_the_config_file_and_in_front_matter() {
+    let workspace = fixture_copy();
+    let config = workspace.path().join("mkslides.yml");
+
+    write(&config, "revealjs: null\n");
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "error: invalid YAML in mkslides.yml at line 1: revealjs: invalid type: unit value, \
+             expected a map",
+        ));
+
+    // The same null in a deck's front matter, with a config file that is valid so the deck is what
+    // the run reports on.
+    write(&config, "index:\n  title: Reference\n");
+    let deck = workspace.path().join("nulls.md");
+    write(&deck, "---\nrevealjs: null\n---\n\n# Nulls\n");
+    in_workspace(workspace.path())
+        .arg("build")
+        .arg(workspace.path())
+        .args(["-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!(
+            "error: invalid YAML in {} at line 2: revealjs: invalid type: unit value, expected a map",
+            shown(&deck)
+        )));
+
+    // A map in the config file merges key by key over the built-in default.
+    fs::remove_file(&deck).expect("the deck this test wrote should be removable");
+    write(&config, "revealjs:\n  transition: none\n");
+    happy_path(in_workspace(workspace.path()).args(["build", ".", "-d", "site"]));
+    let page = read(&workspace.path().join("site").join("a.html"));
+    assert!(
+        page.contains(r#"var mkslidesConfig = {"history":true,"transition":"none"};"#),
+        "a config map merges over the built-in default: {page}"
+    );
+
+    // With no config file at all, the built-in map alone is what the page carries.
+    fs::remove_file(&config).expect("the fixture copy carries mkslides.yml");
+    happy_path(in_workspace(workspace.path()).args(["build", ".", "-d", "site"]));
+    let page = read(&workspace.path().join("site").join("a.html"));
+    assert!(
+        page.contains(r#"var mkslidesConfig = {"history":true};"#),
+        "an absent config file leaves the built-in default alone: {page}"
+    );
 }
 
 /// `D-5`: an unknown config key warns at every level the contract checks, and fails under `--strict`.

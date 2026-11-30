@@ -586,6 +586,54 @@ fn single_file_path_maps_to_name_html() {
 }
 
 #[test]
+fn blank_titles_fall_back_to_the_file_stem_on_the_index_and_the_deck_page() {
+    let workspace = TempDir::new().expect("a temporary directory for the tree");
+    let input = workspace.path().join("decks");
+    let site = workspace.path().join("site");
+
+    // The three ways a title can resolve to nothing (FR-6, AAP 0.4.5): a `# ` line with nothing
+    // after it, `title: ""` and `title: "   "`. A step that yields nothing after trimming is not a
+    // title, so each of these decks takes the chain's last step, its file stem.
+    write(
+        &input.join("empty-heading.md"),
+        "# \n\nA deck whose only heading line is the bare marker.\n",
+    );
+    write(
+        &input.join("empty-fm.md"),
+        "---\ntitle: \"\"\n---\n\nA deck whose front matter title is empty.\n",
+    );
+    write(
+        &input.join("ws-fm.md"),
+        "---\ntitle: \"   \"\n---\n\nA deck whose front matter title is only spaces.\n",
+    );
+
+    let outcome = build(&input, &site, false).expect("the three blank-title decks build");
+    assert_eq!(outcome.deck_count, 3, "each deck is discovered");
+
+    // The user-visible outcome on the index: a label a reader can see and click, on an href that
+    // opens the deck. A blank title would leave an anchor with no text, no accessible name and no
+    // clickable pixel (FR-9).
+    let index = page(&site.join("index.html"));
+    for stem in ["empty-heading", "empty-fm", "ws-fm"] {
+        let anchor = format!("<a href=\"{stem}.html\">{stem}</a>");
+        assert!(
+            index.contains(&anchor),
+            "the index labels and links a blank-titled deck by its file stem: {anchor} absent from {index}"
+        );
+    }
+
+    // And the same title reaches the deck page's own `<title>` (AAP 0.9.3), so the document a
+    // browser shows is not nameless either.
+    for stem in ["empty-heading", "empty-fm", "ws-fm"] {
+        let deck = page(&site.join(format!("{stem}.html")));
+        assert!(
+            deck.contains(&format!("<title>{stem}</title>")),
+            "the deck page carries the file stem as its document title: {deck}"
+        );
+    }
+}
+
+#[test]
 fn a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives() {
     // `index.md` is an ordinary deck name, and the listing page is reserved (FR-9, DR-8, DR-24). The
     // build therefore has to refuse the deck, naming it, instead of writing it and then overwriting

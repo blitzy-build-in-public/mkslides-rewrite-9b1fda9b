@@ -6,10 +6,11 @@
 //! behind the D-5 unknown-key warning.
 //!
 //! The declared type of every key is enforced rather than coerced: the `string` and `path or null`
-//! keys of both sections go through the strict deserialisers below, so a value of another kind is
-//! D-3 carrying the line the parser reported (AAP 0.4.4, 0.4.7). A key the document does not spell
-//! as a string is named by `spell_value`'s spelling of it, the same spelling `config::mod` uses
-//! for a `plugins` entry that is not a name.
+//! keys of both sections go through the strict deserialisers below, and the `map` key (`revealjs`)
+//! through the one that merges its value over the built-in default, so a value of another kind — a
+//! null included — is D-3 carrying the line the parser reported (AAP 0.4.4, 0.4.7). A key the
+//! document does not spell as a string is named by `spell_value`'s spelling of it, the same spelling
+//! `config::mod` uses for a `plugins` entry that is not a name.
 //!
 //! Every built-in default lives here: [`Config::default`] is the value a key absent from both the
 //! config file and a deck's front matter resolves to (AAP 0.4.5), and it equals the document `{}`.
@@ -149,18 +150,54 @@ pub fn merge_revealjs(base: &mut RevealjsMap, over: &RevealjsMap) {
 /// Deserialises the `revealjs` key as the built-in default with the document's map merged over it.
 ///
 /// A config file that sets one reveal option must not drop the others: `revealjs: {transition:
-/// none}` has to keep `history: true` (AAP 0.4.4 with 0.4.5). An absent or null `revealjs` key
-/// leaves the default untouched.
+/// none}` has to keep `history: true` (AAP 0.4.4 with 0.4.5). A key the document omits keeps the
+/// built-in default untouched, which `Config`'s `default = "default_revealjs"` already covers, while
+/// a key that is present with a value that is not a map — a null included — is a wrong-typed `map`
+/// key and D-3 with the parser's line, exactly as the same null in a deck's front matter is D-4
+/// (AAP 0.4.4, 0.4.7). [`strict_map`] is what draws that line for both layers.
 fn revealjs_over_default<'de, D>(deserializer: D) -> Result<RevealjsMap, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let provided = Option::<RevealjsMap>::deserialize(deserializer)?;
+    let provided = strict_map(deserializer)?;
     let mut merged = default_revealjs();
-    if let Some(provided) = provided {
-        merge_revealjs(&mut merged, &provided);
-    }
+    merge_revealjs(&mut merged, &provided);
     Ok(merged)
+}
+
+/// Deserialises a `map` key or field, refusing every value that is not a YAML mapping (AAP 0.4.4,
+/// D-3, D-4).
+///
+/// A map type has no null state, so `serde_json::Map`'s own `Deserialize` already refuses `null`
+/// with a type error. It is reached through `deserialize_map` though, and `serde_yaml_ng` reads a key
+/// written with no value at all — `revealjs:` alone on its line — as an *empty* mapping on that path
+/// rather than as the null the document spells. Both layers the contract types as a map must agree
+/// that a key present without a value is a value of the wrong type: the config's `revealjs` key is
+/// D-3, a deck's `revealjs` field is D-4 (AAP 0.4.4, 0.4.7).
+///
+/// The visitor goes through `deserialize_any` and implements the mapping entry point only, so every
+/// other kind — the two null spellings included — falls to serde's own
+/// ``invalid type: unit value, expected a map`` with the mark of the line the key is written on, the
+/// line `config::mod` and `config::frontmatter` put into the diagnostic.
+pub(crate) fn strict_map<'de, D>(deserializer: D) -> Result<RevealjsMap, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StrictMap;
+
+    impl<'de> Visitor<'de> for StrictMap {
+        type Value = RevealjsMap;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
+            RevealjsMap::deserialize(de::value::MapAccessDeserializer::new(access))
+        }
+    }
+
+    deserializer.deserialize_any(StrictMap)
 }
 
 /// Deserialises a config `string` key, refusing every value that is not a string (AAP 0.4.4, D-3).

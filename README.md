@@ -156,7 +156,7 @@ deck without front matter is valid.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `title` | string | none | The deck's title, used by the index page and the page `<title>`. Falls back to the text of the first line starting with `# `, then to the file name without its extension. |
+| `title` | string | none | The deck's title, used by the index page and the page `<title>`. Falls back to the text of the first line starting with `# `, then to the file name without its extension; an empty or whitespace-only `title` counts as absent. |
 | `theme` | string | inherits `slides.theme` | The reveal.js theme for this deck. |
 | `highlight_theme` | string | inherits `slides.highlight_theme` | The highlight.js theme for this deck. |
 | `revealjs` | map | inherits `revealjs` | Merged into the config's map for this deck, key by key. |

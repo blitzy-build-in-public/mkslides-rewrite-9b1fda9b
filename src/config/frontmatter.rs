@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::config::schema::{
-    self, merge_revealjs, spell_value, strict_optional_string, Config, RevealjsMap,
+    self, merge_revealjs, spell_value, strict_map, strict_optional_string, Config, RevealjsMap,
 };
 use crate::error::MkslidesError;
 
@@ -63,16 +63,19 @@ pub const FRONT_MATTER_KEYS: [&str; 7] = [
 /// The YAML block a deck may carry above its Markdown (AAP 0.4.4, FR-4).
 ///
 /// Every field is optional, and `None` — or an empty `revealjs` map — means "inherit the config"
-/// (AAP 0.4.5). A value that is present is the value used: the title chain of [`deck_title`] takes a
-/// blank `title` as the title, and a blank `theme` reaches the deck page as it was written, which is
-/// what lets a user template decide what a blank means. The one value not passed on as written is a
+/// (AAP 0.4.5). A value that is present is the value used, with one exception: a blank `title`
+/// counts as absent, so the title chain of [`deck_title`] continues to the first `# ` heading and
+/// then to the file stem, while a non-blank `title` is the title exactly as written, padding
+/// included. A blank `theme` reaches the deck page as it was written, which is what lets a user
+/// template decide what a blank means. The one value not passed on as written is a
 /// `theme` or `highlight_theme` that could name a file outside the vendored payload, which
 /// [`DeckSettings::with_payload_safe_themes`] replaces with the built-in default.
 ///
 /// A field the block writes with a value of another type is D-4 rather than a coerced value: the
 /// six string fields go through `schema::strict_optional_string`, so `theme: 5` names the field and
-/// the line in the deck instead of reaching the page as the theme `5` (AAP 0.4.4, 0.4.7). A field
-/// written with no value at all is `None`, which inherits.
+/// the line in the deck instead of reaching the page as the theme `5` (AAP 0.4.4, 0.4.7). One of
+/// those six fields written with no value at all is `None`, which inherits; the `map` field is the
+/// exception its own doc comment states.
 ///
 /// Unknown keys are not rejected — the struct denies no unknown field, unlike upstream, which
 /// refuses them outright (AAP 0.3.1, DR-17). They are collected into [`FrontMatter::unknown_keys`]
@@ -95,7 +98,13 @@ pub struct FrontMatter {
 
     /// reveal.js options merged over the config's map for this deck, deepest value winning
     /// (AAP 0.4.5).
-    #[serde(default)]
+    ///
+    /// AAP 0.9.2 types the field a `map`, so a value that is not a mapping is D-4 naming the field
+    /// and the line in the deck rather than an absent field that inherits. That covers both null
+    /// spellings — `revealjs: null` and a `revealjs:` left with no value at all — which
+    /// `schema::strict_map` refuses; the config file's `revealjs` key refuses the same nulls the same
+    /// way, as D-3 (AAP 0.4.4, 0.4.7).
+    #[serde(default, deserialize_with = "strict_map")]
     pub revealjs: RevealjsMap,
 
     /// Horizontal slide separator, overriding `slides.separator`.
@@ -240,26 +249,38 @@ pub fn split_front_matter_in(
 
 /// Returns the deck's title: front matter, then first heading, then file stem (FR-6, AAP 0.4.5).
 ///
-/// The chain is exactly the one AAP 0.4.5 states, and each step is taken literally. A `title` in
-/// the front matter is the title whenever the key is present, used as written: it is not trimmed,
-/// and a blank value ends the chain with that blank value instead of falling through. Otherwise the
-/// first line of `body` that starts with `# ` ends the chain, its text after the marker trimmed —
-/// so a `# ` line with nothing after it gives the empty string and a later heading is never
-/// considered. Otherwise the deck's file name without its extension (`sub/deck.md` gives `deck`).
-/// `body` must be the body [`split_front_matter`] returned, so the heading search never sees the
-/// block.
+/// The chain is exactly the one AAP 0.4.5 states, and it ends in the file stem so that every deck
+/// has a title. A `title` in the front matter wins whenever the key is present and not blank, used
+/// as written: it is not trimmed. Otherwise the first line of `body` that starts with `# ` supplies
+/// the title, its text after the marker trimmed, and a later heading is never considered — the one
+/// `# ` line is what the contract designates. Otherwise the deck's file name without its extension
+/// (`sub/deck.md` gives `deck`). `body` must be the body [`split_front_matter`] returned, so the
+/// heading search never sees the block.
+///
+/// A step that yields nothing after trimming is not a title: the chain continues instead of ending
+/// on the blank, so a blank `title` or a `# ` line with nothing after it reaches the file stem. That
+/// last step is what keeps the deck usable — a blank would otherwise reach the index as an anchor
+/// with no text, no accessible name and no clickable pixel, and the deck page as an empty
+/// `<title>`.
 ///
 /// A path with no file stem — it names a root, or ends in `..` — yields the empty string rather than
 /// a panic, and the leading `# ` marker is never part of the result.
 pub fn deck_title(front_matter: &FrontMatter, body: &str, deck: &Path) -> String {
-    if let Some(title) = front_matter.title.as_deref() {
+    let front_matter_title = front_matter
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty());
+    if let Some(title) = front_matter_title {
         return title.to_owned();
     }
 
-    for line in body.lines() {
-        if let Some(heading) = line.strip_prefix("# ") {
-            return heading.trim().to_owned();
-        }
+    let heading = body
+        .lines()
+        .find_map(|line| line.strip_prefix("# "))
+        .map(str::trim)
+        .filter(|heading| !heading.is_empty());
+    if let Some(heading) = heading {
+        return heading.to_owned();
     }
 
     deck.file_stem()
@@ -724,6 +745,26 @@ mod tests {
     }
 
     #[test]
+    fn revealjs_that_is_not_a_mapping_is_refused_in_both_null_spellings() {
+        // AAP 0.9.2 types the field a `map`, so a null — spelled outright, or by writing the key with
+        // no value at all — is D-4 naming the field and the line in the deck rather than an absent
+        // field that inherits (AAP 0.4.4, 0.4.7). The config key refuses the same null as D-3.
+        for deck in ["---\nrevealjs: null\n---\n", "---\nrevealjs:\n---\n"] {
+            let error = split_error(deck);
+            assert_eq!(error.line, 2, "{deck:?} fails on the field's own line");
+            assert_eq!(
+                error.detail, "revealjs: invalid type: unit value, expected a map",
+                "{deck:?}"
+            );
+        }
+
+        // A mapping is what the field does admit, and it merges key by key over the config's map.
+        let front_matter = front_matter_from("revealjs:\n  history: false\n");
+        assert_eq!(front_matter.revealjs.len(), 1);
+        assert_eq!(front_matter.revealjs["history"], json!(false));
+    }
+
+    #[test]
     fn a_fault_on_a_later_block_line_carries_the_offset() {
         let error = split_error("---\ntitle: T\ntheme: [1, 2]\n---\n");
 
@@ -821,14 +862,16 @@ mod tests {
     #[test]
     fn deck_title_prefers_the_front_matter_then_the_heading_then_the_file_stem() {
         let deck = Path::new("sub/deck.md");
-        let cases: [(Option<&str>, &str, &str); 7] = [
+        let cases: [(Option<&str>, &str, &str); 9] = [
             (Some("Front matter"), "# Heading\n", "Front matter"),
             (None, "intro\n\n# Heading\n\n# Second\n", "Heading"),
             (None, "no heading at all\n", "deck"),
-            (None, "# \n\n# Real\n", ""),
-            (Some("   "), "no heading at all\n", "   "),
+            (None, "# \n\n# Real\n", "deck"),
+            (Some("   "), "no heading at all\n", "deck"),
             (Some("  padded  "), "# Heading\n", "  padded  "),
-            (None, "# \n", ""),
+            (None, "# \n", "deck"),
+            (Some(""), "# Heading\n", "Heading"),
+            (Some("   "), "# Real\n", "Real"),
         ];
 
         for (title, body, expected) in cases {

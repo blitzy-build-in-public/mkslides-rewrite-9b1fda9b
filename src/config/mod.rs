@@ -716,9 +716,22 @@ mod tests {
         assert_eq!(config.revealjs["history"], json!(true));
         assert_eq!(config.revealjs["transition"], json!("none"));
 
-        // A null `revealjs` key leaves the default in place rather than emptying it.
-        let (_dir, null_key) = config_file("mkslides.yml", "revealjs:\n");
-        let (config, _) = load_ok(&null_key);
-        assert_eq!(config.revealjs, schema::default_revealjs());
+        // A `revealjs` key that is present with a null value is a wrong-typed `map` key, not an
+        // absent one: AAP 0.4.4 declares the key a `map` and D-3 makes a key of the wrong type an
+        // error carrying the parser's line, which is what the front-matter layer already reports for
+        // the same null as D-4 (AAP 0.4.7). Both spellings of a null are refused.
+        for yaml in ["revealjs:\n", "revealjs: null\n"] {
+            let (_dir, null_key) = config_file("mkslides.yml", yaml);
+            match load(Some(&null_key)) {
+                Err(MkslidesError::InvalidConfigYaml { line, detail, .. }) => {
+                    assert_eq!(line, 1, "{yaml:?} is reported where the key is written");
+                    assert_eq!(
+                        detail, "revealjs: invalid type: unit value, expected a map",
+                        "{yaml:?}"
+                    );
+                }
+                other => panic!("expected D-3 for {yaml:?}, got {other:?}"),
+            }
+        }
     }
 }

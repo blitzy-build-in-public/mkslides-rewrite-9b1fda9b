@@ -26,27 +26,34 @@
 //!   preview writes there itself. A batch that only reports access is dropped too, and for the same
 //!   reason: a rebuild opens every source it reads, an inotify watch on a directory reports those
 //!   opens for the files inside it, and counting them would make each build start the next one.
-//! * **One callback per quiet window, however many batches arrive.** The debouncer expires an event
-//!   once it has aged past the timeout, checked on a tick a quarter of it, rather than after a lull
-//!   in the writes; a save burst that arrives faster than that tick still reaches the handler as
-//!   several batches. Firing on the last of them is what the callback waits for (`FR-12`): ten
-//!   edits a second apart from each other become one rebuild, ten spread over ten seconds stay ten.
+//! * **One callback per quiet window, however many batches arrive.** Two windows run in series and
+//!   only the second is the debounce `FR-12` fixes. The debouncer gathers one save burst's raw
+//!   events over a batching window an eighth of the debounce and ticks at that same length;
+//!   `pump_changes` then waits out the full debounce with no further batch before it calls back. A
+//!   save burst that arrives faster than a tick still reaches the handler as several batches, and
+//!   firing on the last of them is what the callback waits for (`FR-12`): ten edits a second apart
+//!   from each other become one rebuild, ten spread over ten seconds stay ten.
 //!
 //! The tracked set is not frozen at arming. `serve` re-reads its configuration on every rebuild
 //! (`FR-12`), so a build can name a custom template or a local asset that the build which armed the
-//! watcher never read; a filter fixed at arming time would drop every edit to such a file and the
-//! served page would keep stale output. [`WatchHandle::tracked_set`] hands out a cloneable route to
-//! the running filter, and `src/preview/window.rs` retargets it with the paths each successful build
-//! reports, so the watcher watches what the configuration in use actually names. Only the tracked set
-//! moves: the deck source root and the site dir are the rules the filter learned at arming, and they
-//! are kept exactly as they are.
+//! watcher never read; a watch plan fixed at arming time would deliver no event for such a file at
+//! all, and a filter fixed there would drop the event anyway, so the served page would keep stale
+//! output. [`WatchHandle::tracked_set`] hands out a cloneable route to the running watcher, and
+//! `src/preview/window.rs` retargets it with the paths each successful build reports, so the watcher
+//! watches what the configuration in use actually names. A retarget does both halves, in this order:
+//! it registers a non-recursive watch on the parent directory of every newly tracked path whose
+//! directory is not watched yet, and only then makes those paths the ones its filter counts. Only
+//! what is tracked moves: the deck source root and the site dir are the rules the filter learned at
+//! arming, and they are kept exactly as they are.
 //!
 //! The callback runs at most once per quiet window (`FR-12`), over the `debounce` the caller
 //! supplies so that `src/preview/mod.rs` owns the fixed 200 ms and this module hard-codes nothing.
 //! Coalescing a rebuild that is still in flight belongs to the window (`src/preview/window.rs`),
 //! so this module may fire again while a previous rebuild is running and queues nothing itself.
-//! Between changes the wait costs nothing at all: no timer ticks and no polling, just a thread
-//! asleep in the kernel, which is what keeps an idle preview under `NFR-2`'s 1%.
+//! Between changes the pump thread and the caller's event loop both block indefinitely, with no
+//! timer of their own; the one wake an idle preview pays for is the debouncer's thread, once per
+//! batching tick — an eighth of the debounce, not a timer per tracked file and not a poll of the
+//! filesystem — which is what keeps an idle preview under `NFR-2`'s 1%.
 //!
 //! Starting the watcher is the only fallible step, and it fails as [`anyhow::Error`] naming the
 //! directory it could not watch. The caller turns that into `D-17`
@@ -60,7 +67,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -84,40 +91,80 @@ type DebouncedWatcher = Debouncer<RecommendedWatcher, RecommendedCache>;
 /// business.
 const DECK_EXTENSION: &str = "md";
 
-/// Keeps the filesystem watcher alive, and stops it when dropped.
+/// How much of the caller's `debounce` the debouncer in front of the pump batches for: an eighth.
 ///
-/// `serve` holds this for the whole life of its window: while the handle lives, a change to a
-/// tracked path reaches the callback registered with [`spawn`]. Dropping the handle is the only
-/// shutdown path needed (`FR-12`): the window's event loop exits the process rather than unwinding,
-/// so the handle is dropped explicitly in the window-close handler, and the drop joins both threads
-/// this module owns so no callback can run afterwards.
-pub struct WatchHandle {
-    /// `None` only while being dropped, which is what lets [`Drop`] take and stop the debouncer.
+/// The window `FR-12` fixes is the quiet window [`pump_changes`] waits out, and it is applied once,
+/// here rather than in two stages. `notify`'s debouncer stands in front of that window only to
+/// gather one save burst's raw events off its own thread, which needs a window short enough not to
+/// add a delay of its own: an eighth of the quiet window is 25 ms for the 200 ms `serve` passes, so
+/// an edit reaches the callback in about one batching window, one tick and the quiet window (`DR-9`).
+const BATCHING_DIVISOR: u32 = 8;
+
+/// The watch registrations one watcher holds, and the debouncer they are registered on (`FR-12`).
+///
+/// Shared between the [`WatchHandle`] and every [`TrackedSet`] clone, because both reach the same
+/// debouncer: the handle stops it, and a retarget adds to it. A `std::sync::Mutex` rather than an
+/// `RwLock`, because every reader here either registers a watch or records one, and the longest hold
+/// is a single `notify` call.
+struct Registrations {
+    /// The running debouncer; `None` only once the handle has taken it to stop it.
     debouncer: Option<DebouncedWatcher>,
 
+    /// The directories registered so far, in the absolute shape [`watch_plan`] produces, so a
+    /// retarget neither registers one twice nor misses a directory it already covers.
+    directories: BTreeSet<PathBuf>,
+
+    /// The deck source root when the plan watches it recursively: everything beneath it is already
+    /// covered, so a retarget adds nothing for a parent directory inside it.
+    source: Option<PathBuf>,
+}
+
+impl fmt::Debug for Registrations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The debouncer's internals are a platform watcher and two channels, and neither prints
+        // anything a reader can use; the directories are what a watch that cannot be registered would
+        // name, so they are the whole of the value here.
+        f.debug_struct("Registrations")
+            .field("watching", &self.debouncer.is_some())
+            .field("directories", &self.directories)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Keeps the filesystem watcher alive, and stops it when dropped.
+///
+/// The preview window owns this for the whole life of its event loop: while the handle lives, a
+/// change to a tracked path reaches the callback registered with [`spawn`]. Dropping it is the only
+/// shutdown path needed (`FR-12`): the loop exits the process rather than unwinding, so no destructor
+/// of an enclosing frame would ever run, and the window's teardown drops the handle instead, before
+/// it removes the tree the watcher reports on. The drop stops the debouncer and joins both threads
+/// this module owns, so no callback can run afterwards.
+pub struct WatchHandle {
     /// The thread that turns batches into one callback per quiet window; `None` only while dropping.
     pump: Option<JoinHandle<()>>,
 
-    /// The route to the live filter, cloned out by [`WatchHandle::tracked_set`] (`FR-12`).
+    /// The running watcher: the registrations it watches and the filter it judges batches by, cloned
+    /// out by [`WatchHandle::tracked_set`] (`FR-12`).
     tracked: TrackedSet,
 }
 
 impl WatchHandle {
-    /// Wraps the running debouncer, the thread that collapses its batches into one change, and the
-    /// route to the filter those batches are judged by.
-    fn new(debouncer: DebouncedWatcher, pump: JoinHandle<()>, tracked: TrackedSet) -> Self {
+    /// Wraps the thread that collapses the debouncer's batches into one change, and the route to the
+    /// running watcher those batches belong to.
+    fn new(pump: JoinHandle<()>, tracked: TrackedSet) -> Self {
         Self {
-            debouncer: Some(debouncer),
             pump: Some(pump),
             tracked,
         }
     }
 
-    /// A cloneable route that retargets this watcher's tracked set (`FR-12`).
+    /// A cloneable route that retargets this watcher (`FR-12`).
     ///
     /// The caller keeps the handle alive — dropping it stops the watcher — and passes the route to
-    /// whatever runs the rebuilds, so the tracked set follows each successful build while the handle
-    /// itself stays in `serve`'s frame where nothing can drop it early (`src/preview/window.rs`).
+    /// whatever runs the rebuilds, so the tracked set, and the directories watched for it, follow
+    /// each successful build, while the handle itself waits in the preview window's teardown
+    /// (`src/preview/window.rs`).
     pub fn tracked_set(&self) -> TrackedSet {
         self.tracked.clone()
     }
@@ -129,7 +176,14 @@ impl Drop for WatchHandle {
         // next tick; `stop` joins it, so teardown is deterministic and nothing fires afterwards.
         // Stopping the debouncer first also drops the handler and with it the sending half of the
         // pump's channel, which is what lets the pump's own join return instead of blocking.
-        if let Some(debouncer) = self.debouncer.take() {
+        //
+        // It is taken out of the shared registrations under the lock and stopped outside it: `stop`
+        // can wait out a whole batching tick for the debouncer's thread, and a `TrackedSet` clone
+        // still held by the thread that runs the rebuilds must not be made to wait on that join.
+        let stopping = lock_registrations(&self.tracked.registrations)
+            .debouncer
+            .take();
+        if let Some(debouncer) = stopping {
             debouncer.stop();
         }
         if let Some(pump) = self.pump.take() {
@@ -140,11 +194,14 @@ impl Drop for WatchHandle {
 
 impl fmt::Debug for WatchHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The debouncer's internals are a platform watcher and two channels, and a thread's handle
-        // prints nothing a reader can use: whether each is still held is the whole of the value
-        // here, and printing more would tie this type to the crate's private layout.
+        // A thread's handle prints nothing a reader can use: whether the debouncer is still held and
+        // whether the pump is are the whole of the value here, and printing more would tie this type
+        // to the crate's private layout.
+        let watching = lock_registrations(&self.tracked.registrations)
+            .debouncer
+            .is_some();
         f.debug_struct("WatchHandle")
-            .field("watching", &self.debouncer.is_some())
+            .field("watching", &watching)
             .field("pumping", &self.pump.is_some())
             .finish()
     }
@@ -152,26 +209,33 @@ impl fmt::Debug for WatchHandle {
 
 /// A cloneable route to the live tracked set of one watcher (`FR-12`).
 ///
-/// It exists because the filter is consulted on the debouncer's own thread while the tracked set is
-/// updated from the thread that runs the rebuilds, so both have to reach the same one: the route
-/// shares it rather than copying it. Retargeting takes effect on the next batch — there is no queue
-/// to drain — so the set a change is judged against is always the one the last successful build
-/// reported.
+/// It exists because the filter is consulted on the debouncer's own thread while the tracked set and
+/// the directories watched for it are updated from the thread that runs the rebuilds, so both have to
+/// reach the same ones: the route shares them rather than copying them. Retargeting takes effect on
+/// the next batch — there is no queue to drain — so the set a change is judged against is always the
+/// one the last successful build reported.
 #[derive(Clone, Debug)]
 pub struct TrackedSet {
     /// The filter [`spawn`] installed in the handler, which judges every batch with it.
     filter: Arc<RwLock<ChangeFilter>>,
+
+    /// The running watcher's registrations, which [`TrackedSet::retarget`] adds to (`FR-12`).
+    registrations: Arc<Mutex<Registrations>>,
 }
 
 impl TrackedSet {
     /// Retargets the tracked set to `tracked`, the paths a build just reported (`FR-12`).
     ///
     /// `tracked` is `BuildOutcome::watch_paths`: the decks, the config file, the referenced local
-    /// assets and the custom templates that build actually read. Only that set changes — the deck
-    /// source root and the site dir stay as [`spawn`] resolved them, because they are the rules that
-    /// recognise a deck no build has read yet and exclude the tree the preview writes — so the
-    /// retargeted path becomes a change while a non-deck under the source root still does not.
+    /// assets and the custom templates that build actually read. A path in a directory no arming
+    /// build named would produce no event at all, so the watch registrations are extended first and
+    /// the filter committed second: a path must not count as tracked before an event for it can
+    /// arrive. Only what is tracked changes — the deck source root and the site dir stay as [`spawn`]
+    /// resolved them, because they are the rules that recognise a deck no build has read yet and
+    /// exclude the tree the preview writes — so the retargeted path becomes a change while a non-deck
+    /// under the source root still does not.
     pub fn retarget(&self, tracked: &[PathBuf]) {
+        register_parents(&self.registrations, tracked);
         write_filter(&self.filter).retarget(tracked);
     }
 }
@@ -190,6 +254,62 @@ fn read_filter(filter: &RwLock<ChangeFilter>) -> RwLockReadGuard<'_, ChangeFilte
 /// See [`read_filter`]: the same recovery, for the one caller that replaces the tracked set.
 fn write_filter(filter: &RwLock<ChangeFilter>) -> RwLockWriteGuard<'_, ChangeFilter> {
     filter.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the shared registrations, recovering the value if a panic ever poisoned the lock.
+///
+/// See [`read_filter`]: the same recovery. What this lock guards is the running debouncer and the
+/// directories registered on it, and a panic elsewhere must not leave a retarget unable to reach
+/// either, so the poisoned value is used rather than treated as fatal.
+fn lock_registrations(registrations: &Mutex<Registrations>) -> MutexGuard<'_, Registrations> {
+    registrations.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Registers a non-recursive watch on the parent directory of every newly tracked path (`FR-12`).
+///
+/// [`spawn`] registers the parents of the set the build that armed it reported. A rebuild re-reads
+/// the configuration, so it can report a custom template or a referenced asset in a directory no
+/// arming build named, and neither its filter nor its plan could deliver an event for such a file:
+/// this is what begins watching the directory. Each one is resolved the way [`watch_plan`] resolves
+/// its own, skipped when the recursive source root already covers it or when it is registered
+/// already, and recorded only once its registration has succeeded.
+///
+/// A registration that fails is ignored on purpose. The directory a build just read may be gone by
+/// the time the watch is added, a path that no longer exists cannot report a change, and this module
+/// has no diagnostic to print — it watches and calls back, nothing else (`AAP 0.9.1`) — so the
+/// failure is dropped and the next successful build, which retargets again, tries once more. Nothing
+/// here panics or unwraps.
+fn register_parents(registrations: &Mutex<Registrations>, tracked: &[PathBuf]) {
+    let mut state = lock_registrations(registrations);
+    let Registrations {
+        debouncer,
+        directories,
+        source,
+    } = &mut *state;
+    // The handle has taken the debouncer to stop it: the watcher is shutting down and there is
+    // nothing left to register on.
+    let Some(debouncer) = debouncer.as_mut() else {
+        return;
+    };
+
+    for parent in parent_dirs(tracked) {
+        let directory = lexical_absolute(&parent);
+        if source
+            .as_ref()
+            .is_some_and(|root| directory.starts_with(root))
+        {
+            continue;
+        }
+        if directories.contains(&directory) {
+            continue;
+        }
+        if debouncer
+            .watch(&directory, RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            directories.insert(directory);
+        }
+    }
 }
 
 /// Everything `serve` asks the watcher to watch (`FR-12`).
@@ -214,6 +334,20 @@ pub struct WatchSpec {
     pub site_dir: Option<PathBuf>,
 }
 
+/// The window the debouncer batches and ticks at, derived from the caller's `debounce` (`FR-12`).
+///
+/// [`pump_changes`] owns the debounce itself; this is only the window the layer in front of it
+/// needs, so it is a small fraction of it. A `debounce` too short to divide keeps its own length
+/// rather than rounding down to a zero-length tick, which `notify` would spin its thread on.
+fn batching_window(debounce: Duration) -> Duration {
+    let window = debounce / BATCHING_DIVISOR;
+    if window.is_zero() {
+        debounce
+    } else {
+        window
+    }
+}
+
 /// Starts watching the directories that hold `spec.tracked` and the deck source, calling
 /// `on_change` once no change has arrived for `debounce`.
 ///
@@ -223,19 +357,23 @@ pub struct WatchSpec {
 /// `spec.source` is watched (`RecursiveMode::Recursive`) on top of that, because it is the tree the
 /// build discovers decks in (`FR-12`). A parent the recursive watch already covers is registered
 /// once, and every directory is resolved to an absolute, lexically normalised path before it is
-/// registered, so a watch and the events it reports are compared in the same shape.
+/// registered, so a watch and the events it reports are compared in the same shape. That plan is the
+/// starting set, not the final one: a directory a later build names is registered by a retarget,
+/// which records it in the same shape and skips any directory this plan already covers.
 ///
-/// `debounce` is the window in which a burst of writes collapses into one callback, and it is used
-/// twice for that: the debouncer ages events by it, and `pump_changes` waits out a full window
-/// with no further change before calling back. `serve` passes [`Duration::from_millis`]`(200)`
-/// (`FR-12`). `on_change` is a plain `Fn` and is called from a thread this module owns, so it must
+/// `debounce` is the window in which a burst of writes collapses into one callback, and it is
+/// applied once: `pump_changes` waits out a full window with no further change before calling back,
+/// while the debouncer in front of it only gathers one burst's raw events over
+/// [`batching_window`]'s eighth of it, ticking at that same rate. `serve` passes
+/// [`Duration::from_millis`]`(200)` (`FR-12`, `DR-9`). `on_change` is a plain `Fn` and is called
+/// from a thread this module owns, so it must
 /// not block on the event loop: `src/preview/window.rs` hands it a non-blocking
 /// `EventLoopProxy` send.
 ///
 /// The returned [`WatchHandle`] keeps the watcher alive and, through
-/// [`WatchHandle::tracked_set`], retargets what counts as a change: `serve` hands that route to the
-/// thread that runs its rebuilds, so the tracked set follows the paths each successful build reports
-/// rather than staying at the set the initial build produced (`FR-12`).
+/// [`WatchHandle::tracked_set`], retargets what it watches and what counts as a change: `serve` hands
+/// that route to the thread that runs its rebuilds, so both follow the paths each successful build
+/// reports rather than staying at the set the initial build produced (`FR-12`).
 ///
 /// # Errors
 ///
@@ -275,13 +413,22 @@ pub fn spawn(
         }
     };
 
-    let mut debouncer =
-        new_debouncer(debounce, None, handler).context("could not start the filesystem watcher")?;
+    // The debounce belongs to `pump_changes`' quiet window and is applied there only; this layer
+    // gathers one save burst's raw events over a fraction of it, and the tick is passed explicitly
+    // rather than left to `notify`'s default of a quarter of the timeout (`FR-12`, `DR-9`).
+    let batching = batching_window(debounce);
+    let mut debouncer = new_debouncer(batching, Some(batching), handler)
+        .context("could not start the filesystem watcher")?;
 
+    // Every directory the plan names is registered once, and recorded in the same absolute shape a
+    // retarget compares against, so a directory a later build names is added only when it is not
+    // watched already.
+    let mut directories = BTreeSet::new();
     for (directory, mode) in &plan {
         debouncer
             .watch(directory, *mode)
             .map_err(|error| anyhow!("could not watch {}: {error}", directory.display()))?;
+        directories.insert(directory.clone());
     }
 
     // Started once every watch is registered, so a watch that cannot be registered fails without a
@@ -291,20 +438,41 @@ pub fn spawn(
         .spawn(move || pump_changes(&receiver, debounce, on_change))
         .context("could not start the rebuild debounce thread")?;
 
-    Ok(WatchHandle::new(debouncer, pump, TrackedSet { filter }))
+    // The debouncer moves into the shared registrations rather than staying on the handle: the route
+    // a retarget takes reaches it there, and `Drop` takes it back out of the same place to stop it
+    // (`FR-12`). `source` is the recursive root the plan registered, if any — the one entry that
+    // already covers every directory beneath it, which a retarget therefore skips.
+    let registrations = Arc::new(Mutex::new(Registrations {
+        debouncer: Some(debouncer),
+        directories,
+        source: plan
+            .iter()
+            .find(|(_, mode)| *mode == RecursiveMode::Recursive)
+            .map(|(directory, _)| directory.clone()),
+    }));
+
+    Ok(WatchHandle::new(
+        pump,
+        TrackedSet {
+            filter,
+            registrations,
+        },
+    ))
 }
 
 /// Calls `on_change` once after `quiet` passes with no further change (`FR-12`).
 ///
 /// The debouncer hands over one unit per batch that reported a change, and it expires an event once
-/// it has aged past the timeout rather than after a lull, so one save burst can arrive as several
-/// batches. Waiting out a full `quiet` after the last of them is what turns those batches into a
-/// single rebuild, and re-arming on every unit is what keeps the window a trailing one: a change
-/// that arrives while the window is open starts it again rather than being lost or firing twice.
+/// it has aged past its own batching window rather than after a lull, so one save burst can arrive as
+/// several batches. Waiting out a full `quiet` after the last of them is what turns those batches
+/// into a single rebuild, and re-arming on every unit is what keeps the window a trailing one: a
+/// change that arrives while the window is open starts it again rather than being lost or firing
+/// twice.
 ///
-/// The first receive blocks until there is something to do and every later one is a timeout, so an
-/// idle preview costs no CPU at all (`NFR-2`) — no timer ticks, no polling, and a thread asleep in
-/// the kernel until the watcher wakes it.
+/// The first receive blocks until there is something to do and every later one is a timeout, so this
+/// thread costs nothing between changes (`NFR-2`): no timer of its own, no polling, and a thread
+/// asleep in the kernel until the debouncer's next batch wakes it. The debouncer's own tick is the
+/// only wake an idle preview pays for, and it is [`BATCHING_DIVISOR`]'s to describe.
 ///
 /// A disconnect ends the loop: it means [`WatchHandle`] is being dropped, so the debouncer and the
 /// handler holding the sending half of the channel are gone and no later change can arrive.
@@ -583,8 +751,10 @@ mod tests {
 
     /// Waits for one callback, allowing for the debounce plus scheduling slack on a loaded host.
     ///
-    /// No latency is asserted: this fails only when no event arrives at all, which is the rule AAP
-    /// 0.10.2 sets for a test that depends on a real debounce.
+    /// No latency is asserted: this fails only when no event arrives at all, so a loaded host can
+    /// make the test slow but never flaky. The debounce's own duration is not this module's to
+    /// measure — `SC-4`'s budget is on the end-to-end edit-to-visible latency, which the window suite
+    /// times against a real `serve`.
     fn wait_for_call(receiver: &mpsc::Receiver<()>) {
         match receiver.recv_timeout(DEBOUNCE * 50) {
             Ok(()) => {}
@@ -605,6 +775,31 @@ mod tests {
         assert_eq!(
             directories,
             vec![PathBuf::from("deck"), PathBuf::from("other")]
+        );
+    }
+
+    /// The debouncer batches for a fraction of the quiet window, so the fixed debounce runs once.
+    ///
+    /// Only the arithmetic is asserted, never a latency: the two windows' relationship is what
+    /// `FR-12`'s single 200 ms debounce depends on, and a measured number here would belong to the
+    /// host rather than to the code (`DR-9`). The last case pins the degenerate caller — a
+    /// `debounce` shorter than the divisor keeps its own length, because a zero-length tick would
+    /// spin `notify`'s thread instead of sleeping in it (`NFR-2`).
+    #[test]
+    fn the_debouncer_batches_for_an_eighth_of_the_debounce() {
+        assert_eq!(
+            batching_window(DEBOUNCE),
+            Duration::from_millis(25),
+            "the debouncer batches for an eighth of the 200 ms debounce serve passes"
+        );
+        assert!(
+            batching_window(DEBOUNCE) * 4 <= DEBOUNCE,
+            "the batching window is a small fraction of the quiet window that follows it"
+        );
+        assert_eq!(
+            batching_window(Duration::from_nanos(1)),
+            Duration::from_nanos(1),
+            "a debounce too short to divide keeps its own length rather than becoming a zero tick"
         );
     }
 
@@ -913,8 +1108,10 @@ mod tests {
     ///
     /// This is the case `serve` hits whenever its configuration renames a custom template: the
     /// rebuild that read the new configuration happens after the watcher was armed, so no filter
-    /// built at arming time knows the template is a source. Its directory is watched — it sits beside
-    /// a deck — and its writes do reach the handler, which is what makes the retarget the whole fix.
+    /// built at arming time knows the template is a source. Its directory is watched already here —
+    /// it sits beside a deck — so this covers the filter half of a retarget;
+    /// `a_retargeted_path_in_its_own_directory_becomes_a_change` covers the half that registers a
+    /// directory no arming build named.
     #[test]
     fn a_retargeted_path_becomes_a_change_and_a_non_deck_still_does_not() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -965,6 +1162,54 @@ mod tests {
             before,
             "a non-deck must not trigger a rebuild"
         );
+
+        drop(handle);
+    }
+
+    /// A retarget begins watching a directory no arming build named (`FR-12`).
+    ///
+    /// The startup build read one deck and no custom template, so the watcher armed over that deck's
+    /// directory alone — a file `PATH` watches nothing recursively. A later configuration edit names
+    /// a template that lives in a directory of its own, which is the case `serve` hits the first time
+    /// `slides.template` is set: without a registration for that directory, no event for the template
+    /// can ever reach the handler, however the filter is retargeted.
+    #[test]
+    fn a_retargeted_path_in_its_own_directory_becomes_a_change() {
+        let deck_dir = tempfile::tempdir().expect("temp dir");
+        let template_dir = tempfile::tempdir().expect("temp dir");
+        let deck = deck_dir.path().join("a.md");
+        let template = template_dir.path().join("slides.html.j2");
+        write_fixture(&deck, "# a\n");
+        write_fixture(&template, "<!DOCTYPE html>\n");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::channel();
+        let counter = Arc::clone(&calls);
+        let handle = spawn(
+            &spec(std::slice::from_ref(&deck), &deck),
+            DEBOUNCE,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = sender.send(());
+            },
+        )
+        .expect("the deck's directory is watchable");
+        let tracked = handle.tracked_set();
+
+        // No build has reported the template, and its directory shares nothing with the deck's, so no
+        // watch covers it and the write cannot be reported at all.
+        write_fixture(&template, "<!DOCTYPE html>\n<!-- before the retarget -->\n");
+        assert!(
+            receiver.recv_timeout(DEBOUNCE * 10).is_err(),
+            "a directory the arming plan never named is not watched"
+        );
+
+        // The next build named it, so the retarget registers its directory and only then makes the
+        // path a change; a write after the call returns is therefore delivered.
+        tracked.retarget(&[deck.clone(), template.clone()]);
+        write_fixture(&template, "<!DOCTYPE html>\n<!-- after the retarget -->\n");
+        wait_for_call(&receiver);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         drop(handle);
     }
