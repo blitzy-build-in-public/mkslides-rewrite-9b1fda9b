@@ -231,6 +231,36 @@ fn resolve_against(path: &Path, config_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The template files `config` names, resolved exactly as [`Templates::resolve`] resolves them
+/// (`FR-12`).
+///
+/// `serve` needs this list *before* a build exists to report it: [`crate::builder::BuildOutcome`]'s
+/// `watch_paths` names the same files, but only once [`crate::builder::build_site`] has returned, and
+/// `serve` snapshots its sources before the initial build so it can tell what a change written
+/// during the build-and-arm interval touched (`FR-12`). A custom template is a source of the served
+/// site like any deck — editing it must rebuild and reload the preview — and because
+/// `slides.template` and `index.template` resolve against the config file's directory it usually sits
+/// outside the deck source `PATH`, where no walk of `PATH` reaches it. Resolving it here, through the
+/// one rule [`Templates::resolve`] uses, is what lets that snapshot cover it without a second copy of
+/// the resolution rule.
+///
+/// The deck template comes first and the index template second, and a template the configuration does
+/// not name is absent rather than reported as its embedded counterpart: the embedded templates are
+/// compiled into the binary and cannot change on disk.
+pub fn configured_template_paths(config: &Config, config_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for requested in [
+        config.slides.template.as_deref(),
+        config.index.template.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        paths.push(resolve_against(requested, config_dir));
+    }
+    paths
+}
+
 /// Builds the `minijinja` environment with both templates registered (AAP 0.9.3).
 ///
 /// Undefined variables are fatal: [`UndefinedBehavior::Strict`] makes a template that reads a
@@ -694,6 +724,43 @@ mod tests {
         assert_eq!(
             templates.name(TemplateKind::Slide),
             dir.path().join("slide.html").display().to_string()
+        );
+    }
+
+    #[test]
+    fn configured_templates_are_the_ones_a_build_would_resolve_and_only_those() {
+        assert!(
+            configured_template_paths(&Config::default(), None).is_empty(),
+            "a configuration that names no template has none to report"
+        );
+
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut both = Config::default();
+        both.slides.template = Some(PathBuf::from("tpl/slide.j2"));
+        both.index.template = Some(PathBuf::from("tpl/index.j2"));
+        assert_eq!(
+            configured_template_paths(&both, Some(dir.path())),
+            vec![
+                dir.path().join("tpl/slide.j2"),
+                dir.path().join("tpl/index.j2")
+            ],
+            "a relative template resolves against the config file's directory, deck template first"
+        );
+
+        let absolute = dir.path().join("elsewhere/slide.j2");
+        let mut one = Config::default();
+        one.slides.template = Some(absolute.clone());
+        assert_eq!(
+            configured_template_paths(&one, Some(dir.path())),
+            vec![absolute],
+            "an absolute path is used as given, and an unnamed template is not reported"
+        );
+
+        one.slides.template = Some(PathBuf::from("tpl/slide.j2"));
+        assert_eq!(
+            configured_template_paths(&one, None),
+            vec![PathBuf::from("tpl/slide.j2")],
+            "with no config file the path stays as the user wrote it"
         );
     }
 

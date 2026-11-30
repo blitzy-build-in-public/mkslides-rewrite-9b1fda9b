@@ -864,6 +864,18 @@ fn build_unknown_theme_warns() {
         "an unbundled theme name warns rather than failing the build at {}",
         shown(&page)
     );
+    // The warning keeps the value the author wrote, and the page keeps a theme: it links the
+    // built-in default, which the payload carries, instead of a stylesheet the build never writes
+    // (AAP 0.2.2, 0.4.4, 0.4.7).
+    let deck = read(&page);
+    assert!(
+        deck.contains(r#"href="revealjs/dist/theme/black.css""#),
+        "an unbundled theme name still leaves the deck with a bundled theme: {deck}"
+    );
+    assert!(
+        !deck.contains("notatheme.css"),
+        "the deck links no stylesheet the tool did not write: {deck}"
+    );
 }
 
 /// `D-9`: a highlight theme that is not bundled warns and lists the two that are.
@@ -884,6 +896,17 @@ fn build_unknown_highlight_theme_warns() {
         .stderr(predicate::str::contains(
             "warning: highlight theme 'notahighlight' is not bundled; available: monokai, zenburn",
         ));
+
+    // As for the theme, the emitted link is the bundled default rather than the unbundled name.
+    let deck = read(&workspace.path().join("site").join("a.html"));
+    assert!(
+        deck.contains(r#"href="revealjs/plugin/highlight/monokai.css""#),
+        "an unbundled highlight theme still leaves the deck with a bundled highlight theme: {deck}"
+    );
+    assert!(
+        !deck.contains("notahighlight.css"),
+        "the deck links no stylesheet the tool did not write: {deck}"
+    );
 }
 
 /// `D-8`/`D-9` for a path-shaped name: the warning still names the value as the author wrote it, and

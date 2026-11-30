@@ -263,7 +263,8 @@ fn plan_site(
     // The bundled name sets are read once, not once per deck: they are derived from the embedded
     // payload, and a build of fifty decks has no reason to walk it a hundred times. They are what
     // D-8 and D-9 print as well as what raises them, so the warning cannot offer a name the site
-    // could not serve.
+    // could not serve, and they are the membership each page's two theme links are clamped to
+    // (AAP 0.4.4).
     let themes = assets::available_themes();
     let highlight_themes = assets::available_highlight_themes();
     let mut warned_themes: HashSet<String> = HashSet::new();
@@ -322,8 +323,9 @@ fn plan_site(
         }
 
         // The clamp runs after the two blocks above because D-8 and D-9 name the value the author
-        // wrote; from here on the page links a name that cannot leave `revealjs/` (AAP 0.4.6).
-        let settings = settings.with_payload_safe_themes();
+        // wrote; from here on the page links a stylesheet the site actually carries, falling back to
+        // the built-in default for a name the payload does not hold (AAP 0.4.4, 0.4.7).
+        let settings = settings.with_bundled_themes(&themes, &highlight_themes);
 
         let deck_assets = assets_copy::collect_deck_assets(&deck.source, &body, &root);
         for asset in &deck_assets.missing {
@@ -480,13 +482,14 @@ fn plan_site(
     }
 
     // The listing links those two names, so they get the same clamp a deck's value gets in the loop
-    // above: the warnings name the spelling the config wrote, and the page links a name that cannot
-    // leave `revealjs/` (AAP 0.4.6). Resolving through `effective_settings` keeps one rule for both
-    // kinds of page instead of a second copy of it here — a config naming, say, `../../theme` must
-    // not make the index and the deck pages disagree about which stylesheet the site carries.
+    // above: the warnings name the spelling the config wrote, and the page links a stylesheet the
+    // site actually carries rather than one the payload does not hold (AAP 0.4.4, 0.4.7). Resolving
+    // through `effective_settings` keeps one rule for both kinds of page instead of a second copy of
+    // it here — a config naming, say, `../../theme` must not make the index and the deck pages
+    // disagree about which stylesheet the site carries.
     let site_settings =
         frontmatter::effective_settings(&options.config, &frontmatter::FrontMatter::default())
-            .with_payload_safe_themes();
+            .with_bundled_themes(&themes, &highlight_themes);
 
     // Deck order is the index order, as discovered and never re-sorted here (NFR-7). A deck-free
     // input reaches the template's empty state through this same call (FR-9, D-15). The two theme
@@ -1494,8 +1497,9 @@ mod tests {
     /// The listing links the site-level theme too, so a name no deck inherits is still reported once
     /// (`D-8`, `NFR-8`).
     ///
-    /// Every deck here overrides the theme in front matter, which is what leaves the deck loop silent
-    /// and makes the index the only page that links the bad name.
+    /// Every deck here overrides the theme in front matter, which is what leaves the deck loop
+    /// silent: the index links the built-in default, not the bad name, but it is still the only
+    /// page that resolves the site-level name, which is why `D-8` reports a config-only bad theme.
     #[test]
     fn a_site_level_theme_no_deck_inherits_is_still_reported_once() {
         let workspace = workspace();
@@ -1514,13 +1518,15 @@ mod tests {
         let outcome = build_site(&configured, &mut lenient).expect("a lenient run only warns");
         assert_eq!(
             outcome.warnings_emitted, 1,
-            "the index is the one page linking `nope`, and D-8 names no deck"
+            "the index is the one page that resolves the site-level name, and D-8 names no deck"
         );
 
-        // The listing links the name it was given whether or not it is bundled, exactly as a deck
-        // page does: dropping the link would hide the misconfiguration rather than report it.
+        // The listing links a stylesheet the payload carries, so a site-level name the payload does
+        // not hold falls back to the built-in default there while D-8 still names the value the
+        // config wrote (AAP 0.4.4, 0.4.7). A dead link would leave the listing unstyled.
         let index = fs::read_to_string(site.join("index.html")).expect("read the index");
-        assert!(index.contains("revealjs/dist/theme/nope.css"), "{index}");
+        assert!(index.contains("revealjs/dist/theme/black.css"), "{index}");
+        assert!(!index.contains("theme/nope.css"), "{index}");
 
         let strict = build_site(&configured, &mut Diagnostics::new(true))
             .expect_err("--strict escalates the warning");
@@ -1557,9 +1563,10 @@ mod tests {
 
         let index = fs::read_to_string(site.join("index.html")).expect("read the index");
         assert!(
-            index.contains("revealjs/plugin/highlight/nope-hl.css"),
+            index.contains("revealjs/plugin/highlight/monokai.css"),
             "{index}"
         );
+        assert!(!index.contains("highlight/nope-hl.css"), "{index}");
 
         let strict = build_site(&configured, &mut Diagnostics::new(true))
             .expect_err("--strict escalates the warning");
@@ -1595,7 +1602,7 @@ mod tests {
         assert_eq!(outcome.deck_count, 0);
         assert_eq!(
             outcome.warnings_emitted, 2,
-            "D-15 for the deck-free input and D-8 for the theme its empty index links"
+            "D-15 for the deck-free input and D-8 for the site-level theme name the index resolves"
         );
 
         let bundled = build_site(&options(&input, &site), &mut Diagnostics::new(false))

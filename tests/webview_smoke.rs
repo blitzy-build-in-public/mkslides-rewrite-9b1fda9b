@@ -1,13 +1,14 @@
 //! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
 //!
-//! The eight cases here prove **SC-3** — the window opens on the index page, follows a link into a
+//! The nine cases here prove **SC-3** — the window opens on the index page, follows a link into a
 //! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
 //! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
 //! within 2 s at p95 without losing the current slide, a real `serve` picks an edit up in its served
-//! site within the same budget, invalid front matter shows the in-window overlay and the fix clears
-//! it, and `--no-reload` starts no watcher — plus `AAP` 0.4.9's row for a deck deleted while
-//! serving, whose window must end up on the index page. `AAP` 0.12.4 states each case; 0.12.8 runs
-//! this file on the Ubuntu job only:
+//! site within the same budget, including one written to a deck — or to a custom template the
+//! configuration names outside the deck source `PATH` — while that `serve` is still starting up,
+//! invalid front matter shows the in-window overlay and the fix clears it, and `--no-reload` starts
+//! no watcher — plus `AAP` 0.4.9's row for a deck deleted while serving, whose window must end up on
+//! the index page. `AAP` 0.12.4 states each case; 0.12.8 runs this file on the Ubuntu job only:
 //! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 //!
 //! # Two mechanisms, because a window cannot be scripted from outside
@@ -18,10 +19,11 @@
 //!
 //! * **Mechanism A — the compiled binary as a child process**, used by
 //!   [`sc3_window_close_exits_zero_and_removes_temp_dir`], by the socket clause of
-//!   [`sc3_window_opens_index_and_navigates`], by [`sc4_edit_reaches_the_served_site_end_to_end`]
-//!   and by the child part of [`sc4_no_reload_skips_watcher`]. Only a separate process has an exit
-//!   status, a temporary site directory of its own and an entry in the host's listening-socket
-//!   table, and only a real `serve` runs the shipped watcher and its 200 ms debounce, which
+//!   [`sc3_window_opens_index_and_navigates`], by [`sc4_edit_reaches_the_served_site_end_to_end`],
+//!   by [`sc4_edit_during_start_up_is_not_lost`] and by the child part of
+//!   [`sc4_no_reload_skips_watcher`]. Only a separate process has an exit status, a temporary site
+//!   directory of its own and an entry in the host's listening-socket table, and only a real `serve`
+//!   runs the shipped watcher and its 200 ms debounce, which
 //!   [`sc4_edit_reaches_the_served_site_end_to_end`] times by watching the page the child serves
 //!   change.
 //! * **Mechanism B — the in-process harness**, used by every scripted assertion. It builds the
@@ -175,20 +177,34 @@ const SOCKET_CLOSE_AFTER_MS: u64 = 5_000;
 /// How long the socket clause lets the child settle after its site directory appears.
 const SOCKET_SETTLE: Duration = Duration::from_secs(1);
 
-/// The delay `MKSLIDES_CLOSE_AFTER_MS` gives the two cases that edit a source under a real `serve`.
+/// The delay `MKSLIDES_CLOSE_AFTER_MS` gives the three cases that edit a source under a real `serve`.
 ///
 /// Long enough for the initial build, one edit and the observation of what it did to the served
-/// site, and short enough that neither case sits on an idle window afterwards.
+/// site, and short enough that no case sits on an idle window afterwards.
 const EDIT_CLOSE_AFTER_MS: u64 = 10_000;
 
 /// How long a serving child gets, once its page is on disk, before a case edits a source.
 ///
-/// `serve` commits the initial build, builds its event loop and arms the watcher before the window
-/// is created, but only the site directory and the page inside it are visible from outside the
-/// child: an edit written while that setup is still running reaches a directory nobody is watching
-/// yet, and is lost with no event to report. The gap is milliseconds of work in the child, so this
-/// settle is generous, and waiting it out is what makes an edit land on a running watcher.
+/// Every case that edits a source under a real `serve` waits this out, so that what it observes is
+/// steady-state behaviour rather than the child's start-up: `serve` commits the initial build, builds
+/// its event loop and arms its watcher before the window is created, and only the site directory and
+/// the page inside it are visible from outside the child, so an edit written earlier is picked up by
+/// the rebuild the start-up path schedules rather than by the watch the case is about.
+///
+/// Waiting it out is therefore about timing, never about safety: an edit written while `serve` is
+/// still starting up is not lost, because `preview::serve` snapshots its sources across that interval
+/// for the deck source tree, the config file and the custom templates the configuration names, and
+/// [`sc4_edit_during_start_up_is_not_lost`] writes a deck edit and a template edit the instant the
+/// page appears and requires both to reach the served page (`FR-12`).
 const WATCH_ARM_SETTLE: Duration = Duration::from_secs(1);
+
+/// How often the case that writes during `serve`'s start-up looks for the child's page (5 ms).
+///
+/// The instant that case must hit is the one at which the initial build has committed and the
+/// watcher is not armed yet, which is hundreds of milliseconds of event-loop construction wide, so a
+/// poll this fine keeps the write inside it without measuring the interval itself. Every other case
+/// waits with [`POLL_INTERVAL`], which is the contract `AAP` 0.12.4 fixes for the latency case.
+const START_UP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// The quiet period the `--no-reload` case waits before it asserts nothing changed (`AAP` 0.12.4).
 const NO_RELOAD_SETTLE: Duration = Duration::from_millis(2_500);
@@ -351,6 +367,55 @@ fn deck(fourth_slide: &str) -> String {
          ---\n\n\
          ## Fourth slide\n\n{fourth_slide}\n"
     )
+}
+
+/// A custom deck template whose page carries `marker`, so a page rendered from it is recognisable.
+///
+/// It is the file `slides.template` names in the fixture
+/// [`fixture_with_template_beside_the_config`] builds, and it embeds the deck's Markdown the way the
+/// embedded template does (AAP 0.9.3), so the deck's own text still reaches the page and a case can
+/// tell the two sources apart by the text each one contributes. Its name is not `.html.j2`, so no
+/// auto-escaping applies to what it emits; every value it prints is a marker or the Markdown itself.
+fn custom_deck_template(marker: &str) -> String {
+    const TEMPLATE: &str = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
+                            <title>{{ title }}</title></head><body><p>CUSTOM-TEMPLATE</p>\
+                            <section data-markdown><textarea data-template>{{ markdown }}\
+                            </textarea></section></body></html>\n";
+    TEMPLATE.replace("CUSTOM-TEMPLATE", marker)
+}
+
+/// A fixture copy whose decks sit one level below the config file and the custom template it names.
+///
+/// Returns the workspace, the directory `serve` is started in — the default `PATH`, so the deck
+/// source tree — and the template file. The config file and the template therefore sit at
+/// `../mkslides.yml` and `../tpl/slide.j2` from the child's working directory, which is what makes
+/// the template genuinely outside the deck source tree: `slides.template` resolves against the config
+/// file's directory (AAP 0.4.1), and no walk of `PATH` reaches that directory (`FR-12`). The returned
+/// workspace owns every file, so it has to outlive the case.
+fn fixture_with_template_beside_the_config(template_marker: &str) -> (TempDir, PathBuf, PathBuf) {
+    let fixture = fixture_copy();
+    let root = fixture.path().to_path_buf();
+    let input = root.join("src");
+    fs::create_dir_all(&input)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", input.display()));
+    for name in ["a.md", "b.md", "img", "sub"] {
+        let from = root.join(name);
+        let to = input.join(name);
+        fs::rename(&from, &to).unwrap_or_else(|error| {
+            panic!(
+                "cannot move {} to {}: {error}",
+                from.display(),
+                to.display()
+            )
+        });
+    }
+    write(
+        &root.join(config::DEFAULT_CONFIG_FILE),
+        "index:\n  title: Reference\nslides:\n  template: tpl/slide.j2\n",
+    );
+    let template = root.join("tpl").join("slide.j2");
+    write(&template, &custom_deck_template(template_marker));
+    (fixture, input, template)
 }
 
 /// The script `preview::window` builds to paint `message` into the overlay (`AAP` 0.9.3).
@@ -646,6 +711,122 @@ fn await_served_text(
             );
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// A `serve` child caught at the instant its initial site reaches disk (`FR-12`).
+///
+/// That instant opens the one interval in which nothing is watching: the initial build has committed
+/// the site and the watcher is not armed yet, so a write made now produces no filesystem event and
+/// only `preview::serve`'s snapshot comparison can carry it to the served page. Each window owns a
+/// fresh fixture in which the custom template `slides.template` names sits outside the deck source
+/// `PATH` ([`fixture_with_template_beside_the_config`]), so a window can be used to write to either
+/// half of that snapshot and see whether the served page follows.
+struct StartUpWindow {
+    /// The fixture copy the child reads; held for the child's whole run because it owns the sources.
+    _workspace: TempDir,
+    /// The running child.
+    child: Child,
+    /// The deck source `PATH` — the child's working directory, with `-f ../mkslides.yml` beside it.
+    input: PathBuf,
+    /// The custom template `slides.template` names, resolved outside `input` (`AAP` 0.4.1).
+    template: PathBuf,
+    /// The temporary site directory the child built, holding its `index.html` and `a.html`.
+    site: PathBuf,
+}
+
+impl StartUpWindow {
+    /// Starts `serve` over a fresh fixture and returns at the instant its `a.html` is on disk.
+    ///
+    /// `deck_marker` is written into `a.md` and `template_marker` into the custom template before the
+    /// child starts, so the site directory this returns is provably the one this child built, rendered
+    /// through the configured template rather than the embedded one. The page is looked for at
+    /// [`START_UP_POLL_INTERVAL`] with no [`WATCH_ARM_SETTLE`], which is what leaves the caller's write
+    /// inside the unwatched interval instead of past it.
+    fn open(deck_marker: &str, template_marker: &str) -> Self {
+        let (workspace, input, template) = fixture_with_template_beside_the_config(template_marker);
+        write(&input.join("a.md"), &deck(deck_marker));
+
+        let before = serve_temp_dirs();
+        // The config file is named one level above the child's working directory, which is the
+        // directory `slides.template` resolves against, so the template it names stays outside the
+        // source `PATH` the child is given (`AAP` 0.4.1).
+        let mut child = spawn_serve(&input, EDIT_CLOSE_AFTER_MS, &["-f", "../mkslides.yml"]);
+
+        let deadline = Instant::now() + SERVE_TIMEOUT;
+        let site = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stderr = take_stderr(&mut child);
+                    panic!(
+                        "`mkslides serve` exited with {status} before its site was on disk; \
+                         stderr: {stderr}"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => panic!("cannot wait for the preview process: {error}"),
+            }
+            let found = serve_temp_dirs()
+                .difference(&before)
+                .map(|name| std::env::temp_dir().join(name))
+                .find(|candidate| {
+                    candidate.join("index.html").exists()
+                        && fs::read_to_string(candidate.join("a.html")).is_ok_and(|page| {
+                            page.contains(deck_marker) && page.contains(template_marker)
+                        })
+                });
+            if let Some(site) = found {
+                break site;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "`mkslides serve` put no page carrying {deck_marker:?} rendered through the \
+                     template carrying {template_marker:?} on disk within {SERVE_TIMEOUT:?}"
+                );
+            }
+            thread::sleep(START_UP_POLL_INTERVAL);
+        };
+
+        Self {
+            _workspace: workspace,
+            child,
+            input,
+            template,
+            site,
+        }
+    }
+
+    /// Writes `body` to this window's deck `a.md`, inside the source tree the snapshot walks.
+    fn write_deck(&self, body: &str) {
+        write(&self.input.join("a.md"), body);
+    }
+
+    /// Rewrites this window's custom template so a page rendered from it carries `marker`.
+    fn write_template(&self, marker: &str) {
+        write(&self.template, &custom_deck_template(marker));
+    }
+
+    /// Waits for the served `a.html` to carry `wanted`, then for the child to exit `0` on its close.
+    ///
+    /// A write that was lost leaves the page without `wanted`, so this fails the case with the path
+    /// and the text it was waiting for. The child is consumed here because the workspace and its
+    /// window are done with once the assertion has been made.
+    fn await_page_and_exit(mut self, wanted: &str) -> String {
+        let page = await_served_text(
+            &mut self.child,
+            &self.site,
+            "a.html",
+            wanted,
+            RELOAD_TIMEOUT,
+        );
+        let (status, stderr) = wait_for_exit(&mut self.child, SERVE_TIMEOUT);
+        assert!(
+            status.success(),
+            "the preview process must exit 0 when its window closes, got {status}; stderr: {stderr}"
+        );
+        page
     }
 }
 
@@ -1750,6 +1931,54 @@ fn sc4_edit_reaches_the_served_site_end_to_end() {
     assert!(
         status.success(),
         "the preview process must exit 0 when its window closes, got {status}; stderr: {stderr}"
+    );
+}
+
+/// `FR-12`: a source edited while `serve` is still starting up reaches the served page.
+///
+/// Mechanism A only, over two start-up windows — each a child caught at the instant its initial site
+/// is on disk, which is the one interval in which nothing is watching ([`StartUpWindow`]). The first
+/// window writes a deck inside the source tree the snapshot walks; the second writes the custom
+/// template `slides.template` names, which lives outside that tree. Both writes go in with no
+/// [`WATCH_ARM_SETTLE`] at all: a settle is exactly what this case must not have, because it would
+/// move the write past the interval under test and the case would pass with that interval open.
+///
+/// The two are separate windows because one write can carry the other: a deck write alone already
+/// provokes a rebuild that re-reads the template, so a template written beside it would reach the page
+/// even if no snapshot covered it. Writing the template on its own is what makes the second window a
+/// check of the resolved template paths `serve` records before the build, which a walk of `PATH`
+/// cannot substitute for.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_edit_during_start_up_is_not_lost() {
+    let _serialised = temp_dir_guard();
+
+    // The deck half: a source inside the tree the snapshot walks.
+    let deck_marker = unique_text("start-up-owner");
+    let deck_window = StartUpWindow::open(&deck_marker, &unique_text("start-up-template-owner"));
+    let sentinel = unique_text("start-up-edit");
+    deck_window.write_deck(&deck(&sentinel));
+    let served_page = deck_window.await_page_and_exit(&sentinel);
+    assert!(
+        !served_page.contains(&deck_marker),
+        "the rebuild must replace the page the initial build wrote, but a.html still carries the \
+         text its last slide held"
+    );
+
+    // The template half: a source only the paths the configuration names can put in the snapshot.
+    let template_marker = unique_text("start-up-template-base");
+    let template_window =
+        StartUpWindow::open(&unique_text("start-up-template-deck"), &template_marker);
+    let template_sentinel = unique_text("start-up-template-edit");
+    template_window.write_template(&template_sentinel);
+    let served_page = template_window.await_page_and_exit(&template_sentinel);
+    assert!(
+        !served_page.contains(&template_marker),
+        "the rebuild must replace the page the initial template produced, but a.html still carries \
+         the text that template held"
     );
 }
 

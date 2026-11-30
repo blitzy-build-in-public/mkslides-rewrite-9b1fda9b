@@ -66,10 +66,13 @@ pub const FRONT_MATTER_KEYS: [&str; 7] = [
 /// (AAP 0.4.5). A value that is present is the value used, with one exception: a blank `title`
 /// counts as absent, so the title chain of [`deck_title`] continues to the first `# ` heading and
 /// then to the file stem, while a non-blank `title` is the title exactly as written, padding
-/// included. A blank `theme` reaches the deck page as it was written, which is what lets a user
-/// template decide what a blank means. The one value not passed on as written is a
-/// `theme` or `highlight_theme` that could name a file outside the vendored payload, which
-/// [`DeckSettings::with_payload_safe_themes`] replaces with the built-in default.
+/// included. A blank `theme` is not that exception: the block wrote a value, so this module
+/// resolves it as the blank name and the config's theme does not apply. Both theme fields leave
+/// here exactly as resolved, blank included, and are decided at the page:
+/// [`DeckSettings::with_bundled_themes`] replaces a name the vendored payload does not carry —
+/// a blank one among them — with the built-in default, because the page turns that name into a
+/// stylesheet link the payload has to carry; D-8 and D-9 have already reported the value the
+/// author wrote (AAP 0.4.4, 0.4.6, 0.4.7).
 ///
 /// A field the block writes with a value of another type is D-4 rather than a coerced value: the
 /// six string fields go through `schema::strict_optional_string`, so `theme: 5` names the field and
@@ -339,49 +342,41 @@ impl DeckSettings {
         self
     }
 
-    /// Returns these settings with a `theme` or `highlight_theme` that could name a file outside the
-    /// payload replaced by its built-in default (AAP 0.4.4, 0.4.6).
+    /// Returns these settings with a `theme` or `highlight_theme` that the payload does not carry
+    /// replaced by its built-in default (AAP 0.4.4, 0.4.6, 0.4.7).
     ///
-    /// Both names are interpolated into page-relative URLs that sit inside the vendored payload —
-    /// `revealjs/dist/theme/<theme>.css` and `revealjs/plugin/highlight/<highlight_theme>.css` — so
-    /// a value carrying a path separator, a NUL byte or a percent escape (which some file-URL
-    /// implementations decode into a separator before they resolve the reference) names something
-    /// outside those directories the moment a browser resolves it, and a `file://` site has no
-    /// resolver to refuse it (AAP 0.4.6 keeps every link relative to the page). Such a value is not a
-    /// theme name of the 0.4.4 contract, and the author has already been told about it by D-8 or D-9,
-    /// which report the value as written; the page therefore links the built-in default rather than a
-    /// name that leaves the payload.
+    /// Both names become the last segment of a page-relative URL inside the vendored payload —
+    /// `revealjs/dist/theme/<theme>.css` and `revealjs/plugin/highlight/<highlight_theme>.css` — and
+    /// the site's payload is a copy of that tree, so the only value that names a stylesheet the site
+    /// actually carries is one of the bundled stems: `themes` and `highlight_themes` are
+    /// `crate::assets::available_themes` and `crate::assets::available_highlight_themes`, read from
+    /// the embedded tree. A value outside those sets is a link the browser fails to load, and a page
+    /// whose theme link failed renders with no theme at all — the dead stylesheet link AAP 0.2.2
+    /// names as a pitfall and the reason AAP 0.9.4 requires every deck page to show its theme applied
+    /// — so the page links the built-in default instead, which is one of those stems by construction
+    /// (AAP 0.4.4; pinned by the `crate::assets` unit tests that compare the probed sets with the
+    /// stylesheets the embedded tree carries).
     ///
-    /// Every other value is left exactly as resolved: an unbundled plain name keeps its value,
-    /// because D-8/D-9 are warnings of the contract rather than errors, and so does a blank one,
-    /// because a blank value cannot leave the payload and a front matter value that is present stays
-    /// present (AAP 0.4.5).
-    pub fn with_payload_safe_themes(mut self) -> Self {
-        if escapes_payload(&self.theme) {
+    /// That single membership test also covers every value a URL could be talked out of naming a
+    /// bundled stylesheet: a name carrying `/` or `\` climbs out of the theme directory, a NUL byte
+    /// has no place in a URL at all, and a `%` can be decoded into a separator before a file-URL
+    /// resolution — `%2e%2e%2f%2e%2e%2fx` and `a%5cb` both name a file outside the directory without
+    /// carrying a separator — while a blank name, `.` and `..` name no stylesheet anywhere. None of
+    /// them is a bundled stem, so none of them survives, and the emitted URL can only ever be one of
+    /// the payload's own names.
+    ///
+    /// D-8 and D-9 have already reported an unbundled value as the author wrote it, and callers clamp
+    /// after they do, so the warning keeps naming that value (AAP 0.4.7). A bundled name is left
+    /// exactly as resolved, whichever layer supplied it (AAP 0.4.5).
+    pub fn with_bundled_themes(mut self, themes: &[&str], highlight_themes: &[&str]) -> Self {
+        if !themes.contains(&self.theme.as_str()) {
             self.theme = schema::DEFAULT_THEME.to_owned();
         }
-        if escapes_payload(&self.highlight_theme) {
+        if !highlight_themes.contains(&self.highlight_theme.as_str()) {
             self.highlight_theme = schema::DEFAULT_HIGHLIGHT_THEME.to_owned();
         }
         self
     }
-}
-
-/// Whether `name` could resolve to a stylesheet outside the payload directory that links it.
-///
-/// A theme name becomes the last segment of a page-relative URL — the value in
-/// `revealjs/dist/theme/<name>.css` or `revealjs/plugin/highlight/<name>.css` — so a `/` or a `\`
-/// climbs out of that directory on both a URL and a filesystem reading (a browser decodes the
-/// escaped separator before it resolves the reference), and a NUL byte has no place in a URL at all.
-///
-/// A `%` is refused for the separator's reason: a file-URL-to-path conversion that decodes a percent
-/// escape before it resolves the reference turns `%2f` into a `/` and `%5c` into a `\`, so a value
-/// such as `%2e%2e%2f%2e%2e%2fx` or `a%5cb` names a file outside the directory without carrying a
-/// separator itself. Decoding nothing, this module cannot prove such a value stays inside, so it is
-/// treated as leaving. No bundled theme name carries one, and D-8 or D-9 has already named the value
-/// as the author wrote it.
-fn escapes_payload(name: &str) -> bool {
-    name.contains(['/', '\\', '\0', '%'])
 }
 
 /// Resolves one deck's `theme`, `highlight_theme`, separators and `revealjs` (AAP 0.4.5).
@@ -996,43 +991,54 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_name_that_could_leave_the_payload_falls_back_to_the_built_in_default() {
-        // `true` marks a value carrying a path separator, a NUL byte or a percent escape (which a
-        // file-URL-to-path conversion may decode into a separator): once a browser resolves the
-        // page-relative `revealjs/dist/theme/<name>.css`, such a value names a stylesheet outside the
-        // payload, so it is replaced by the built-in default. `false` keeps the value byte for byte —
-        // an unbundled plain name keeps it because D-8/D-9 only warn, and a blank one because a blank
-        // value cannot leave the payload (AAP 0.4.5).
-        let cases: [(&str, bool); 14] = [
-            ("../../x", true),
-            ("../x", true),
-            ("a/b", true),
-            (r"\etc\x", true),
-            ("x\0y", true),
-            ("%2e%2e%2f%2e%2e%2fx", true),
-            ("..%2f", true),
-            ("a%5cb", true),
-            ("moon", false),
-            ("black", false),
-            ("notatheme", false),
-            ("", false),
-            (".", false),
-            ("..", false),
+    fn a_theme_name_that_is_not_bundled_falls_back_to_the_built_in_default() {
+        // `true` marks a value the payload carries: the bundled sets below are the two names the
+        // site would serve, so a value inside them is left byte for byte and anything else —
+        // `notatheme`, a path separator, a NUL byte, a percent escape (which a file-URL-to-path
+        // conversion may decode into a separator), a blank name, `.` or `..` — is replaced by the
+        // built-in default, because the page would otherwise link a stylesheet the tool never wrote
+        // (AAP 0.4.4, 0.4.7). `moon` and `monokai` are bundled in one set and not the other, which is
+        // what keeps the two memberships separate rather than one list for both names.
+        let themes = ["black", "moon"];
+        let highlight_themes = ["monokai", "zenburn"];
+        let cases: [(&str, bool, bool); 15] = [
+            ("../../x", false, false),
+            ("../x", false, false),
+            ("a/b", false, false),
+            (r"\etc\x", false, false),
+            ("x\0y", false, false),
+            ("%2e%2e%2f%2e%2e%2fx", false, false),
+            ("..%2f", false, false),
+            ("a%5cb", false, false),
+            ("moon", true, false),
+            ("monokai", false, true),
+            ("black", true, false),
+            ("notatheme", false, false),
+            ("", false, false),
+            (".", false, false),
+            ("..", false, false),
         ];
 
-        for (value, leaves_the_payload) in cases {
+        for (value, theme_is_bundled, highlight_theme_is_bundled) in cases {
             let front_matter = FrontMatter {
                 theme: Some(value.to_owned()),
                 highlight_theme: Some(value.to_owned()),
                 ..FrontMatter::default()
             };
             let resolved = effective_settings(&Config::default(), &front_matter);
-            let safe = resolved.clone().with_payload_safe_themes();
+            let safe = resolved
+                .clone()
+                .with_bundled_themes(&themes, &highlight_themes);
 
-            let (theme, highlight_theme) = if leaves_the_payload {
-                (schema::DEFAULT_THEME, schema::DEFAULT_HIGHLIGHT_THEME)
+            let theme = if theme_is_bundled {
+                value
             } else {
-                (value, value)
+                schema::DEFAULT_THEME
+            };
+            let highlight_theme = if highlight_theme_is_bundled {
+                value
+            } else {
+                schema::DEFAULT_HIGHLIGHT_THEME
             };
             assert_eq!(safe.theme, theme, "theme {value:?}");
             assert_eq!(
@@ -1052,15 +1058,18 @@ mod tests {
 
     #[test]
     fn a_name_inherited_from_the_config_is_clamped_the_same_way() {
-        let unsafe_config = config_from("slides:\n  theme: ../conf\n  highlight_theme: sub/conf\n");
-        let clamped =
-            effective_settings(&unsafe_config, &FrontMatter::default()).with_payload_safe_themes();
+        let themes = ["black", "moon"];
+        let highlight_themes = ["monokai", "zenburn"];
+
+        let unbundled = config_from("slides:\n  theme: ../conf\n  highlight_theme: sub/conf\n");
+        let clamped = effective_settings(&unbundled, &FrontMatter::default())
+            .with_bundled_themes(&themes, &highlight_themes);
         assert_eq!(clamped.theme, schema::DEFAULT_THEME);
         assert_eq!(clamped.highlight_theme, schema::DEFAULT_HIGHLIGHT_THEME);
 
         let plain_config = config_from("slides:\n  theme: moon\n  highlight_theme: zenburn\n");
-        let kept =
-            effective_settings(&plain_config, &FrontMatter::default()).with_payload_safe_themes();
+        let kept = effective_settings(&plain_config, &FrontMatter::default())
+            .with_bundled_themes(&themes, &highlight_themes);
         assert_eq!(kept.theme, "moon");
         assert_eq!(kept.highlight_theme, "zenburn");
     }

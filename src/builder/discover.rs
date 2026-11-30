@@ -13,7 +13,7 @@
 //!   legitimately be `.`.
 //! * **The site dir is skipped.** A build into `./site` must never discover the pages an earlier
 //!   build wrote there. The site dir and every entry are compared in the one shape
-//!   [`resolved_location`] defines, so a spelling that reaches the same directory through a symlink,
+//!   `resolved_location` defines, so a spelling that reaches the same directory through a symlink,
 //!   or through a different case where the filesystem ignores case, is still recognised: the
 //!   filesystem decides the identity of a location that exists, and the lexical fold answers the
 //!   site dir that does not exist yet, which is exactly when `fs::canonicalize` would fail.

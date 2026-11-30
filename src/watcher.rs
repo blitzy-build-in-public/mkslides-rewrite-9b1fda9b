@@ -364,7 +364,7 @@ fn batching_window(debounce: Duration) -> Duration {
 /// `debounce` is the window in which a burst of writes collapses into one callback, and it is
 /// applied once: `pump_changes` waits out a full window with no further change before calling back,
 /// while the debouncer in front of it only gathers one burst's raw events over
-/// [`batching_window`]'s eighth of it, ticking at that same rate. `serve` passes
+/// `batching_window`'s eighth of it, ticking at that same rate. `serve` passes
 /// [`Duration::from_millis`]`(200)` (`FR-12`, `DR-9`). `on_change` is a plain `Fn` and is called
 /// from a thread this module owns, so it must
 /// not block on the event loop: `src/preview/window.rs` hands it a non-blocking

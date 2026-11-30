@@ -116,7 +116,9 @@ nothing is reported. Every key is optional.
 The bundled reveal.js themes are `beige`, `black`, `black-contrast`, `blood`, `dracula`, `league`, `moon`,
 `night`, `serif`, `simple`, `sky`, `solarized`, `white`, `white-contrast` and
 `white_contrast_compact_verbatim_headers`; the bundled highlight themes are `monokai` and `zenburn`. A theme
-name outside those sets is a warning that lists the bundled names.
+name outside those sets is a warning that lists the bundled names. A page built with such a name links the
+built-in default instead — `black` for the theme and `monokai` for the highlight theme — so the deck still
+renders with a theme rather than an unstyled page.
 
 Three rules apply to the file as a whole:
 

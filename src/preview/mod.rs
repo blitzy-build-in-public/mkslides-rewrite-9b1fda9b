@@ -25,10 +25,14 @@ pub mod window;
 pub use protocol::{handle, resolve, Resolution};
 pub use window::{CustomEvent, WindowConfig};
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
+use walkdir::WalkDir;
 
 use crate::builder::{build_site, BuildOptions};
 use crate::config::schema::Config;
@@ -48,6 +52,129 @@ pub const TEMP_DIR_PREFIX: &str = "mkslides-";
 /// `--debounce-interval` (AAP 0.4.1). Long enough to collapse an editor's save-and-rename burst
 /// into one rebuild, short enough that the reload still reads as immediate.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// What one source file was like at the instant [`source_state`] looked at it (`FR-12`).
+///
+/// The two fields are the cheapest pair a rebuild can be made to react to: a change of either is a
+/// change of the file. The modification time is the finer one, and it is an `Option` because a
+/// filesystem is allowed not to report one, in which case the length still answers for anything
+/// that changes the file's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileState {
+    /// The modification time the filesystem reported, when it reported one at all.
+    modified: Option<SystemTime>,
+
+    /// The file's length in bytes.
+    len: u64,
+}
+
+/// The state of every source file `serve` builds from, as of one walk of the sources (`FR-12`).
+///
+/// Keyed by the path as walked, so two snapshots of an unchanged tree compare equal by
+/// construction: both walks visit the same entries in the same spelling.
+type SourceState = BTreeMap<PathBuf, FileState>;
+
+/// Snapshots the current state of the sources `serve` builds from (`FR-12`).
+///
+/// This exists to close one interval, and only that: [`serve`] takes a snapshot before its initial
+/// build and another one once its watcher has been armed, and a difference between them means
+/// something changed while no watch was listening. Nothing here watches anything, so the snapshot
+/// costs one walk of the sources and no polling at all — an idle preview stays under `NFR-2`'s 1%.
+///
+/// `input` is the deck source `PATH`. A directory is walked the way discovery walks it (`FR-5`):
+/// every regular file beneath it, a symbolic link to one included, its target's state recorded, and
+/// any entry whose name starts with `.` pruned with its whole subtree below the root — so a `.git`
+/// directory or an editor's `.#deck.md` lock file never contributes a spurious change. A file
+/// `PATH` is the only deck whatever its extension, so just that file is recorded. `config_file` is
+/// recorded too when the run resolved one, because editing the configuration rebuilds the site
+/// (`FR-12`) and it usually sits outside the source tree. `named` lists the custom templates the
+/// configuration names — `slides.template` and `index.template`, as
+/// [`crate::builder::render::configured_template_paths`] resolves them — for the same reason, and
+/// more sharply: a template path resolves against the config file's directory, so a custom template
+/// normally sits outside the source tree as well, where no walk of `input` would ever reach it.
+///
+/// A `named` path is recorded only when it resolves to a regular file, the best-effort rule the rest
+/// of this snapshot follows: a path that is a directory, missing or unreadable is left out rather
+/// than turned into an error, because the build that follows is what reports a template it cannot
+/// use (`D-12`).
+///
+/// Best effort throughout: an entry that cannot be read is left out rather than turned into an
+/// error or a diagnostic, because every failure this walk can meet — an unreadable directory, a
+/// dangling link, a file removed between the walk's readdir and its metadata call — is either
+/// reported by the build that follows with the diagnostic that owns it, or is exactly the change
+/// the comparison exists to notice.
+fn source_state(input: &Path, config_file: Option<&Path>, named: &[PathBuf]) -> SourceState {
+    let mut state = SourceState::new();
+    match fs::metadata(input) {
+        // A file `PATH` is the only deck whatever its extension (FR-5), and there is no tree to
+        // walk: the file the user named is the source, so just that file is recorded.
+        Ok(metadata) if metadata.is_file() => record_file(&mut state, input, &metadata),
+        Ok(_) => walk_sources(&mut state, input),
+        Err(_) => {}
+    }
+    if let Some(config_file) = config_file {
+        if let Ok(metadata) = fs::metadata(config_file) {
+            record_file(&mut state, config_file, &metadata);
+        }
+    }
+    for path in named {
+        if let Ok(metadata) = fs::metadata(path) {
+            if metadata.is_file() {
+                record_file(&mut state, path, &metadata);
+            }
+        }
+    }
+    state
+}
+
+/// Records every source file below the directory `input`, pruning hidden entries like discovery
+/// does (`FR-5`, `FR-12`).
+fn walk_sources(state: &mut SourceState, input: &Path) {
+    let walk = WalkDir::new(input)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry.file_name()));
+    for entry in walk {
+        // A directory the walker could not read is skipped here and reported by the build, if it is
+        // reported at all; a snapshot is not the place to invent a diagnostic.
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_dir() {
+            // The walker descends into a directory itself, and only files are sources.
+            continue;
+        }
+        // Read through the path rather than through the entry: `follow_links(false)` reports a link
+        // itself, and discovery accepts a link that resolves to a regular file (FR-5), so it is the
+        // target's state a snapshot must carry. A dangling link, a file that vanished mid-walk and a
+        // special file all answer the same way — nothing about them can change a rebuild, so nothing
+        // is recorded.
+        let Ok(metadata) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.is_file() {
+            record_file(state, entry.path(), &metadata);
+        }
+    }
+}
+
+/// Records `path`'s state as `metadata` reports it, replacing whatever was held for that path.
+fn record_file(state: &mut SourceState, path: &Path, metadata: &fs::Metadata) {
+    state.insert(
+        path.to_path_buf(),
+        FileState {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        },
+    );
+}
+
+/// Whether `name` starts with the `.` that marks a hidden entry, which discovery prunes (`FR-5`).
+///
+/// Discovery owns the rule, and its copy is private to `builder::discover`: this module needs the
+/// one comparison rather than that module's walk, so it is spelled again here as `src/watcher.rs`
+/// spells the deck extension — reading a neighbour's rule, not redefining it.
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+}
 
 /// Everything `mkslides serve` needs above the window.
 ///
@@ -129,7 +256,13 @@ impl ServeOptions {
 ///    loop, which would abort before any diagnostic could be printed (see the module header of
 ///    `window.rs`).
 /// 2. A fresh temporary directory named with [`TEMP_DIR_PREFIX`] becomes the site dir. It is
-///    removed before the process exits, by the window's teardown path (`FR-2`).
+///    removed before the process exits, by the window's teardown path (`FR-2`). Unless
+///    `--no-reload` asked for no watcher at all, the state of every source is captured here
+///    (`source_state`): the deck source tree, the config file, and the custom templates the
+///    configuration names — which usually sit outside that tree, because a template path resolves
+///    against the config file's directory (AAP 0.4.1). This is the last instant before the build
+///    reads them, and step 6 compares that snapshot against one taken once the watcher has been
+///    armed (`FR-12`).
 /// 3. One build runs, with the live client enabled unless `--no-reload` (`FR-10`). A failure is the
 ///    command's error: it propagates as exit `1` and takes the temporary directory with it.
 /// 4. The event loop is built through [`window::build_event_loop`], which wraps that construction
@@ -142,7 +275,17 @@ impl ServeOptions {
 /// 5. When the watcher cannot start, `D-17` is reported and the preview continues without hot
 ///    reload: a preview without hot reload is still useful, while a preview that refuses to open is
 ///    not, so the warning stays non-fatal even under `--strict` (AAP 0.4.8, PF-5).
-/// 6. Control passes to [`window::run`], which never returns. Every rebuild it runs loads the config
+/// 6. The interval between the build and the armed watcher is closed explicitly. No watch exists
+///    before step 4, and the loop's construction alone takes hundreds of milliseconds, so a source
+///    written in that interval would produce no event, no rebuild, no reload and no diagnostic until
+///    the next change. The same sources are therefore snapshot again here — the deck source tree,
+///    the config file, and the custom templates the configuration names, which sit outside that
+///    tree as they usually do — and a difference from step 2 queues exactly one
+///    [`CustomEvent::Changed`], which the loop delivers as soon as it starts and which the window
+///    turns into one rebuild and one reload (`FR-12`). It happens whether or not a watcher started:
+///    the comparison is a snapshot, not a watch, and a preview showing a stale page is no better off
+///    for having lost the edit to `D-17` instead of to the gap.
+/// 7. Control passes to [`window::run`], which never returns. Every rebuild it runs loads the config
 ///    file again from the `-f` argument as the user gave it — `None` re-resolves the default — so a
 ///    change to the configuration takes effect in the preview, a change that no longer loads is
 ///    reported on the rebuild that reads it, and a deleted default `mkslides.yml` stays silent while
@@ -185,6 +328,32 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
         .context("creating the temporary site directory")?;
     let site_dir = temp_dir.path().to_path_buf();
 
+    // The custom templates the configuration names, resolved once for both snapshots below. They are
+    // sources of the served site like any deck (`FR-12`), and because `slides.template` and
+    // `index.template` resolve against the config file's directory they usually sit outside the deck
+    // source tree, where the walk below can never reach them. The build reports the same files among
+    // its `watch_paths`, but only once it has returned — too late to be the "before" half of the
+    // arming-gap comparison, which is taken before the build reads anything.
+    let named_templates = crate::builder::render::configured_template_paths(
+        &options.config,
+        options.config_dir.as_deref(),
+    );
+
+    // What every source looked like before the build below reads it. This is the "before" half of
+    // the arming-gap comparison that follows the watcher's arm attempt: an edit that lands from
+    // here until that point is invisible to a watch, and only this snapshot can tell that it
+    // happened. `--no-reload` takes neither half, because it arms no watcher and must not rebuild
+    // at all (AAP 0.4.1).
+    let sources_before = if options.no_reload {
+        None
+    } else {
+        Some(source_state(
+            &options.input,
+            options.config_file.as_deref(),
+            &named_templates,
+        ))
+    };
+
     let outcome = build_site(&options.build_options(&site_dir), &mut diagnostics)?;
 
     // The loop is built here rather than in `window.rs` because the watcher needs an
@@ -195,12 +364,13 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
     // server answers exits 1 with the guidance line instead of panicking at exit 101.
     let event_loop = window::build_event_loop()?;
 
-    // This is the only thing that ever sends `CustomEvent::Changed` (AAP 0.9.2). The handle travels
-    // into the window below rather than staying here: this frame never runs again, so the window's
-    // teardown is the only place the watcher can be stopped, and it drops the handle before it
-    // removes the served tree. The route to the watcher's tracked set travels beside it: it is
-    // `Some` exactly when a watcher started, so a rebuild retargets the watcher that exists and
-    // nothing at all under `--no-reload` or after `D-17` (`FR-12`).
+    // The watcher is the sender of `CustomEvent::Changed` (AAP 0.9.2), and the arming-gap
+    // comparison below is the only other one. The handle travels into the window below rather than
+    // staying here: this frame never runs again, so the window's teardown is the only place the
+    // watcher can be stopped, and it drops the handle before it removes the served tree. The route
+    // to the watcher's tracked set travels beside it: it is `Some` exactly when a watcher started,
+    // so a rebuild retargets the watcher that exists and nothing at all under `--no-reload` or after
+    // `D-17` (`FR-12`).
     let (watcher, tracked) = if options.no_reload {
         (None, None)
     } else {
@@ -231,6 +401,31 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
         }
     };
 
+    // The arming gap is closed here, and this is the only place that needs to know it exists. The
+    // build above and the loop construction take hundreds of milliseconds between the last source
+    // read and the moment a watch can report anything, and nothing signals a write that lands in
+    // between: it would produce no event, no rebuild, no reload and no diagnostic, and the served
+    // page would keep the stale output until some later change happened to be observed. Comparing
+    // the snapshot taken before the build against one taken now catches exactly that, and one
+    // `CustomEvent::Changed` is queued for it. `tao` buffers a proxy event sent before `run` and
+    // delivers it as soon as the loop starts, so the path the watcher would have driven — shell
+    // `changed`, the rebuild worker, the reload — runs once (`FR-12`).
+    //
+    // It runs whether or not a watcher started. A watcher that failed is `D-17`, whose preview is
+    // still a preview and shows a stale page just as badly as a watched one would; the comparison
+    // costs one walk of the sources and no polling, so it neither weakens `D-17`'s degradation nor
+    // `NFR-2`'s idle budget.
+    if let Some(before) = sources_before {
+        if source_state(
+            &options.input,
+            options.config_file.as_deref(),
+            &named_templates,
+        ) != before
+        {
+            let _ = event_loop.create_proxy().send_event(CustomEvent::Changed);
+        }
+    }
+
     // Nothing follows the hand-off: `run` ends the process from inside the event loop, so the
     // temporary directory is removed and the watcher stopped by that loop's teardown rather than by
     // a destructor of this frame, which never runs (AAP 0.3.2, 0.9.1). The `TempDir` and the
@@ -257,9 +452,9 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
 #[cfg(test)]
 mod tests {
     // The pure parts of this module, which is all of it that a test can reach without a display:
-    // the two constants other tests and requirements pin, and the one decision `serve` makes about
-    // what a build receives. Everything else here ends in an event loop that never returns, which
-    // is `tests/webview_smoke.rs`'s job.
+    // the two constants other tests and requirements pin, the one decision `serve` makes about what
+    // a build receives, and the source snapshot its arming-gap comparison rests on. Everything else
+    // here ends in an event loop that never returns, which is `tests/webview_smoke.rs`'s job.
 
     use super::*;
 
@@ -319,5 +514,108 @@ mod tests {
             !offline.build_options(Path::new("site")).live,
             "--no-reload emits no live client"
         );
+    }
+
+    /// `serve` decides "a source changed while nothing was watching" on this snapshot's equality and
+    /// nothing else, so an unchanged tree must compare equal — otherwise every preview would rebuild
+    /// once for no reason — and every way a source can change must compare unequal (`FR-12`).
+    ///
+    /// The cases share one tree and are folded into one test because each is the same question about
+    /// a different mutation: the equality an arming-gap comparison rests on.
+    #[test]
+    fn source_state_is_equal_for_an_unchanged_tree_and_differs_for_every_kind_of_change() {
+        let root = tempfile::Builder::new()
+            .prefix("mkslides-source-state-")
+            .tempdir()
+            .expect("a temporary directory is creatable");
+        let input = root.path().join("decks");
+        let config = root.path().join("mkslides.yml");
+        fs::create_dir_all(input.join("sub")).expect("the deck tree is creatable");
+        fs::write(input.join("a.md"), "# A\n").expect("the deck is writable");
+        fs::write(input.join("sub/c.md"), "# C\n").expect("the nested deck is writable");
+        fs::write(input.join(".hidden.md"), "# Hidden\n").expect("the hidden deck is writable");
+        fs::write(&config, "index:\n  title: Reference\n").expect("the config file is writable");
+
+        let unchanged = source_state(&input, Some(&config), &[]);
+        assert_eq!(
+            unchanged,
+            source_state(&input, Some(&config), &[]),
+            "two snapshots of one untouched tree must compare equal"
+        );
+        assert!(
+            unchanged.contains_key(&input.join("sub/c.md")),
+            "a deck below the root is a source, nested ones included: {unchanged:?}"
+        );
+        assert!(
+            !unchanged.contains_key(&input.join(".hidden.md")),
+            "a hidden entry is pruned, so it is never a source: {unchanged:?}"
+        );
+
+        fs::write(input.join("a.md"), "# A\n\nsecond slide\n").expect("the deck is rewritable");
+        let appended = source_state(&input, Some(&config), &[]);
+        assert_ne!(appended, unchanged, "appending to a deck is a change");
+
+        fs::write(input.join("sub/d.md"), "# D\n").expect("the new deck is writable");
+        let added = source_state(&input, Some(&config), &[]);
+        assert_ne!(added, appended, "a deck added below the root is a change");
+
+        fs::write(input.join(".hidden.md"), "# Hidden\n\nmore\n")
+            .expect("the hidden deck is rewritable");
+        fs::write(input.join(".gitignore"), "/site\n").expect("the hidden file is writable");
+        let hidden = source_state(&input, Some(&config), &[]);
+        assert_eq!(
+            hidden, added,
+            "writing a hidden entry is not a change, because discovery prunes it"
+        );
+
+        fs::remove_file(input.join("sub/c.md")).expect("the nested deck is removable");
+        let removed = source_state(&input, Some(&config), &[]);
+        assert_ne!(removed, hidden, "removing a deck is a change");
+
+        fs::write(&config, "index:\n  title: Renamed\n").expect("the config file is rewritable");
+        assert_ne!(
+            source_state(&input, Some(&config), &[]),
+            removed,
+            "editing the config file is a change, wherever it sits"
+        );
+
+        // A custom template the configuration names sits beside the config file, outside the deck
+        // source tree this walk covers, so only the `named` list can record it — and an edit there
+        // must read as a change, or an edit written before the watcher is armed is lost (`FR-12`).
+        let templates = root.path().join("tpl");
+        fs::create_dir_all(&templates).expect("the template directory is creatable");
+        let template = templates.join("slide.j2");
+        fs::write(&template, "<html>{{ title }}</html>\n").expect("the template is writable");
+        assert!(
+            !removed.contains_key(&template),
+            "a path outside the deck source tree is not a source unless it is named: {removed:?}"
+        );
+        let named = source_state(&input, Some(&config), std::slice::from_ref(&template));
+        assert!(
+            named.contains_key(&template),
+            "a named template outside the source tree is a source: {named:?}"
+        );
+        let directory_named = source_state(&input, Some(&config), std::slice::from_ref(&templates));
+        assert!(
+            !directory_named.contains_key(&templates),
+            "a named path that is not a regular file is not a source: {directory_named:?}"
+        );
+        fs::write(&template, "<html>{{ title }} edited</html>\n")
+            .expect("the template is rewritable");
+        assert_ne!(
+            source_state(&input, Some(&config), std::slice::from_ref(&template)),
+            named,
+            "editing a named template is a change, wherever it sits"
+        );
+
+        let single = root.path().join("only.md");
+        fs::write(&single, "# Only\n").expect("the single deck is writable");
+        let one_file = source_state(&single, None, &[]);
+        assert_eq!(
+            one_file.len(),
+            1,
+            "a file PATH is the only source, so its tree is not walked: {one_file:?}"
+        );
+        assert!(one_file.contains_key(&single));
     }
 }
