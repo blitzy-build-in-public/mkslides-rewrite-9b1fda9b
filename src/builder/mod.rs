@@ -277,7 +277,7 @@ fn plan_site(
     let mut slideshows: Vec<SlideshowEntry> = Vec::with_capacity(decks.len());
     let mut asset_sources: HashSet<PathBuf> = HashSet::new();
     let mut asset_watch_paths: Vec<PathBuf> = Vec::new();
-    let mut asset_destinations: HashSet<String> = HashSet::new();
+    let mut asset_destinations: HashSet<PathBuf> = HashSet::new();
 
     for deck in &decks {
         let rel_source = deck
@@ -342,21 +342,26 @@ fn plan_site(
             // the site, so the plan refuses it and names the deck that asked for it (NFR-8). The
             // listing page is already in `page_destinations`, and the favicon is the site root's
             // other output; both sets are keyed by [`destination_key`].
-            let destination = destination_key(&job.dest_rel);
+            //
+            // The destination itself is a real path (AAP 0.16.1); the text the message shows and
+            // the key the sets compare are both its [`discover::to_slash`] rendering, which is the
+            // spelling every other site-relative path in a diagnostic uses.
+            let destination_text = discover::to_slash(&job.dest_rel);
+            let destination = destination_key(&destination_text);
             if page_destinations.contains(&destination) {
                 return Err(collision(format!(
                     "asset '{}' referenced from {} would replace the page '{}'; rename one of them",
-                    job.dest_rel,
+                    destination_text,
                     display_deck.display(),
-                    job.dest_rel
+                    destination_text
                 )));
             }
             if favicon_name.as_deref() == Some(destination.as_str()) {
                 return Err(collision(format!(
                     "asset '{}' referenced from {} would replace the favicon '{}'; rename one of them",
-                    job.dest_rel,
+                    destination_text,
                     display_deck.display(),
-                    job.dest_rel
+                    destination_text
                 )));
             }
             // A source inside the site dir is gone by the time the copy runs, because the commit
@@ -380,9 +385,9 @@ fn plan_site(
             // the way D-11 skips one that resolves outside `PATH`. `--strict` still stops the build.
             if payload_paths.contains(&destination) {
                 diagnostics.warn(Warning::AssetOnPayloadPath {
-                    asset: job.dest_rel.clone(),
+                    asset: destination_text.clone(),
                     deck: display_deck.clone(),
-                    payload: job.dest_rel.clone(),
+                    payload: destination_text.clone(),
                 })?;
                 continue;
             }
@@ -1159,7 +1164,7 @@ mod tests {
         let source = workspace.path().join("slides/img/gone.png");
         let jobs = [CopyJob {
             source: source.clone(),
-            dest_rel: "img/gone.png".to_owned(),
+            dest_rel: PathBuf::from("img/gone.png"),
         }];
 
         let error = copy_assets(&site, &site, &jobs)

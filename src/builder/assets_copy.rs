@@ -23,6 +23,22 @@
 //! reading `data-background-size="cover"` as an asset would report `D-10` for a perfectly valid
 //! deck and make a `--strict` build fail over it, so they are deliberately not scanned.
 //!
+//! **Code is not a reference.** A deck that documents its own markup quotes it in a fenced block or
+//! an inline span, and a `src="missing.png"` inside one is a sample rather than a file the deck
+//! needs: reading it would report `D-10` for a file that was never meant to exist and, under
+//! `--strict`, fail the build over a perfectly good deck. The scan therefore steps over a fenced
+//! block — up to three leading spaces, then a run of three or more backticks or of three or more
+//! tildes, to the line that closes it with a run of the same character at least as long, or to the
+//! end of the body when it is never closed — and over an inline span — a run of N backticks to the
+//! next unescaped run of exactly N inside the block the opener sits in, which may cross a plain
+//! line break, or just the run itself when the block ends first or the run is escaped. The block
+//! bound matters: a stray backtick in one paragraph must not pair with another paragraph's stray
+//! backtick and swallow the genuine references written between them, which would drop their copies
+//! with no diagnostic at all, so every ambiguity is settled towards finding the reference rather
+//! than towards dropping it. A code block indented by four spaces is deliberately *not* recognised
+//! as a fence: an indented `src=` is as likely to be real HTML inside a nested element as a sample,
+//! and skipping it would drop a copy the page needs, which is worse than the warning it avoids.
+//!
 //! **What is not an asset.** Anything that is not a relative local file is passed over silently
 //! (`FR-8`: absolute URLs are left untouched): an empty target, a `#fragment` or `?query` target,
 //! a protocol-relative `//host/…`, any target carrying a URI scheme (`http:`, `https:`, `data:`,
@@ -31,20 +47,32 @@
 //!
 //! **Where an asset goes.** A reference is resolved against the *deck's own directory*, because
 //! that is what a relative path in the deck means (AAP 0.4.6), and its destination is its path
-//! relative to the input root, slash-joined: `b.md` referencing `img/pic.png` copies it to
-//! `img/pic.png`, and `sub/c.md` referencing `../img/pic.png` copies it to the same place. A
+//! relative to the input root, carried as path components: `b.md` referencing `img/pic.png` copies
+//! it to `img/pic.png`, and `sub/c.md` referencing `../img/pic.png` copies it to the same place. A
 //! reference that normalises outside the input root would land outside the site directory this
 //! tool owns, so it is reported (`D-11`, DR-23) and not copied — the user is told where it points
 //! and where that is relative to, instead of a file appearing somewhere nobody asked for.
+//!
+//! The destination is a `PathBuf` from the moment it is derived to the moment the file is written
+//! (AAP 0.16.1: build every site-relative path with `Path`/`PathBuf` and convert to a URL only at
+//! the last moment), so an asset under a directory whose name is not valid UTF-8 is copied to the
+//! name it really carries. Only the `D-10` and `D-11` findings render a path as text, through the
+//! deliberately lossy [`to_slash`], because there a message is the only thing the path becomes.
+//!
+//! A reference is trimmed exactly once on the way there. [`referenced_assets`] takes off the
+//! surrounding `<>` Markdown uses for a target containing spaces and any trailing title (AAP
+//! 0.9.1), and the resolver that follows takes the target as it stands: `![angled](<img/my pic.png>)`
+//! is copied to `img/my pic.png`, not to the `img/my` a second trim would leave behind.
 //!
 //! **What is not done here.** This module prints nothing, exits nothing and builds no diagnostic of
 //! its own: it returns its findings and `builder::build_site` turns them into
 //! [`Warning::MissingAsset`](crate::error::Warning::MissingAsset) and
 //! [`Warning::AssetOutsideRoot`](crate::error::Warning::AssetOutsideRoot) through the strict-aware
 //! diagnostics, which is the one place `--strict` escalates a warning into a failure (AAP 0.4.8).
-//! Everything that touches the filesystem is in [`resolve_asset`], [`collect_deck_assets`],
-//! [`favicon_target`] and [`copy`]; [`referenced_assets`] is a pure function of the body string,
-//! which is what keeps the scanner's tests free of temporary files.
+//! Everything that touches the filesystem is in [`resolve_asset`] and the private resolver it
+//! shares with [`collect_deck_assets`], [`favicon_target`] and [`copy`]; [`referenced_assets`] is a
+//! pure function of the body string, which is what keeps the scanner's tests free of temporary
+//! files.
 //!
 //! Paths are folded lexically rather than through `fs::canonicalize`: a missing asset has to be
 //! reported by its intended location, canonicalising fails for a path that does not exist, and
@@ -82,24 +110,38 @@ const ASSET_ATTRIBUTES: [&str; 6] = [
     "data-background-iframe",
 ];
 
-/// One copy operation: a source file inside the input root and the `/`-joined path it takes
-/// relative to the site dir (AAP 0.4.6).
+/// The shortest run of backticks or tildes that opens or closes a fenced code block.
+const FENCE_LENGTH: usize = 3;
+
+/// The most leading spaces a fenced code block may carry before its run of markers.
+const FENCE_INDENT: usize = 3;
+
+/// The fewest `-`, `*` or `_` characters a line may carry and still be a thematic break, which is
+/// also how a deck spells a reveal.js slide separator.
+const BREAK_LENGTH: usize = 3;
+
+/// One copy operation: a source file inside the input root and the path it takes relative to the
+/// site dir (AAP 0.4.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyJob {
     /// The file to read, as resolved from the deck's directory.
     pub source: PathBuf,
-    /// Where it goes, relative to the site dir and `/`-joined on every platform: `img/pic.png` for
-    /// a deck at the root, `sub/img/pic.png` for the same reference written in `sub/c.md`.
-    pub dest_rel: String,
+    /// Where it goes, relative to the site dir: `img/pic.png` for a deck at the root,
+    /// `sub/img/pic.png` for the same reference written in `sub/c.md`. Carried as path components
+    /// rather than as text so that a component which is not valid UTF-8 reaches the copy unchanged
+    /// (AAP 0.16.1); [`copy`] joins it onto the site dir one component at a time.
+    pub dest_rel: PathBuf,
 }
 
 /// Everything one deck's body references: the files to copy and the two findings `D-10` and `D-11`
 /// name.
 ///
-/// Both finding lists hold the same `/`-joined site-relative path a [`CopyJob`] would carry, which
-/// is the name AAP 0.4.7 gives the offending asset in the message — so the warning naming
-/// `img/pic.png` and the copy destination `img/pic.png` are the same string, and SC-2's assertion
-/// that a strict failure names the broken reference holds for a root deck and a nested one alike.
+/// Both finding lists hold the same site-relative path a [`CopyJob`] would carry, rendered as the
+/// `/`-joined text AAP 0.4.7 puts in the message — so the warning naming `img/pic.png` and the
+/// copy destination `img/pic.png` name the same file, and SC-2's assertion that a strict failure
+/// names the broken reference holds for a root deck and a nested one alike. That rendering is the
+/// lossy one [`to_slash`] gives, which is right for a message: a finding is text, while the
+/// destination it describes stays a real path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeckAssets {
     /// One job per distinct destination, in order of first appearance.
@@ -117,8 +159,8 @@ pub enum AssetTarget {
     File {
         /// The file to copy.
         source: PathBuf,
-        /// Its site-root-relative, `/`-joined destination.
-        dest_rel: String,
+        /// Its site-root-relative destination, as path components (AAP 0.16.1).
+        dest_rel: PathBuf,
     },
     /// The reference normalises to a path outside the root (`D-11`): skipped, never copied.
     OutsideRoot {
@@ -169,8 +211,14 @@ pub enum FaviconTarget {
 ///
 /// Returns the targets in order of first appearance, deduplicated by the target as normalised,
 /// so `![a](img/pic.png)` and `![b](<img/pic.png>)` count once. A target keeps its `#fragment` or
-/// `?query` here; dropping those is [`resolve_asset`]'s job, because a fragment selects a slide
-/// rather than a file and only the resolver knows what it is looking for.
+/// `?query` here; dropping those is [`resolve_normalised_reference`]'s job, because a fragment
+/// selects a slide rather than a file and only the resolver knows what it is looking for.
+///
+/// **Every target returned is normalised** — its surrounding `<>` and any trailing title are
+/// already gone (AAP 0.9.1) — so a caller that resolves one must not normalise it again: a second
+/// pass would split `<img/my pic.png>` at its space. [`collect_deck_assets`] therefore resolves
+/// through [`resolve_normalised_reference`], and [`resolve_asset`] is the entry point for a raw
+/// target straight out of a deck.
 ///
 /// Non-asset references of every kind listed in this module's documentation are simply absent from
 /// the result, with no diagnostic: they are not mistakes.
@@ -181,6 +229,10 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
     let mut references: Vec<String> = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
+        if let Some(after_code) = code_skip_at(body, index) {
+            index = after_code;
+            continue;
+        }
         let found =
             markdown_reference_at(body, index).or_else(|| attribute_reference_at(body, index));
         match found {
@@ -194,11 +246,19 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
     references
 }
 
-/// Resolves one reference against the deck's directory and the input root (AAP 0.9.1, `FR-8`).
+/// Resolves one raw target against the deck's directory and the input root (AAP 0.9.1, `FR-8`).
 ///
 /// `deck` is the deck's source file, whose parent directory is the base of resolution, and `root`
 /// is the `PATH` the build was given, which decides both containment and the destination inside
 /// the site dir. For a single-file `PATH` the caller passes that file's parent as `root`.
+///
+/// The argument is a *raw* target — the span a deck spells — so this entry point normalises it
+/// first: surrounding whitespace, the surrounding `<>` Markdown uses for a target containing
+/// spaces, and a trailing `"…"`/`'…'` title all come off ([`normalise_reference`]), which is the
+/// trimming AAP 0.9.1 fixes for the scanner's targets. A caller that already holds a normalised
+/// reference must not come through here, because normalising it twice splits it at its first
+/// space; [`collect_deck_assets`] calls [`resolve_normalised_reference`] instead, and a direct
+/// caller of this function passes what the deck wrote.
 ///
 /// A target whose literal path does not exist but whose percent-decoded form does is resolved
 /// through the decoded form. That is derived from the two-sided encoding rule of AAP 0.3.2: index
@@ -207,8 +267,22 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
 ///
 /// Never fails: every outcome, including "this is not an asset at all", is an [`AssetTarget`].
 pub fn resolve_asset(deck: &Path, asset: &str, root: &Path) -> AssetTarget {
-    let reference = normalise_reference(asset);
-    let target = file_part(&reference);
+    resolve_normalised_reference(deck, &normalise_reference(asset), root)
+}
+
+/// Resolves a reference that is already normalised, as [`referenced_assets`] hands it over.
+///
+/// The `<>` and title trimming of [`normalise_reference`] has already happened, so it must not
+/// happen again here: `<img/my pic.png>` normalised a second time would lose everything from the
+/// space on and look for `img/my`. That is why [`collect_deck_assets`] resolves through this
+/// function rather than through [`resolve_asset`], and why the destination an asset is copied to is
+/// the path the deck named (AAP 0.4.6).
+///
+/// Beyond the resolution rules [`resolve_asset`] documents, this one drops a `#fragment` or
+/// `?query` from the reference ([`file_part`]), since a fragment selects a slide rather than a
+/// file, and falls back to the percent-decoded spelling of a target whose literal form is absent.
+fn resolve_normalised_reference(deck: &Path, reference: &str, root: &Path) -> AssetTarget {
+    let target = file_part(reference);
     let root = lexical_absolute(root);
     let deck = lexical_absolute(deck);
     let deck_dir = deck.parent().unwrap_or_else(|| Path::new(""));
@@ -237,11 +311,17 @@ pub fn resolve_asset(deck: &Path, asset: &str, root: &Path) -> AssetTarget {
 /// copies each job during its commit phase. Repetition is collapsed on both sides — one job per
 /// distinct destination, and one finding per distinct path, so a deck that shows the same image
 /// five times produces one copy and, if it is absent, one warning.
+///
+/// The references it resolves are [`referenced_assets`]' normalised targets, so each one reaches
+/// the filesystem exactly as the deck spelled it and is copied to its path relative to the input
+/// root (AAP 0.4.6).
 pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
     let mut assets = DeckAssets::default();
-    let mut destinations: HashSet<String> = HashSet::new();
+    let mut destinations: HashSet<PathBuf> = HashSet::new();
     for reference in referenced_assets(body) {
-        match resolve_asset(deck, &reference, root) {
+        // [`referenced_assets`] returns normalised targets, so they are resolved without going
+        // through [`normalise_reference`] a second time (see [`resolve_normalised_reference`]).
+        match resolve_normalised_reference(deck, &reference, root) {
             AssetTarget::File { source, dest_rel } => {
                 if destinations.insert(dest_rel.clone()) {
                     assets.jobs.push(CopyJob { source, dest_rel });
@@ -339,10 +419,10 @@ impl std::error::Error for CopyError {
 
 /// Copies one job into `site_dir`, creating the directories it needs (`FR-8`).
 ///
-/// The destination is assembled one `/`-separated segment at a time from `dest_rel`, never by
-/// formatting a path onto the site root (AAP 0.16.1), and a segment that is empty, `.` or `..` is
-/// refused — so even a destination this module did not produce itself can only name a file inside
-/// the site dir.
+/// The destination is assembled one path component at a time from `dest_rel` — a [`PathBuf`], so a
+/// name that is not valid UTF-8 is copied to the name it really carries — never by formatting a
+/// path onto the site root (AAP 0.16.1), and a component that is not a plain name is refused, so
+/// even a destination this module did not produce itself can only name a file inside the site dir.
 ///
 /// # Errors
 ///
@@ -380,8 +460,8 @@ enum Found {
     Copyable {
         /// The file to copy.
         source: PathBuf,
-        /// Its site-root-relative, `/`-joined destination.
-        dest_rel: String,
+        /// Its site-root-relative destination, as path components (AAP 0.16.1).
+        dest_rel: PathBuf,
     },
     /// Something inside the root that is not a file: a directory, or the root itself.
     NotAnAsset,
@@ -412,21 +492,27 @@ fn found_at(root: &Path, deck_dir: &Path, target: &str) -> Found {
         return Found::NotAnAsset;
     }
     let candidate = lexical_absolute(&deck_dir.join(target));
-    let dest_rel = match candidate.strip_prefix(root) {
-        Ok(inside) => to_slash(inside),
+    let inside = match candidate.strip_prefix(root) {
+        Ok(inside) => inside,
         Err(_) => {
             return Found::Outside {
                 dest_rel: relative_slash(root, &candidate),
             }
         }
     };
+    // The destination keeps `inside`'s own components, so a name that is not valid UTF-8 is the
+    // name the asset is copied under (AAP 0.16.1). The two findings below do render it as text,
+    // which is what a message needs.
+    let dest_rel = inside.to_path_buf();
     match fs::metadata(&candidate) {
         Ok(metadata) if metadata.is_file() => Found::Copyable {
             source: candidate,
             dest_rel,
         },
         Ok(_) => Found::NotAnAsset,
-        Err(_) => Found::Absent { dest_rel },
+        Err(_) => Found::Absent {
+            dest_rel: to_slash(&dest_rel),
+        },
     }
 }
 
@@ -484,6 +570,238 @@ fn push_reference(references: &mut Vec<String>, raw: &str) {
 fn push_unique(values: &mut Vec<String>, value: String) {
     if !values.contains(&value) {
         values.push(value);
+    }
+}
+
+/// Skips the code that starts at `index`, returning the index just past it (`FR-8`, `D-10`).
+///
+/// Code is not a reference: a deck that documents its own markup carries samples such as
+/// `src="missing.png"` in a fenced block or an inline span, and reading one as a reference would
+/// report `D-10` for a file that was never meant to exist and fail a `--strict` build over a
+/// perfectly good deck. A fenced block is recognised only at the start of a line, because that is
+/// the only place a fence opens; an inline span is recognised wherever its backticks are.
+///
+/// A run of backticks preceded by an odd number of consecutive backslashes is escaped literal text
+/// rather than a delimiter: it opens no span, so only the run itself is stepped over and what
+/// follows it is still scanned for references.
+///
+/// `None` means no code starts here, so the caller looks for a reference at this position instead.
+fn code_skip_at(body: &str, index: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    if index == 0 || bytes.get(index - 1) == Some(&b'\n') {
+        if let Some(after_fence) = fenced_block_end(bytes, index) {
+            return Some(after_fence);
+        }
+    }
+    if bytes.get(index) != Some(&b'`') {
+        return None;
+    }
+    let run = code_run(bytes, index);
+    if is_escaped_run(bytes, index) {
+        return Some(index + run);
+    }
+    Some(code_span_end(bytes, index, run))
+}
+
+/// The opening fence on the line that starts at `line_start`: its first marker's index, its marker
+/// character and the length of its run.
+///
+/// An opening fence is a run of [`FENCE_LENGTH`] or more backticks or tildes, indented by at most
+/// three spaces, with an optional info string after it. A fourth leading space makes the line
+/// ordinary text or an indented code block rather than a fence, so such a line is not treated as
+/// one here.
+fn fence_opener_at(bytes: &[u8], line_start: usize) -> Option<(usize, u8, usize)> {
+    let mut open = line_start;
+    let mut indent = 0;
+    while bytes.get(open) == Some(&b' ') && indent < FENCE_INDENT {
+        open += 1;
+        indent += 1;
+    }
+    let marker = *bytes.get(open)?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let run = code_run(bytes, open);
+    if run < FENCE_LENGTH {
+        return None;
+    }
+    Some((open, marker, run))
+}
+
+/// The end of the fenced block whose line starts at `line_start`, when a fence opens there.
+///
+/// Whether the line opens a fence at all is [`fence_opener_at`]'s rule.
+fn fenced_block_end(bytes: &[u8], line_start: usize) -> Option<usize> {
+    let (open, marker, run) = fence_opener_at(bytes, line_start)?;
+    Some(fence_end(bytes, open + run, marker, run))
+}
+
+/// The index of the line that closes the fenced block whose content starts at `from`.
+///
+/// The returned index is the end of the closing line itself, so a reference written on the line
+/// after the fence is still scanned. A block that is never closed ends at the end of the body,
+/// which is where the renderer ends it too.
+fn fence_end(bytes: &[u8], from: usize, marker: u8, open_run: usize) -> usize {
+    let mut line = line_end(bytes, from).saturating_add(1);
+    while line < bytes.len() {
+        let end = line_end(bytes, line);
+        if closes_fence(&bytes[line..end], marker, open_run) {
+            return end;
+        }
+        line = end.saturating_add(1);
+    }
+    bytes.len()
+}
+
+/// Whether `line` is the closing fence for an opener of `open_run` `marker` characters.
+///
+/// The fence has to be the line's first non-space content and at least as long as the opener, and
+/// nothing but spaces, tabs or a carriage return may follow it.
+fn closes_fence(line: &[u8], marker: u8, open_run: usize) -> bool {
+    let mut cursor = 0;
+    while line.get(cursor) == Some(&b' ') {
+        cursor += 1;
+    }
+    if line.get(cursor) != Some(&marker) {
+        return false;
+    }
+    let run = code_run(line, cursor);
+    run >= open_run
+        && line[cursor + run..]
+            .iter()
+            .all(|&byte| matches!(byte, b' ' | b'\t' | b'\r'))
+}
+
+/// The index just past the code span opened by `run` backticks at `index`.
+///
+/// The span closes at the next unescaped run of exactly `run` backticks inside the block the
+/// opener sits in, and it may cross a plain line break within that block, which is what CommonMark
+/// allows. Reaching a line that opens a new block first, or the end of the body, means there is no
+/// closing run: the backticks are then ordinary text and only the opening run itself is skipped, so
+/// a stray backtick never swallows the references written after it.
+fn code_span_end(bytes: &[u8], index: usize, run: usize) -> usize {
+    let mut cursor = index + run;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\n' if starts_new_block(bytes, cursor + 1) => return index + run,
+            b'`' => {
+                let closing = code_run(bytes, cursor);
+                if closing == run && !is_escaped_run(bytes, cursor) {
+                    return cursor + run;
+                }
+                cursor += closing;
+            }
+            _ => cursor += 1,
+        }
+    }
+    index + run
+}
+
+/// Whether the backtick run at `index` is escaped literal text rather than a code-span delimiter.
+///
+/// A run preceded by an odd number of consecutive backslashes is an escaped backtick (`` \` ``):
+/// the CommonMark inline scanner reads the pair as text, so it opens no span and closes none. Two
+/// backslashes escape each other instead, which leaves the run active.
+fn is_escaped_run(bytes: &[u8], index: usize) -> bool {
+    let mut cursor = index;
+    let mut backslashes = 0;
+    while cursor > 0 && bytes[cursor - 1] == b'\\' {
+        cursor -= 1;
+        backslashes += 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// Whether the line starting at `line_start` opens a new Markdown block.
+///
+/// A code span is parsed inside one block, so it cannot reach a closing run across a block boundary.
+/// After at most [`FENCE_INDENT`] leading spaces, a line begins a block when it is blank or
+/// whitespace only, opens a fence, is an ATX heading, opens a blockquote, opens a list item, or is a
+/// thematic break or slide separator. Anything else is inside the block — ordinary prose, including
+/// the continuation line of one paragraph — so a span may cross that line break.
+fn starts_new_block(bytes: &[u8], line_start: usize) -> bool {
+    let start = line_start.min(bytes.len());
+    let line = &bytes[start..line_end(bytes, start)];
+    let line = match line.split_last() {
+        Some((&b'\r', head)) => head,
+        _ => line,
+    };
+    if line.iter().all(|&byte| matches!(byte, b' ' | b'\t')) {
+        return true;
+    }
+    let indent = line.iter().take_while(|&&byte| byte == b' ').count();
+    if indent > FENCE_INDENT {
+        return false;
+    }
+    let content = &line[indent..];
+    fence_opener_at(bytes, start).is_some()
+        || opens_atx_heading(content)
+        || content.first() == Some(&b'>')
+        || opens_list_item(content)
+        || is_thematic_break(content)
+}
+
+/// Whether `content` is an ATX heading marker: `#` followed by a space or the end of the line.
+fn opens_atx_heading(content: &[u8]) -> bool {
+    content.first() == Some(&b'#') && matches!(content.get(1), None | Some(&b' '))
+}
+
+/// Whether `content` opens a list item: `-`, `*` or `+` and then a space or tab, or digits and then
+/// `.` or `)` and then a space or tab.
+fn opens_list_item(content: &[u8]) -> bool {
+    match content.first() {
+        Some(&b'-' | &b'*' | &b'+') => {
+            matches!(content.get(1), Some(&b' ') | Some(&b'\t'))
+        }
+        Some(first) if first.is_ascii_digit() => {
+            let digits = content
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            matches!(content.get(digits), Some(&b'.') | Some(&b')'))
+                && matches!(content.get(digits + 1), Some(&b' ') | Some(&b'\t'))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `content` is a thematic break or a reveal.js slide separator: [`BREAK_LENGTH`] or more
+/// `-`, `*` or `_` of one kind, with spaces allowed between them and nothing else on the line.
+fn is_thematic_break(content: &[u8]) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0;
+    for &byte in content {
+        match byte {
+            b' ' => {}
+            b'-' | b'*' | b'_' if marker.unwrap_or(byte) == byte => {
+                marker = Some(byte);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= BREAK_LENGTH
+}
+
+/// The length of the run of one repeated character that starts at `index`, or zero past the end.
+fn code_run(bytes: &[u8], index: usize) -> usize {
+    let Some(&marker) = bytes.get(index) else {
+        return 0;
+    };
+    let mut end = index;
+    while bytes.get(end) == Some(&marker) {
+        end += 1;
+    }
+    end - index
+}
+
+/// The index of the newline that ends the line holding `from`, or the length of `bytes` when that
+/// is the last line and carries no newline.
+fn line_end(bytes: &[u8], from: usize) -> usize {
+    let start = from.min(bytes.len());
+    match bytes[start..].iter().position(|&byte| byte == b'\n') {
+        Some(offset) => start + offset,
+        None => bytes.len(),
     }
 }
 
@@ -662,30 +980,37 @@ fn has_deck_extension(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(OsStr::new(DECK_EXTENSION)))
 }
 
-/// The destination inside `site_dir` for a `/`-joined relative path.
+/// The destination inside `site_dir` for a relative path.
 ///
 /// A destination reaching outside the site dir would put a copy somewhere the user never asked this
-/// tool to write, so the segments are checked rather than trusted: `collect_deck_assets` never
-/// produces such a path, and this refuses one that arrives by any other route.
-fn copy_destination(site_dir: &Path, dest_rel: &str) -> io::Result<PathBuf> {
-    if dest_rel.is_empty() {
-        return Err(invalid_destination(dest_rel));
-    }
+/// tool to write, so the components are checked rather than trusted: `collect_deck_assets` never
+/// produces a path holding anything but plain names, and this refuses one that arrives by any other
+/// route — a `.`, a `..`, a root or a Windows prefix is an error, and so is a path with no component
+/// at all.
+fn copy_destination(site_dir: &Path, dest_rel: &Path) -> io::Result<PathBuf> {
     let mut destination = site_dir.to_path_buf();
-    for segment in dest_rel.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+    let mut components = 0usize;
+    for component in dest_rel.components() {
+        let Component::Normal(part) = component else {
             return Err(invalid_destination(dest_rel));
-        }
-        destination.push(segment);
+        };
+        destination.push(part);
+        components += 1;
+    }
+    if components == 0 {
+        return Err(invalid_destination(dest_rel));
     }
     Ok(destination)
 }
 
 /// The error a destination that is not a plain relative path produces.
-fn invalid_destination(dest_rel: &str) -> io::Error {
+fn invalid_destination(dest_rel: &Path) -> io::Error {
     io::Error::new(
         ErrorKind::InvalidInput,
-        format!("asset destination '{dest_rel}' is not a plain relative path"),
+        format!(
+            "asset destination '{}' is not a plain relative path",
+            dest_rel.display()
+        ),
     )
 }
 
@@ -791,6 +1116,233 @@ mod tests {
         assert_eq!(referenced_assets(body), Vec::<String>::new());
     }
 
+    /// Code is quoted, not referenced: a sample inside a fence or an inline span names no file the
+    /// deck needs, while a real reference before it, after it or on the same line is still found
+    /// (`FR-8`, `D-10`). A span also ends with the block it opened in, and an escaped backtick
+    /// delimits nothing, so a stray opener never reaches a closing run across a block boundary and
+    /// never swallows the references written between the two.
+    #[test]
+    fn code_fences_and_inline_spans_hold_no_references() {
+        let cases: [(&str, &str, &[&str]); 25] = [
+            (
+                "backtick fence",
+                concat!(
+                    "```html\n",
+                    "<img src=\"missing.png\">\n",
+                    "```\n",
+                    "![real](real.png)\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "tilde fence",
+                concat!(
+                    "~~~html\n",
+                    "<img src=\"missing.png\">\n",
+                    "~~~\n",
+                    "![real](real.png)\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "indented fence",
+                concat!(
+                    "   ```\n",
+                    "![a](in-code.png)\n",
+                    "   ~~~ names the other marker\n",
+                    "   ```\n",
+                ),
+                &[],
+            ),
+            (
+                "unterminated fence ends with the body",
+                concat!(
+                    "```\n",
+                    "![a](in-code.png)\n",
+                    "\n",
+                    "![b](also-in-code.png)\n"
+                ),
+                &[],
+            ),
+            (
+                "a shorter run inside the fence does not close it",
+                concat!(
+                    "````\n",
+                    "```\n",
+                    "![a](in-code.png)\n",
+                    "````\n",
+                    "![real](real.png)\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "single-backtick span beside a real reference",
+                "See `![a](in-code.png)` then ![b](real.png)\n",
+                &["real.png"],
+            ),
+            (
+                "double-backtick span holding a single backtick",
+                "``a ` b`` then ![b](real.png)\n",
+                &["real.png"],
+            ),
+            (
+                "span across a line break",
+                concat!("`![a](in-code.png)\n", "still code` then ![b](real.png)\n"),
+                &["real.png"],
+            ),
+            (
+                "backticks with no closing run are literal text",
+                "`not code ![b](real.png)\n",
+                &["real.png"],
+            ),
+            (
+                "references on both sides of a fence",
+                concat!(
+                    "![before](before.png)\n",
+                    "\n",
+                    "```\n",
+                    "![x](skip.png)\n",
+                    "```\n",
+                    "\n",
+                    "![after](after.png)\n",
+                ),
+                &["before.png", "after.png"],
+            ),
+            (
+                "a four-space indented sample is still scanned",
+                "    <img src=\"indented.png\">\n",
+                &["indented.png"],
+            ),
+            (
+                "a tilde run too short to be a fence",
+                "~~struck~~ ![b](real.png)\n",
+                &["real.png"],
+            ),
+            (
+                "a stray opener in prose does not reach across a blank line",
+                concat!(
+                    "The backtick character ` is used for code\n",
+                    "\n",
+                    "![pic](img/real.png)\n",
+                    "\n",
+                    "Another ` appears here\n",
+                ),
+                &["img/real.png"],
+            ),
+            (
+                "a stray opener inside a heading does not reach the next heading",
+                concat!(
+                    "# Heading with a ` in it\n",
+                    "\n",
+                    "![pic](img/pic.png)\n",
+                    "\n",
+                    "# Another ` heading\n",
+                ),
+                &["img/pic.png"],
+            ),
+            (
+                "backslash-escaped backticks open no span",
+                "A literal \\` mark then ![pic](img/real2.png) then another \\` mark\n",
+                &["img/real2.png"],
+            ),
+            (
+                "a stray opener does not swallow html attribute references",
+                concat!(
+                    "Unmatched ` here\n",
+                    "\n",
+                    "<img src=\"img/a.png\">\n",
+                    "\n",
+                    "<section data-background-image=\"media/clip.mp4\"></section>\n",
+                    "\n",
+                    "and another ` there\n",
+                ),
+                &["img/a.png", "media/clip.mp4"],
+            ),
+            (
+                "a span crossing the continuation line of one paragraph",
+                concat!(
+                    "Prose `a code sample spanning\n",
+                    "<img src=\"in-code.png\"> and closing` then ![b](real.png)\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "a span does not cross a blank line",
+                concat!(
+                    "A stray ` opener\n",
+                    "\n",
+                    "![b](real.png) ` and a closer\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "a span does not cross an ATX heading",
+                concat!(
+                    "A stray ` opener\n",
+                    "# A heading\n",
+                    "![b](real.png) ` and a closer\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "a span does not cross a list item",
+                concat!(
+                    "A stray ` opener\n",
+                    "- an item\n",
+                    "![b](real.png) ` and a closer\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "a span does not cross a slide separator",
+                concat!(
+                    "A stray ` opener\n",
+                    "---\n",
+                    "![b](real.png) ` and a closer\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "a fence right after a stray opener",
+                concat!(
+                    "A stray ` opener\n",
+                    "```\n",
+                    "<img src=\"in-code.png\">\n",
+                    "```\n",
+                    "![b](real.png) and another `\n",
+                ),
+                &["real.png"],
+            ),
+            (
+                "an escaped backtick does not close the span",
+                "`sample \\` ![a](in-code.png) ` then ![b](real.png)\n",
+                &["real.png"],
+            ),
+            (
+                "a stray opener with CRLF line endings",
+                concat!(
+                    "The backtick character ` is used for code\r\n",
+                    "\r\n",
+                    "![pic](img/real.png)\r\n",
+                    "\r\n",
+                    "Another ` appears here\r\n",
+                ),
+                &["img/real.png"],
+            ),
+            (
+                "a span crossing a line break with CRLF line endings",
+                "A span `in\r\ncode` then ![b](real.png)\r\n",
+                &["real.png"],
+            ),
+        ];
+
+        for (case, body, expected) in cases {
+            let found = referenced_assets(body);
+            let found: Vec<&str> = found.iter().map(String::as_str).collect();
+            assert_eq!(found, expected, "case: {case}");
+        }
+    }
+
     #[test]
     fn duplicate_references_collapse_in_first_appearance_order() {
         let body = concat!(
@@ -813,21 +1365,21 @@ mod tests {
             resolve_asset(&root.join("a.md"), "img/pic.png", &root),
             AssetTarget::File {
                 source: root.join("img/pic.png"),
-                dest_rel: "img/pic.png".to_owned(),
+                dest_rel: PathBuf::from("img/pic.png"),
             }
         );
         assert_eq!(
             resolve_asset(&root.join("sub/c.md"), "img/pic.png", &root),
             AssetTarget::File {
                 source: root.join("sub/img/pic.png"),
-                dest_rel: "sub/img/pic.png".to_owned(),
+                dest_rel: PathBuf::from("sub/img/pic.png"),
             }
         );
         assert_eq!(
             resolve_asset(&root.join("sub/c.md"), "../img/pic.png", &root),
             AssetTarget::File {
                 source: root.join("img/pic.png"),
-                dest_rel: "img/pic.png".to_owned(),
+                dest_rel: PathBuf::from("img/pic.png"),
             }
         );
     }
@@ -840,14 +1392,14 @@ mod tests {
             resolve_asset(&root.join("a.md"), "img/pic.png#slide-2", &root),
             AssetTarget::File {
                 source: root.join("img/pic.png"),
-                dest_rel: "img/pic.png".to_owned(),
+                dest_rel: PathBuf::from("img/pic.png"),
             }
         );
         assert_eq!(
             resolve_asset(&root.join("a.md"), "img/pic%20one.png", &root),
             AssetTarget::File {
                 source: root.join("img/pic one.png"),
-                dest_rel: "img/pic one.png".to_owned(),
+                dest_rel: PathBuf::from("img/pic one.png"),
             }
         );
     }
@@ -903,11 +1455,36 @@ mod tests {
             assets.jobs,
             vec![CopyJob {
                 source: root.join("img/pic.png"),
-                dest_rel: "img/pic.png".to_owned(),
+                dest_rel: PathBuf::from("img/pic.png"),
             }]
         );
         assert_eq!(assets.missing, vec!["img/nope.png"]);
         assert_eq!(assets.outside_root, vec!["../shared/logo.png"]);
+    }
+
+    /// An angled destination is normalised exactly once, so a space inside it survives to the copy
+    /// job: normalising the scanner's output a second time would truncate `img/pic one.png` at its
+    /// space and report `D-10` for a file that is right there (AAP 0.9.1, FR-8).
+    #[test]
+    fn an_angled_destination_with_a_space_reaches_its_copy_job_intact() {
+        let (_directory, root) = fixture();
+        let body = concat!(
+            "![angled](<img/pic one.png>)\n",
+            "\n",
+            "[titled](<img/pic one.png> \"A title\")\n",
+        );
+
+        let assets = collect_deck_assets(&root.join("a.md"), body, &root);
+
+        assert_eq!(
+            assets.jobs,
+            vec![CopyJob {
+                source: root.join("img/pic one.png"),
+                dest_rel: PathBuf::from("img/pic one.png"),
+            }]
+        );
+        assert!(assets.missing.is_empty());
+        assert!(assets.outside_root.is_empty());
     }
 
     #[test]
@@ -947,7 +1524,7 @@ mod tests {
         let site = directory.path().join("site");
         let job = CopyJob {
             source: source.clone(),
-            dest_rel: "assets/img/pic.png".to_owned(),
+            dest_rel: PathBuf::from("assets/img/pic.png"),
         };
 
         copy(&job, &site).expect("the asset is copied");
@@ -965,7 +1542,7 @@ mod tests {
         let source = directory.path().join("slides/img/gone.png");
         let job = CopyJob {
             source: source.clone(),
-            dest_rel: "img/gone.png".to_owned(),
+            dest_rel: PathBuf::from("img/gone.png"),
         };
 
         let error = copy(&job, &site).expect_err("a missing source cannot be read");
@@ -998,7 +1575,7 @@ mod tests {
         write(&site, "a file, not a directory");
         let job = CopyJob {
             source,
-            dest_rel: "img/pic.png".to_owned(),
+            dest_rel: PathBuf::from("img/pic.png"),
         };
 
         let error = copy(&job, &site).expect_err("a regular file cannot become the site dir");
@@ -1023,7 +1600,7 @@ mod tests {
         let site = directory.path().join("site");
         let job = CopyJob {
             source,
-            dest_rel: "../escape.png".to_owned(),
+            dest_rel: PathBuf::from("../escape.png"),
         };
 
         let error = copy(&job, &site).expect_err("a traversing destination is refused");
@@ -1041,5 +1618,48 @@ mod tests {
             other => panic!("expected a destination-side failure, got {other:?}"),
         }
         assert!(!directory.path().join("escape.png").exists());
+    }
+
+    /// A destination carries the bytes of the name it came from, so an asset under a directory
+    /// whose name is not valid UTF-8 is copied to that name rather than to a `U+FFFD`-substituted
+    /// one that the page could never resolve (AAP 0.4.6, AAP 0.16.1). Comparing against a path
+    /// built from the same raw bytes is what distinguishes the two spellings.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_keeps_a_directory_name_that_is_not_valid_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().join("slides");
+        let odd = OsStr::from_bytes(b"bad\xffdir");
+        let source = root.join(odd).join("img/pic.png");
+        write(&source, "png bytes\n");
+        let deck = root.join(odd).join("deck.md");
+        write(&deck, "# Deck\n");
+
+        let expected = PathBuf::from(odd).join("img/pic.png");
+        assert_eq!(
+            resolve_asset(&deck, "img/pic.png", &root),
+            AssetTarget::File {
+                source: source.clone(),
+                dest_rel: expected.clone(),
+            }
+        );
+
+        let assets = collect_deck_assets(&deck, "![pic](img/pic.png)\n", &root);
+        assert_eq!(
+            assets.jobs,
+            vec![CopyJob {
+                source: source.clone(),
+                dest_rel: expected.clone(),
+            }]
+        );
+
+        let site = directory.path().join("site");
+        copy(&assets.jobs[0], &site).expect("the asset is copied");
+        assert_eq!(
+            fs::read(site.join(&expected)).expect("the copied file keeps the raw byte"),
+            fs::read(&source).expect("the source file")
+        );
     }
 }
