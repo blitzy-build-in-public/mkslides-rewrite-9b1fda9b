@@ -14,13 +14,17 @@
 //!   run and on every platform.
 //! * **A URL is percent-encoded one segment at a time.** A deck page's URL is its
 //!   site-root-relative page path with each `/`-separated segment encoded on its own, so the
-//!   separators survive while a space, a `%` or a non-ASCII byte reach the browser escaped. The
-//!   custom-protocol handler percent-decodes the request path before it maps it to a file
+//!   separators survive while a space, a `%`, a `:` or a non-ASCII byte reach the browser escaped.
+//!   The custom-protocol handler percent-decodes the request path before it maps it to a file
 //!   (`FR-11`), so the two halves of that contract must agree: an index that emitted a raw space
-//!   would `404` on exactly the decks a user notices. Every URL is site-root-relative with no
-//!   leading `/` and is used page-relative, because the index page sits at the site root and every
-//!   link a built page carries is relative to the page itself (AAP 0.4.6) — which is what makes the
-//!   site work from `file://`, from the custom protocol and from any static host alike.
+//!   would `404` on exactly the decks a user notices. A colon is encoded for the scheme case: a
+//!   first segment carrying one (`javascript:x.html`, `data:y.html`) is read by the browser as an
+//!   absolute URL of that scheme instead of the page-relative link every entry has to be
+//!   (AAP 0.4.6), which leaves the deck unclickable from the listing. Every URL is
+//!   site-root-relative with no leading `/` and is used page-relative, because the index page
+//!   sits at the site root and every link a built page carries is relative to the page itself
+//!   (AAP 0.4.6) — which is what makes the site work from `file://`, from the custom protocol and
+//!   from any static host alike.
 //! * **The URL is derived from the path the page is written from.** [`encode_page_path`] encodes the
 //!   `Path` itself rather than a rendered string, so a name holding a byte that is not UTF-8 is
 //!   linked as that byte and resolves to the page the writer produced; a lossy rendering would
@@ -65,7 +69,7 @@ use crate::error::MkslidesError;
 /// The characters percent-encoded inside one URL path segment (`FR-9`, `FR-11`).
 ///
 /// The set is deliberately narrow: the C0/C1 controls (`CONTROLS`) plus the bytes that would
-/// otherwise be read as URL syntax or as an escape sequence — space, `"`, `#`, `<`, `>`, `?`,
+/// otherwise be read as URL syntax or as an escape sequence — space, `"`, `#`, `:`, `<`, `>`, `?`,
 /// `` ` ``, `{`, `}`, `%` and `\`. Everything else is copied as written — `.`, `-`, `_`, `~` and the
 /// ASCII alphanumerics included — because escaping those would be invisible in a unit test and wrong
 /// in production: the site's own pages are named `a.html` and `sub/c.html`, and the links to them
@@ -85,10 +89,19 @@ use crate::error::MkslidesError;
 /// back through the protocol handler. A byte at or above `0x80` is percent-encoded by
 /// `percent_encoding` whether or not this set names it, which is how a non-ASCII deck name survives
 /// the round trip: `мой.html` becomes `%D0%BC%D0%BE%D0%B9.html`, and the handler decodes it back.
+///
+/// Encoding `:` is what keeps every link this crate emits page-relative (AAP 0.4.6). A colon in the
+/// *first* segment of an href makes a browser read the whole value as an absolute URL of that scheme
+/// — a deck named `javascript:x.md` is written to `javascript:x.html` and would otherwise be listed
+/// as `href="javascript:x.html"`, which names no page — and the configured favicon reaches an href
+/// through this same encoder, so `vbscript:icon.png` has the same shape. A colon is legal
+/// percent-encoded inside a path segment and decodes back to the same character, so `a:b.html`
+/// becomes `a%3Ab.html` and still names the file written on disk.
 pub const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'#')
+    .add(b':')
     .add(b'<')
     .add(b'>')
     .add(b'?')
@@ -108,9 +121,11 @@ pub const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
 /// can encode it directly. No separator is added, dropped or encoded, so the result is usable as a
 /// page-relative URL: a template prefixes it with `base`, which is `""` for a page at the site root.
 ///
-/// Its caller is the configured favicon, whose site-root-relative name is exactly one segment of
-/// this shape (AAP 0.9.3). A deck's page path is encoded by [`encode_page_path`] instead, because
-/// that one must come from the [`Path`] the page was written from.
+/// Its callers are the configured favicon, whose site-root-relative name is exactly one segment of
+/// this shape (AAP 0.9.3), and the preview's reload page list, which spells every page the rebuilt
+/// site holds for comparison against `location.pathname` (`FR-12`). A deck's page path is encoded
+/// by [`encode_page_path`] instead, because that one must come from the [`Path`] the page was
+/// written from.
 pub fn encode_path(rel_path: &str) -> String {
     let segments: Vec<String> = rel_path
         .split('/')
@@ -434,6 +449,11 @@ mod tests {
             ("sub/a b.html", "sub/a%20b.html"),
             ("a%20b.html", "a%2520b.html"),
             ("a?b#c.html", "a%3Fb%23c.html"),
+            // A colon is encoded because a name whose first segment carries one would otherwise be
+            // linked as an absolute URL of that scheme instead of the page that was written
+            // (AAP 0.4.6), and the two forms below are the schemes a deck name can begin with.
+            ("a:b.html", "a%3Ab.html"),
+            ("javascript:x.html", "javascript%3Ax.html"),
             ("a<b>\"c\".html", "a%3Cb%3E%22c%22.html"),
             ("a\\b.html", "a%5Cb.html"),
             ("a`b{c}.html", "a%60b%7Bc%7D.html"),
@@ -563,19 +583,63 @@ mod tests {
         assert!(page.contains(">Deck C</a>"), "{page}");
     }
 
+    /// Every href the listing emits is a page-relative URL — the rule AAP 0.4.6 states for both
+    /// generated documents (`FR-9`).
+    ///
+    /// A browser reads an href whose *first* `/`-segment carries a colon as an absolute URL of that
+    /// scheme — `javascript:`, `data:`, `vbscript:` and every other scheme with no `//` included —
+    /// so the segment test is what rejects them all, while the root-absolute and `file:` checks
+    /// beside it keep the cases the contract rows name explicitly. The page therefore carries
+    /// scheme-shaped values on purpose: a deck whose name begins with a scheme, and a favicon that
+    /// begins with one, both handed over in the pre-encoded form the build produces.
     #[test]
     fn every_href_is_page_relative_and_carries_no_scheme() {
-        let page = render_page("Slides", None, reference_entries(), false);
+        let mut slideshows = reference_entries();
+        slideshows.push(entry(
+            "Scheme deck",
+            "javascript:x.md",
+            Path::new("javascript:x.html"),
+        ));
 
-        for href in page.split("href=\"").skip(1).filter_map(|rest| {
-            let end = rest.find('"')?;
-            Some(&rest[..end])
-        }) {
+        let page = render_page(
+            "Slides",
+            Some(encode_path("vbscript:icon.png")),
+            slideshows,
+            false,
+        );
+
+        let hrefs: Vec<&str> = page
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|rest| {
+                let end = rest.find('"')?;
+                Some(&rest[..end])
+            })
+            .collect();
+
+        for href in hrefs {
             assert!(!href.starts_with('/'), "root-absolute href {href:?}");
             assert!(!href.contains("://"), "scheme-carrying href {href:?}");
             assert!(!href.starts_with("file:"), "file href {href:?}");
+
+            let first_segment = href.split('/').next().unwrap_or_default();
+            assert!(
+                !first_segment.contains(':'),
+                "the first segment of {href:?} carries a colon, so a browser reads the whole href \
+                 as an absolute URL of a scheme instead of the page the build wrote"
+            );
         }
+
         assert!(page.contains("href=\"sub/c.html\""), "{page}");
+        assert!(page.contains("href=\"javascript%3Ax.html\""), "{page}");
+        assert!(page.contains("href=\"vbscript%3Aicon.png\""), "{page}");
+        assert_eq!(
+            percent_encoding::percent_decode_str("javascript%3Ax.html")
+                .decode_utf8()
+                .expect("the encoding is ASCII"),
+            "javascript:x.html",
+            "the href does not decode to the page that was written"
+        );
     }
 
     /// A page name carrying `&` is linked percent-encoded, so the bytes the listing emits name the
@@ -664,6 +728,7 @@ mod tests {
         let page = render_page("Slides", None, Vec::new(), false);
 
         assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
         assert!(page.trim_end().ends_with("</html>"), "{page}");
         assert!(page.contains("<title>Slides</title>"), "{page}");
         assert!(page.contains("revealjs/dist/reveal.css"), "{page}");

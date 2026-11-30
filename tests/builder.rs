@@ -698,6 +698,70 @@ fn two_decks_that_map_to_one_page_are_refused() {
 }
 
 #[test]
+fn a_scheme_shaped_deck_name_is_listed_page_relative() {
+    // A deck named `javascript:x.md` is written to `javascript:x.html`, and a browser reads an href
+    // whose first segment carries a `:` as an absolute URL of that scheme rather than as the link to
+    // the page the build wrote — so AAP 0.4.6's "every link is relative to the page itself" is only
+    // kept if the listing percent-encodes the colon (FR-9). The deck stays reachable by clicking its
+    // entry, and the encoded href still decodes to the file that is on disk.
+    let workspace = TempDir::new().expect("a temporary directory for the decks");
+    let input = workspace.path().join("decks");
+    let site = workspace.path().join("site");
+    write(
+        &input.join("javascript:x.md"),
+        "# JavaScript scheme\n\nA deck whose name begins with a scheme.\n",
+    );
+    write(
+        &input.join("data:y.md"),
+        "# Data scheme\n\nA deck whose name begins with another scheme.\n",
+    );
+    write(&input.join("plain.md"), "# Plain\n\nAn ordinary deck.\n");
+
+    let outcome = build(&input, &site, false).expect("the three decks build");
+    assert_eq!(outcome.deck_count, 3, "each deck is discovered");
+
+    // Every deck keeps its own page name; only the URL spelling of it is encoded (AAP 0.4.6).
+    assert_eq!(
+        built_pages(&site),
+        [
+            "data:y.html".to_string(),
+            "javascript:x.html".to_string(),
+            "plain.html".to_string(),
+        ],
+        "each deck is written under its own name"
+    );
+
+    let index = page(&site.join("index.html"));
+    for href in ["javascript%3Ax.html", "data%3Ay.html", "plain.html"] {
+        assert!(
+            index.contains(&format!("href=\"{href}\"")),
+            "the index links {href}: {index}"
+        );
+    }
+
+    for href in index
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+    {
+        let first_segment = href.split('/').next().unwrap_or_default();
+        assert!(
+            !first_segment.contains(':'),
+            "the first segment of {href:?} carries a colon, so a browser reads the whole href as an \
+             absolute URL of a scheme and the deck is unreachable from the listing: {index}"
+        );
+    }
+
+    assert_eq!(
+        percent_encoding::percent_decode_str("javascript%3Ax.html")
+            .decode_utf8()
+            .expect("the encoding is ASCII"),
+        "javascript:x.html",
+        "the href does not decode to the page that was written"
+    );
+}
+
+#[test]
 fn math_deck_links_katex_before_plugin_bundle() {
     // `plugins` is a site-wide config key with no front matter counterpart (AAP 0.4.4, 0.4.5), so
     // the math selection goes in the config file. A deck that carried it in its front matter would

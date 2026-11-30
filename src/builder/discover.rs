@@ -22,10 +22,12 @@
 //!   and a symlinked file is never a deck: a link's target lies outside the tree the user named, and
 //!   reading it would publish any file the build user can read (AAP 0.1.1). The one path that may be
 //!   a link is a file `PATH`, which the user names explicitly — see [`single_file_deck`].
-//! * **The order is deterministic.** Decks come back sorted by a byte comparison of their
-//!   `/`-joined relative source path (NFR-7), so `B.md` precedes `a.md` (`0x42` before `0x61`) and
-//!   the index page lists decks in the same order on every run and on every platform. Nothing
-//!   downstream re-orders them.
+//! * **The order is deterministic.** Decks come back sorted by a byte comparison of the bytes the
+//!   filesystem holds for their `/`-joined relative source path (NFR-7), so `B.md` precedes `a.md`
+//!   (`0x42` before `0x61`) and the index page lists decks in the same order on every run and on
+//!   every platform. The key is the path's own bytes and never [`to_slash`]'s rendering of them:
+//!   two names that differ only in bytes which are not valid UTF-8 render alike, so a comparison of
+//!   the rendering would leave their order to the walk. Nothing downstream re-orders the decks.
 //!
 //! A directory `PATH` keeps the files whose extension is `md`, compared case-insensitively:
 //! `DECK.MD` is a deck and `deck.markdown` is not, matching upstream's `suffix.lower() == ".md"`.
@@ -95,7 +97,7 @@ pub fn discover(input: &Path, site_dir: &Path) -> Result<Vec<Deck>, MkslidesErro
     // the walk prunes the directory `site_dir` resolves to, however the user reached it.
     let site_dir_abs = resolved_location(site_dir);
     let site_dir_name = site_dir_abs.file_name().map(OsStr::to_os_string);
-    let mut found: Vec<(String, Deck)> = Vec::new();
+    let mut found: Vec<(Vec<u8>, Deck)> = Vec::new();
     let walk = WalkDir::new(input)
         .follow_links(false)
         .into_iter()
@@ -113,11 +115,11 @@ pub fn discover(input: &Path, site_dir: &Path) -> Result<Vec<Deck>, MkslidesErro
             )))
         })?;
         found.push((
-            to_slash(relative),
+            sort_key(relative),
             deck_for(entry.path().to_path_buf(), relative),
         ));
     }
-    found.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    found.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(found.into_iter().map(|(_, deck)| deck).collect())
 }
 
@@ -131,7 +133,10 @@ pub fn discover(input: &Path, site_dir: &Path) -> Result<Vec<Deck>, MkslidesErro
 ///
 /// The conversion is deliberately lossy. A path rendered here becomes a page link and a diagnostic
 /// message, and neither can carry bytes that are not UTF-8, so a name that does not decode appears
-/// with `U+FFFD` in place of the offending bytes rather than failing the build.
+/// with `U+FFFD` in place of the offending bytes rather than failing the build. That loss is exactly
+/// why discovery never orders decks by this rendering: two names that differ only in bytes which are
+/// not valid UTF-8 render to the same string, and [`sort_key`] is what compares the bytes the
+/// filesystem holds (NFR-7).
 pub fn to_slash(path: &Path) -> String {
     let parts: Vec<String> = path
         .components()
@@ -142,6 +147,35 @@ pub fn to_slash(path: &Path) -> String {
         })
         .collect();
     parts.join("/")
+}
+
+/// The key [`discover`] sorts a deck by: the bytes `path` holds, `/`-joined (NFR-7).
+///
+/// The order NFR-7 fixes is byte order of the relative path, so the comparison has to see the bytes
+/// the filesystem holds. [`to_slash`] is the same path as a page link or a diagnostic message, and
+/// its rendering is lossy by design, which is why it cannot serve as the key: two deck names that
+/// differ only in bytes which are not valid UTF-8 — `deck-\xff.md` and `deck-\xfe.md` — both render
+/// to `deck-\u{FFFD}.md`, a comparison of those renderings reports them equal, and the order between
+/// them would be whatever the operating system's `readdir` returned.
+///
+/// The components are joined the way [`to_slash`] joins them, so the key of `a/b/deck.md` is
+/// `b"a/b/deck.md"` and the two conversions agree on which components count: `Normal` contributes its
+/// own bytes, each `ParentDir` contributes `..`, `CurDir`, `RootDir` and a Windows prefix contribute
+/// nothing, and the key never starts or ends with a separator.
+fn sort_key(path: &Path) -> Vec<u8> {
+    let mut key: Vec<u8> = Vec::new();
+    for component in path.components() {
+        let part = match component {
+            Component::Normal(part) => part.as_encoded_bytes(),
+            Component::ParentDir => b"..",
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => continue,
+        };
+        if !key.is_empty() {
+            key.push(b'/');
+        }
+        key.extend_from_slice(part);
+    }
+    key
 }
 
 /// Reads the metadata of the input path, naming it in both the missing and the unreadable case.
@@ -548,6 +582,66 @@ mod tests {
         for _ in 0..3 {
             let again = discover(root.path(), &root.path().join("site")).expect("discover");
             assert_eq!(again, first);
+        }
+    }
+
+    /// A deck name that does not decode is ordered by the bytes it holds, never by how it renders
+    /// (`NFR-7`).
+    ///
+    /// The two names differ only in a byte that is not valid UTF-8, so `to_slash` renders both alike
+    /// and a key taken from that rendering would leave the order to the walk. They are created in the
+    /// reverse of the expected order, so the directory's own enumeration cannot supply the answer
+    /// either.
+    #[cfg(unix)]
+    #[test]
+    fn decks_are_ordered_by_the_bytes_of_a_name_that_is_not_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let root = workspace();
+        for name in [b"deck-\xff.md".to_vec(), b"deck-\xfe.md".to_vec()] {
+            fs::write(root.path().join(OsString::from_vec(name)), "# Deck").expect("write file");
+        }
+
+        let decks = discover(root.path(), &root.path().join("site")).expect("discover");
+
+        let order: Vec<&[u8]> = decks
+            .iter()
+            .map(|deck| deck.output_rel.as_os_str().as_bytes())
+            .collect();
+        assert_eq!(
+            order,
+            [b"deck-\xfe.html".as_slice(), b"deck-\xff.html".as_slice()],
+            "byte order puts 0xfe before 0xff"
+        );
+        // The key this order must not be taken from: both names render to one string, so sorting on
+        // the renderings would see a tie and keep whatever order the walk returned.
+        assert_eq!(
+            to_slash(&decks[0].output_rel),
+            to_slash(&decks[1].output_rel),
+            "the lossy rendering ties the two names"
+        );
+    }
+
+    /// The sort key carries the components `to_slash` carries, so the two conversions cannot
+    /// disagree about which part of a path is in the order (`NFR-7`).
+    #[test]
+    fn the_sort_key_carries_the_same_components_as_to_slash_but_keeps_their_bytes() {
+        for spelling in [
+            "a/b/deck.md",
+            "deck.md",
+            "",
+            "./a/b",
+            "/a/b",
+            "a/../b",
+            "a/",
+        ] {
+            let path = Path::new(spelling);
+            assert_eq!(
+                String::from_utf8(sort_key(path)).expect("an ASCII key is UTF-8"),
+                to_slash(path),
+                "the key and the rendering disagree about {spelling:?}"
+            );
         }
     }
 

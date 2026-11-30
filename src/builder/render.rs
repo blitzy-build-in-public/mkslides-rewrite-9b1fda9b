@@ -1241,6 +1241,7 @@ mod tests {
         );
 
         assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
         assert!(page.contains("<title>Deck</title>"), "{page}");
         assert!(
             page.contains(

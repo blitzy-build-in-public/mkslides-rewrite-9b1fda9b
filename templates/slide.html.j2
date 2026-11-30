@@ -2,6 +2,10 @@
    Implements the slide template variable set and the default page structure of that interface.
    Compiled into the binary by src/assets.rs, rendered by src/builder/render.rs under strict
    undefined handling with HTML auto-escaping; a `slides.template` file replaces it wholesale.
+   The document element declares `lang="en"` as a fixed value rather than a template variable: neither the
+   config schema nor the front matter contract names a language (AAP 0.4.4), so the page states the default
+   WCAG 3.1.1 asks of every document, and a deck in another language states its own through the
+   `slides.template` file the config names, which stands in for this template entirely.
    The <div class="reveal"><div class="slides"> pair around the Markdown section is the one departure
    from that style-free, semantic page, and it is load-bearing: it is reveal.js's mandatory
    presentation root, without which Reveal.initialize throws rather than initialising a deck. Those
@@ -44,7 +48,7 @@
    and the separators carry author text and stay ordinary values, so the auto-escaping still applies
    to them. -#}
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <title>{{ title }}</title>{% if favicon %}

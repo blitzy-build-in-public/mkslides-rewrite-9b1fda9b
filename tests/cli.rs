@@ -362,6 +362,44 @@ fn build_site_dir_option() {
     );
 }
 
+/// `-d/--site-dir` accepts a path that is a symbolic link to a directory: the site is written into
+/// the directory the link names and the link itself survives (`AAP` 0.4.1, 0.4.3, `D-13`).
+///
+/// A linked output directory is how a user publishes into a directory that lives elsewhere, so the
+/// run has to write through the link; replacing the link with a real directory would leave the
+/// directory it named holding whatever was there before.
+#[cfg(unix)]
+#[test]
+fn build_site_dir_symlink_to_a_directory_is_built_into() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = fixture_copy();
+    let published = TempDir::new().expect("the directory the link names");
+    let link = workspace.path().join("alias");
+    symlink(published.path(), &link).expect("a symlink to the published directory");
+
+    happy_path(in_workspace(workspace.path()).args(["build", ".", "-d", "alias"]));
+
+    for page in ["index.html", "a.html", "b.html", "sub/c.html"] {
+        let page = published.path().join(page);
+        assert!(page.is_file(), "-d alias must write {}", shown(&page));
+    }
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("the site dir is still there")
+            .file_type()
+            .is_symlink(),
+        "-d alias must still be the link it was: {}",
+        shown(&link)
+    );
+    let default_site = workspace.path().join("site");
+    assert!(
+        !default_site.exists(),
+        "no default site dir may appear when -d names another: {}",
+        shown(&default_site)
+    );
+}
+
 /// `-f/--config-file` selects the config file, whose `index.title` reaches the index page.
 #[test]
 fn build_config_file_option() {

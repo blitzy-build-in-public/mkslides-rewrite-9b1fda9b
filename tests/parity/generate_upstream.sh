@@ -467,6 +467,47 @@ ASSET_DESTINATION = re.compile(
     r"\.relative_to\(self\.md_root_path\)$"
 )
 
+# DR-29's subject: an `@import` rule and the location it names. The target is captured
+# whether the rule writes it quoted, through `url()` or bare, and the capture stops at the
+# quote, parenthesis, whitespace or semicolon that ends it, so a trailing media query is
+# not read as part of the target.
+IMPORT_RULE = re.compile(
+    r"@import\s+(?:url\(\s*)?[\"']?(?P<target>[^\"')\s;]+)", re.IGNORECASE
+)
+
+# What makes an `@import` target a network location: a scheme, or the protocol-relative
+# form a browser resolves against the page's own scheme. A local target such as
+# `./fonts/league-gothic/league-gothic.css` is neither, which is what tells DR-29's eleven
+# remote rules apart from a local import a stylesheet also carries.
+NETWORK_TARGET_PREFIXES = ("http://", "https://", "//")
+
+# DR-29's upstream column: how many theme stylesheets the installed release ships, which
+# of them carry a remote `@import`, how many such rules the whole theme directory holds,
+# and the one host every target names.
+THEME_STYLESHEETS = 14
+REMOTE_IMPORT_THEMES = (
+    "beige",
+    "blood",
+    "league",
+    "moon",
+    "night",
+    "simple",
+    "sky",
+    "solarized",
+)
+REMOTE_IMPORT_RULES = 11
+REMOTE_IMPORT_HOST = "fonts.googleapis.com"
+
+# DR-30's subject: the document's `<html>` start tag and the language attribute that would
+# make it declare one. The two packaged page templates are both read, because the row
+# records that neither declares a language. The start tag is matched as an element rather
+# than one literal spelling, so a template that re-spaces it or carries another attribute
+# still settles the row, and the attribute is matched as a whole name, so an author's
+# `data-lang` is not read as a declaration the row says upstream does not make.
+PAGE_TEMPLATES = ("slideshow.html.jinja", "index.html.jinja")
+HTML_START_TAG = re.compile(r"<html\b[^>]*>", re.IGNORECASE)
+LANGUAGE_ATTRIBUTE = re.compile(r"(?<![A-Za-z0-9_-])lang(?![A-Za-z0-9_-])", re.IGNORECASE)
+
 UPSTREAM_ONLY_KEYS = (
     ("index", upstream_config.Index, ("favicon", "theme", "nav", "enable_footer")),
     ("slides", upstream_config.Slides, ("charset", "preprocess_script", "title")),
@@ -484,9 +525,6 @@ UNREADABLE_ROWS = {
     "DR-24": "what upstream's own build does with two producers of one site-relative "
     "path, checked from this side by the collision cases in src/builder/mod.rs and "
     "tests/builder.rs",
-    "DR-29": "the remote @import rules the vendored theme stylesheets ship with, checked "
-    "from this side by src/assets.rs's "
-    "no_embedded_stylesheet_names_a_network_location",
 }
 
 
@@ -529,11 +567,42 @@ def css_stems(*parts):
     )
 
 
+def theme_stylesheets():
+    """Return the theme stylesheets the package ships as `{stem: text}`.
+
+    The reveal.js theme directory is where upstream keeps the stylesheets a deck's theme
+    names, so every `.css` entry under it is one of them, whatever the entry order is.
+    """
+    directory = resources.files("mkslides").joinpath(
+        "assets", "reveal.js", "dist", "theme"
+    )
+    return {
+        Path(entry.name).stem: entry.read_text(encoding="utf-8")
+        for entry in directory.iterdir()
+        if entry.name.endswith(".css")
+    }
+
+
+def remote_import_targets(stylesheet):
+    """Return the targets of `stylesheet`'s `@import` rules that are network locations."""
+    return [
+        match.group("target")
+        for match in IMPORT_RULE.finditer(stylesheet)
+        if match.group("target").startswith(NETWORK_TARGET_PREFIXES)
+    ]
+
+
+def import_host(target):
+    """Return the host an `@import` target names, without its scheme or protocol slashes."""
+    return target.split("//", 1)[-1].split("/", 1)[0]
+
+
 def collapsed(source):
     """Return `source` with every run of whitespace reduced to one space.
 
-    A check that reads a statement out of a module's source is the one caller: collapsing
-    the whitespace lets it match the statement across the line breaks a formatter inserts.
+    A check that reads a statement out of a module's source and one that reads a start tag
+    out of a template are its callers: collapsing the whitespace lets either match a value
+    across the line breaks a formatter or a template's author inserts.
     """
     return " ".join(source.split())
 
@@ -1154,6 +1223,50 @@ def check_favicon_output_path():
     confirm(row, recorded)
 
 
+def check_theme_imports():
+    """DR-29: eight of the fourteen theme sheets carry eleven remote `@import` rules."""
+    row = "DR-29"
+    recorded = (
+        "eight of the fourteen theme stylesheets (%s) carry eleven remote @import rules "
+        "between them, every rule naming %s"
+        % (", ".join(REMOTE_IMPORT_THEMES), REMOTE_IMPORT_HOST)
+    )
+    stylesheets = theme_stylesheets()
+    same(row, recorded, THEME_STYLESHEETS, len(stylesheets))
+    carriers = {}
+    for stem, text in stylesheets.items():
+        targets = remote_import_targets(text)
+        if targets:
+            carriers[stem] = targets
+    same(row, recorded, list(REMOTE_IMPORT_THEMES), sorted(carriers))
+    same(row, recorded, REMOTE_IMPORT_RULES, sum(len(t) for t in carriers.values()))
+    hosts = sorted({import_host(target) for t in carriers.values() for target in t})
+    same(row, recorded, [REMOTE_IMPORT_HOST], hosts)
+    confirm(row, recorded)
+
+
+def check_page_language():
+    """DR-30: both packaged templates emit a bare `<html>` start tag."""
+    row = "DR-30"
+    recorded = (
+        "both packaged templates emit a bare <html> start tag, so no generated page "
+        "declares a language"
+    )
+    for template in PAGE_TEMPLATES:
+        start_tag = HTML_START_TAG.search(packaged_text("assets", "templates", template))
+        if start_tag is None:
+            contradict(row, recorded, "%s with no <html> start tag" % template)
+        tag_text = collapsed(start_tag.group(0))
+        if LANGUAGE_ATTRIBUTE.search(tag_text):
+            contradict(
+                row,
+                recorded,
+                "%s, whose <html> start tag declares a language (%s)"
+                % (template, tag_text),
+            )
+    confirm(row, recorded)
+
+
 def check_shared_null_keys():
     """Defaults audit: the three path-valued keys are accepted upstream and default to null."""
     row = "defaults audit"
@@ -1259,6 +1372,8 @@ def main(argv):
     check_deck_katex_config()
     check_custom_template_paths()
     check_favicon_output_path()
+    check_theme_imports()
+    check_page_language()
     check_shared_null_keys()
     check_client_side_markdown()
     # Last, because it reads the set the checks above recorded as they settled their rows.

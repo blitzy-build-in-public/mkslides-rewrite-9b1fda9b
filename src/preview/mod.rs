@@ -114,17 +114,23 @@ type SourceState = BTreeMap<PathBuf, FileState>;
 /// something changed while no watch was listening. Nothing here watches anything, so the snapshot
 /// costs one walk of the sources and no polling at all — an idle preview stays under `NFR-2`'s 1%.
 ///
-/// `input` is the deck source `PATH`. A directory is walked the way discovery walks it (`FR-5`):
-/// every regular file beneath it, a symbolic link to one included, its target's state recorded, and
-/// any entry whose name starts with `.` pruned with its whole subtree below the root — so a `.git`
-/// directory or an editor's `.#deck.md` lock file never contributes a spurious change. A file
-/// `PATH` is the only deck whatever its extension, so just that file is recorded. `config_file` is
-/// recorded too when the run resolved one, because editing the configuration rebuilds the site
-/// (`FR-12`) and it usually sits outside the source tree. `named` lists the custom templates the
-/// configuration names — `slides.template` and `index.template`, as
-/// [`crate::builder::render::configured_template_paths`] resolves them — for the same reason, and
-/// more sharply: a template path resolves against the config file's directory, so a custom template
-/// normally sits outside the source tree as well, where no walk of `input` would ever reach it.
+/// `input` is the deck source `PATH`. A directory is walked for every regular file beneath it — a
+/// symbolic link to one included, read through its path so that its target's state is recorded —
+/// and any entry whose name starts with `.` is pruned with its whole subtree below the root, so a
+/// `.git` directory or an editor's `.#deck.md` lock file never contributes a spurious change. A
+/// link is read through because that is what a rebuild reads: an asset reached through a link whose
+/// target stays inside the source root is copied from the link, so the bytes the site receives are
+/// its target's (`FR-8`, DR-23) — and a target rewritten between two builds publishes the new
+/// bytes. Discovery decides the other way, and still does — every entry is judged by its own
+/// type, so a symlinked file is never a deck (`FR-5`) — because this walk asks what a rebuild
+/// would read, not which files are decks. A file `PATH` is the only deck whatever its extension,
+/// so just that file is recorded. `config_file` is recorded too when the run resolved one, because
+/// editing the configuration rebuilds the site (`FR-12`) and it usually sits outside the source
+/// tree. `named` lists the custom templates the configuration names — `slides.template` and
+/// `index.template`, as [`crate::builder::render::configured_template_paths`] resolves them — for
+/// the same reason, and more sharply: a template path resolves against the config file's
+/// directory, so a custom template normally sits outside the source tree as well, where no walk
+/// of `input` would ever reach it.
 ///
 /// A `named` path is recorded only when it resolves to a regular file, the best-effort rule the rest
 /// of this snapshot follows: a path that is a directory, missing or unreadable is left out rather
@@ -176,10 +182,13 @@ fn walk_sources(state: &mut SourceState, input: &Path) {
             continue;
         }
         // Read through the path rather than through the entry: `follow_links(false)` reports a link
-        // itself, and discovery accepts a link that resolves to a regular file (FR-5), so it is the
-        // target's state a snapshot must carry. A dangling link, a file that vanished mid-walk and a
-        // special file all answer the same way — nothing about them can change a rebuild, so nothing
-        // is recorded.
+        // itself, and what a rebuild reads is the link's target — an asset reached through a link
+        // that stays inside the source root is copied from the link, so the site receives its
+        // target's bytes (FR-8, DR-23) — so it is the target's state a snapshot must carry.
+        // Discovery decides the other way and still does, judging every entry by its own type, so
+        // no link is ever a deck (FR-5): this walk asks what a rebuild would read, not which files
+        // are decks. A dangling link, a file that vanished mid-walk and a special file all answer
+        // the same way — nothing about them can change a rebuild, so nothing is recorded.
         let Ok(metadata) = fs::metadata(entry.path()) else {
             continue;
         };
@@ -683,5 +692,50 @@ mod tests {
             "a file PATH is the only source, so its tree is not walked: {one_file:?}"
         );
         assert!(one_file.contains_key(&single));
+    }
+
+    /// A snapshot reads through a link where the walk meets it: the entry is a source of the
+    /// rebuilt site under the link's own path — the path a deck references and the build copies
+    /// from — and the state recorded for it is the state of the bytes that copy publishes, so a
+    /// target rewritten between two snapshots reads as a change (`FR-8`, DR-23). Discovery
+    /// answers a different question, judging every entry by its own type, so this same link is
+    /// never a deck (`FR-5`); what is pinned here is the snapshot's answer, which the arming-gap
+    /// comparison rests on (`FR-12`).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_inside_the_tree_is_recorded_where_it_sits() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::Builder::new()
+            .prefix("mkslides-source-state-")
+            .tempdir()
+            .expect("a temporary directory is creatable");
+        let input = root.path().join("decks");
+        let image = input.join("img/pic.png");
+        fs::create_dir_all(input.join("img")).expect("the asset directory is creatable");
+        fs::write(&image, "png bytes\n").expect("the asset is writable");
+        // Relative, so the link names its target the way a deck beside it would (`FR-8`).
+        let link = input.join("img/alias.png");
+        symlink("pic.png", &link).expect("a link to a file inside the tree");
+
+        let before = source_state(&input, None, &[]);
+        assert!(
+            before.contains_key(&link),
+            "the link is a source where it sits: {before:?}"
+        );
+        assert_eq!(
+            before.get(&link),
+            before.get(&image),
+            "the link carries its target's state: {before:?}"
+        );
+
+        // A rebuild reads through the link, so a target rewritten between snapshots is a change.
+        fs::write(&image, "png bytes, rewritten a little longer\n")
+            .expect("the asset is rewritable");
+        assert_ne!(
+            source_state(&input, None, &[]),
+            before,
+            "rewriting the target of a link inside the tree is a change"
+        );
     }
 }

@@ -291,7 +291,37 @@ mod tests {
         }
     }
 
+    /// Whether a stylesheet target names a location a page load fetches off the site.
+    ///
+    /// A target leaves the site in two shapes (`NFR-3`, `DR-29`): an absolute URL, recognised by any
+    /// `scheme:` prefix, and a protocol-relative `//host/…` reference, which a browser resolves
+    /// against the page's own scheme and so fetches over the network too. `data:` is the one scheme
+    /// that stays inside the page — it carries the asset inline in the stylesheet, so the page
+    /// requests nothing for it — and a relative path, a site-absolute path and a bare fragment all
+    /// name something the site itself carries.
+    fn is_network_location(target: &str) -> bool {
+        let target = target.trim();
+        if target.starts_with("//") {
+            return true;
+        }
+        let Some((scheme, _)) = target.split_once(':') else {
+            return false;
+        };
+        let mut scheme_bytes = scheme.bytes();
+        let named = scheme_bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && scheme_bytes
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+        named && !scheme.eq_ignore_ascii_case("data")
+    }
+
     /// Every network location a stylesheet makes the page request, in the order it names them.
+    ///
+    /// A network location is an absolute URL of any scheme but `data:`, or a protocol-relative
+    /// `//host/…` reference a browser resolves against the page's own scheme (`NFR-3`, `DR-29`). A
+    /// relative path, a site-absolute path, a bare fragment and a `data:` target are not network
+    /// locations: each names content the site itself carries.
     fn remote_css_targets(css: &str) -> Vec<String> {
         let mut targets = Vec::new();
         for marker in ["url(", "@import"] {
@@ -299,7 +329,7 @@ mod tests {
             while let Some(offset) = css[cursor..].find(marker) {
                 let after = cursor + offset + marker.len();
                 let (target, next) = reference_target(css, after);
-                if target.starts_with("http://") || target.starts_with("https://") {
+                if is_network_location(target) {
                     targets.push(target.to_string());
                 }
                 cursor = next.max(after);
@@ -461,6 +491,42 @@ mod tests {
     }
 
     #[test]
+    fn every_way_a_stylesheet_leaves_the_site_is_recognised() {
+        // A stylesheet reaches the network through a `url(…)` argument or an `@import` target, quoted
+        // or bare, over any scheme, and also through the protocol-relative spelling a browser resolves
+        // against the page's own scheme. Every one of those has to be listed, or the scan over the
+        // payload would pass while the payload named one of them (`NFR-3`, `DR-29`).
+        let css = concat!(
+            "@import \"https://fonts.test/css?family=Lato\";\n",
+            "@import '//fonts.test/serif.css';\n",
+            "@import url(ws://live.test/socket.css);\n",
+            "@import url(\"./fonts/face.woff2\");\n",
+            "@import url(/fonts/face.woff2);\n",
+            "@import url(#gradient);\n",
+            ".a { src: url(\"https://cdn.test/a.woff2\") format(\"woff2\"); }\n",
+            ".b { background: url(http://legacy.test/b.png); }\n",
+            ".c { background: url(//cdn.test/c.png); }\n",
+            ".d { src: url(data:font/woff2;base64,AAAA) format(\"woff2\"); }\n",
+            ".e { background: url(WSS://live.test/e.css); }\n",
+            ".f { background: url(./fonts/face.woff2); }\n",
+        );
+        // The `url(` pass reads the stylesheet first, then the `@import` pass adds the two imports
+        // that name their target without a `url(…)` around it.
+        assert_eq!(
+            remote_css_targets(css),
+            [
+                "ws://live.test/socket.css",
+                "https://cdn.test/a.woff2",
+                "http://legacy.test/b.png",
+                "//cdn.test/c.png",
+                "WSS://live.test/e.css",
+                "https://fonts.test/css?family=Lato",
+                "//fonts.test/serif.css",
+            ],
+        );
+    }
+
+    #[test]
     fn templates_carry_the_contract_markers() {
         assert!(SLIDE_TEMPLATE.contains("data-markdown"));
         assert!(SLIDE_TEMPLATE.contains("textarea data-template"));
@@ -471,6 +537,20 @@ mod tests {
         assert_eq!(slide_template(), SLIDE_TEMPLATE);
         assert_eq!(index_template(), INDEX_TEMPLATE);
         assert_eq!(live_js(), LIVE_JS);
+    }
+
+    #[test]
+    fn both_default_templates_declare_the_page_language() {
+        for (name, template) in [
+            ("templates/slide.html.j2", SLIDE_TEMPLATE),
+            ("templates/index.html.j2", INDEX_TEMPLATE),
+        ] {
+            assert!(
+                template.contains(r#"<html lang="en">"#),
+                "{name} declares no language on its <html> element, so a screen reader falls back \
+                 to the reader's own locale (WCAG 3.1.1)"
+            );
+        }
     }
 
     #[test]

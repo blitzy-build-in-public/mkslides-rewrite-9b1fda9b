@@ -75,6 +75,19 @@ template rebuilds the site after a 200 ms debounce and reloads the window in pla
 on. A rebuild that fails leaves the last good site being served: the error goes to the terminal and to an
 overlay in the window, and the next successful rebuild clears both.
 
+The window follows a link only when it points inside the built site. A link to a page or an asset the build
+wrote — `a.html`, `sub/c.html`, `img/pic.png` — resolves to the site's own `mkslides:` scheme, which the
+preview's protocol handler answers by request path inside the site root, so it navigates as it would in a
+browser; any target on that scheme is followed, whatever host it names, because the handler reads the path
+alone and answers one that names no file there with a 404 rather than a refusal. On Windows WebView2 gives
+the site's own URL the spelling `http://mkslides.localhost/…`, and only that host, and only without a port,
+is accepted there. Every other target — an `https:` or `http:` page on any other host or port, a `file:`
+path, a `data:` URI, a `javascript:` URL, any other scheme, or a string that is not a URL at all — is
+refused. Clicking one does nothing, the page that carried the link stays on screen, and nothing opens outside
+the window, because the window serves only the tree the build wrote and will not load a document the tool
+never produced. Writing such a link is still worthwhile: it works when the built site is opened from
+`file://` or hosted as static files, which is why a deck may legitimately carry off-site links.
+
 ### Exit codes and streams
 
 | Exit code | When | Output |
@@ -234,6 +247,12 @@ copied, because its destination would fall outside the site directory.
 
 Every link a generated page carries is relative to the page itself, so a built site works from `file://`, from
 the preview window and from any static host, with no configuration.
+
+Every page the embedded templates generate declares `lang="en"` on its `<html>` element, which is the language
+a screen reader applies to the page (WCAG 3.1.1). The value is fixed rather than configurable, because neither
+the configuration keys nor the front matter fields name a language, so `en` is the documented default. A custom
+template named by `slides.template` or `index.template` replaces the embedded template entirely, and is therefore
+how a deck or a listing in another language declares its own.
 
 ## Slide size and clipped content
 

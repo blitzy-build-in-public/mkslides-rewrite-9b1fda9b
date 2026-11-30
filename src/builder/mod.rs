@@ -209,13 +209,18 @@ struct PlannedPage {
     contents: String,
 }
 
-/// The favicon copy: the file to read and the name it takes at the site root.
+/// The favicon copy: the file to read, the name it takes at the site root, and the directory it is
+/// confined to.
 struct FaviconCopy {
     /// The configured favicon, resolved against the config file's directory.
     source: PathBuf,
     /// Its final path component: the name the file is written under at the site root, raw. Both
     /// templates link the percent-encoded form of it, which `resolve_favicon` produces.
     file_name: String,
+    /// The directory the configured favicon is confined to — the config file's own — kept so the
+    /// commit asks the containment question again against the same directory the plan asked it
+    /// against (`D-11`, DR-23).
+    root: PathBuf,
 }
 
 /// Runs the plan half of the pipeline: everything except the writes.
@@ -540,19 +545,23 @@ fn plan_site(
 /// deck is reached, so the diagnostic a refused build prints never depends on where the loop
 /// happened to be (`NFR-7`).
 ///
-/// The two comparisons are deliberately different. Two decks are compared byte for byte, as
-/// discovered, because sources that differ only in case cannot coexist on a case-insensitive
-/// filesystem — the collision the comparison is meant to catch is the one the running platform can
-/// actually produce. A deck against the listing page and the payload is compared through
+/// The two comparisons are deliberately different. Two decks are compared by their destination
+/// path's own bytes, as discovered, because sources that differ only in case cannot coexist on a
+/// case-insensitive filesystem — the collision the comparison is meant to catch is the one the
+/// running platform can actually produce — and because a destination the rendering cannot carry, one
+/// holding bytes that are not valid UTF-8, is a page the build really does write: two decks named
+/// `deck-\xff.md` and `deck-\xfe.md` are two pages, which comparing their `U+FFFD` rendering would
+/// refuse as one. A deck against the listing page and the payload is compared through
 /// [`destination_key`], because those names belong to the tool and the deck that meets one of them is
-/// a file the user can spell in any case. The set returned is keyed the same way.
+/// a file the user can spell in any case. The set returned is keyed the same way, and the rendering
+/// of a refused destination appears in the message only.
 fn deck_page_destinations(
     decks: &[Deck],
     root: &Path,
     display_root: &Path,
     payload_paths: &HashSet<String>,
 ) -> Result<HashSet<String>, MkslidesError> {
-    let destinations: Vec<(PathBuf, String)> = decks
+    let destinations: Vec<(PathBuf, String, &Path)> = decks
         .iter()
         .map(|deck| {
             let rel_source = deck
@@ -562,24 +571,26 @@ fn deck_page_destinations(
             (
                 display_root.join(rel_source),
                 discover::to_slash(&deck.output_rel),
+                deck.output_rel.as_path(),
             )
         })
         .collect();
 
-    let mut claimed: HashMap<&str, &Path> = HashMap::with_capacity(destinations.len());
-    for (deck, page) in &destinations {
-        if let Some(previous) = claimed.insert(page.as_str(), deck.as_path()) {
+    let mut claimed: HashMap<&Path, &Path> = HashMap::with_capacity(destinations.len());
+    for (deck, _, destination) in &destinations {
+        if let Some(previous) = claimed.insert(destination, deck.as_path()) {
             return Err(collision(format!(
-                "decks {} and {} both map to the page '{page}'; rename one of them",
+                "decks {} and {} both map to the page '{}'; rename one of them",
                 previous.display(),
-                deck.display()
+                deck.display(),
+                discover::to_slash(destination)
             )));
         }
     }
 
-    if let Some((deck, _)) = destinations
+    if let Some((deck, _, _)) = destinations
         .iter()
-        .find(|(_, page)| page.eq_ignore_ascii_case(INDEX_PAGE))
+        .find(|(_, page, _)| page.eq_ignore_ascii_case(INDEX_PAGE))
     {
         return Err(collision(format!(
             "deck {} would be written to the page '{INDEX_PAGE}', which is the site's listing page; \
@@ -588,9 +599,9 @@ fn deck_page_destinations(
         )));
     }
 
-    if let Some((deck, page)) = destinations
+    if let Some((deck, page, _)) = destinations
         .iter()
-        .find(|(_, page)| payload_paths.contains(&destination_key(page)))
+        .find(|(_, page, _)| payload_paths.contains(&destination_key(page)))
     {
         return Err(collision(format!(
             "deck {} would be written to the payload file '{page}'; rename the deck",
@@ -600,7 +611,7 @@ fn deck_page_destinations(
 
     Ok(destinations
         .into_iter()
-        .map(|(_, page)| destination_key(&page))
+        .map(|(_, page, _)| destination_key(&page))
         .collect())
 }
 
@@ -721,7 +732,11 @@ fn resolve_favicon(
             // under `file_name` exactly as it is, and both templates link this spelling of it
             // (`FR-9`, AAP 0.9.3). One caller, so the encoding happens once.
             Some(index::encode_path(&file_name)),
-            Some(FaviconCopy { source, file_name }),
+            Some(FaviconCopy {
+                source,
+                file_name,
+                root: assets_copy::favicon_base(options.config_dir.as_deref()).to_path_buf(),
+            }),
         )),
         FaviconTarget::Missing { path } => {
             let asset = options.config.slides.favicon.as_ref().map_or_else(
@@ -831,10 +846,14 @@ fn read_deck(path: &Path, display: &Path) -> Result<String, MkslidesError> {
 
 /// Creates the site dir when it is absent, or reports `D-13` when the path cannot be a directory.
 ///
-/// A path that exists and is not a directory is refused rather than replaced, a symlink to one
-/// included: the site dir is the caller's, and the build rewrites its contents rather than the
-/// directory itself, so the mode and the ownership it was given survive every build and every
-/// rebuild (`FR-12`, `PF-2`).
+/// A path that resolves to a directory is the site dir, so one that reaches it through a symbolic
+/// link is followed and the build writes and prunes through the link: the site dir is the directory
+/// the path names, which is how the `D-14` guard, the walk's site-dir skip and the containment rules
+/// already read one (`AAP` 0.4.1, 0.4.3). A path that resolves to anything else is refused rather
+/// than replaced — a regular file, a symlink to one, and a link with no target, which no create can
+/// turn into a directory — because the site dir is the caller's, and the build rewrites its contents
+/// rather than the directory itself, so the mode and the ownership it was given survive every build
+/// and every rebuild (`FR-12`, `PF-2`).
 ///
 /// The directory that is created carries the mode `create_dir_all` gives it. One that already exists
 /// keeps the mode it has, because the site dir is the caller's and its permissions are not the
@@ -845,10 +864,18 @@ fn read_deck(path: &Path, display: &Path) -> Result<String, MkslidesError> {
 /// question in another voice: a directory its owner narrowed to `0o700`, or gave a set-group bit,
 /// keeps it after a build.
 fn create_site_dir(site_dir: &Path, display: &Path) -> Result<(), MkslidesError> {
-    match fs::symlink_metadata(site_dir) {
+    // The metadata of the directory the path names, link followed: that directory is what the build
+    // writes into and prunes, so a site dir that is a symlink to one is accepted with it.
+    match fs::metadata(site_dir) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(not_writable(display)),
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Following the link found nothing. A path that is only absent is created with its
+            // parents (`AAP` 0.4.3), while a link whose target does not exist already occupies the
+            // name, so it is `D-13` instead of a create that cannot succeed.
+            if fs::symlink_metadata(site_dir).is_ok() {
+                return Err(not_writable(display));
+            }
             fs::create_dir_all(site_dir).map_err(|_| not_writable(display))
         }
         Err(_) => Err(not_writable(display)),
@@ -1082,10 +1109,36 @@ fn copy_assets(
 }
 
 /// Copies the favicon to the root of the staging tree, where both templates link it from.
+///
+/// The favicon is republished from the site root and linked from every page, so it is held to the
+/// containment DR-23 states at the moment of the copy as well as when the plan decided it: the copy
+/// is [`assets_copy::copy`], the one confined copy the crate has, which asks that question again
+/// with the source's handle held and reads the bytes through that handle. A favicon replaced by a
+/// link leaving the config file's directory between the plan and the commit is therefore refused
+/// rather than published, and no byte of the file it leads to reaches the site (`D-11`, DR-23,
+/// `FR-8`).
+///
+/// The two sides of the copy are reported differently, exactly as [`copy_assets`] reports them
+/// (`NFR-8`): a destination the staging tree — and so the site dir it lives in — will not take is
+/// `D-13` `error: site dir not writable: <dir>`, while a source that cannot be read is
+/// [`MkslidesError::Other`] naming the favicon, a condition AAP 0.4.7 has no row for.
 fn copy_favicon(stage: &Path, display: &Path, favicon: &FaviconCopy) -> Result<(), MkslidesError> {
-    fs::copy(&favicon.source, stage.join(&favicon.file_name))
-        .map(|_| ())
-        .map_err(|_| not_writable(display))
+    // The favicon lands at the site root under its own file name (DR-28), so the job's destination
+    // is that name alone — a path component, never a spelling a `..` could fold out of the tree.
+    let job = assets_copy::CopyJob {
+        source: favicon.source.clone(),
+        dest_rel: PathBuf::from(&favicon.file_name),
+    };
+    assets_copy::copy(&job, &favicon.root, stage).map_err(|error| match error {
+        CopyError::Destination { .. } => not_writable(display),
+        // The cause this arm attaches says where the favicon now leads, or why it cannot be read,
+        // and it is what `Other`'s `Display` prints after the context, so the context names only
+        // what the tool was doing.
+        CopyError::Source { source, error } => MkslidesError::Other(
+            anyhow::Error::new(error)
+                .context(format!("cannot read the favicon {}", source.display())),
+        ),
+    })
 }
 
 /// The `D-13` diagnostic for a site dir that cannot be created, pruned or written.
@@ -1329,6 +1382,105 @@ mod tests {
             fs::read(site.join("index.html")).expect("read the index after the refusal"),
             index_before,
             "a refused build leaves the last good site untouched"
+        );
+    }
+
+    /// A favicon that becomes a link out of the config file's directory between the plan and the
+    /// commit is refused, so the file it leads to is never published at the site root nor linked
+    /// from any page (`D-11`, DR-23, `FR-8`).
+    ///
+    /// The plan half decides the favicon's containment once; the commit asks it again with the
+    /// source's handle held, through the one confined copy the crate has. Without that second
+    /// answer a favicon swapped for a link would be read, written at the site root under its own
+    /// name and linked from every page — a file from outside the tree the user offered the tool.
+    #[cfg(unix)]
+    #[test]
+    fn a_favicon_that_becomes_a_link_out_of_the_config_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        /// Whether any file under `dir` holds `needle`, so the case can assert that bytes from
+        /// outside the config file's directory were published nowhere in the staging tree.
+        fn published_bytes(dir: &Path, needle: &str) -> bool {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    published_bytes(&path, needle)
+                } else {
+                    fs::read(&path).is_ok_and(|bytes| {
+                        bytes
+                            .windows(needle.len())
+                            .any(|window| window == needle.as_bytes())
+                    })
+                }
+            })
+        }
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+        write(&input.join("fav.png"), "icon bytes");
+
+        let mut configured = options(&input, &site);
+        configured.config.slides.favicon = Some(PathBuf::from("fav.png"));
+        configured.config_dir = Some(input.clone());
+        // The plan half, driven on its own: it decides containment while the tree still holds the
+        // file the config names.
+        let (link, planned_copy) = resolve_favicon(&configured, &mut Diagnostics::new(false))
+            .expect("the plan resolves the favicon");
+        assert_eq!(
+            link.as_deref(),
+            Some("fav.png"),
+            "the plan links the favicon it found"
+        );
+        let planned = planned_copy.expect("the plan copies the favicon");
+        let planned_path = input.join("fav.png");
+
+        // Between the plan and the commit: the planned favicon is replaced by a link out of the
+        // directory the plan confined it to.
+        let outside = workspace.path().join("secret.png");
+        write(&outside, "outside bytes\n");
+        fs::remove_file(&planned_path).expect("remove the planned favicon");
+        symlink(&outside, &planned_path).expect("plant a link out of the config directory");
+
+        let stage = workspace.path().join("stage");
+        fs::create_dir(&stage).expect("create the staging directory");
+        let error = copy_favicon(&stage, &site, &planned).expect_err("the escape is refused");
+
+        let text = error.to_string();
+        assert!(
+            matches!(error, MkslidesError::Other(_)),
+            "the refusal is the source-side diagnostic, not D-13: {text}"
+        );
+        assert!(
+            text.contains(&planned_path.display().to_string()),
+            "NFR-8: the diagnostic names the favicon the user must put back: {text}"
+        );
+        assert!(
+            text.contains("resolves outside"),
+            "the diagnostic names the rule the favicon broke: {text}"
+        );
+        assert!(
+            text.contains(&input.display().to_string()),
+            "the diagnostic names the directory the favicon escaped: {text}"
+        );
+        assert!(
+            !text.contains("site dir not writable"),
+            "the site dir is not what failed, so it must not be named: {text}"
+        );
+        assert_eq!(
+            fs::read_dir(&stage)
+                .expect("read the staging directory")
+                .count(),
+            0,
+            "a refused copy publishes nothing"
+        );
+        assert!(
+            !published_bytes(&stage, "outside bytes"),
+            "the bytes from outside the config directory appear in no file under the stage dir"
         );
     }
 
@@ -1612,6 +1764,53 @@ mod tests {
         );
     }
 
+    /// The prune of a rebuild reaches the directory behind a symlinked site dir, so the link's
+    /// target still holds exactly one build's output (`AAP` 0.4.1, `FR-12`).
+    ///
+    /// The deleted deck is the one whose page sits in a directory of its own, so the entries the new
+    /// build does not write are a page and the directory that held it, both read through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_through_a_symlinked_site_dir_prunes_what_the_new_build_does_not_write() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let target = workspace.path().join("published");
+        let site = workspace.path().join("alias");
+        fixture(&input);
+        fs::create_dir(&target).expect("the directory the link names");
+        symlink(&target, &site).expect("a symlink to the published directory");
+
+        let configured = options(&input, &site);
+        build_site(&configured, &mut Diagnostics::new(false)).expect("the first build");
+        assert!(
+            target.join("sub/c.html").is_file(),
+            "the first build wrote the deck that is about to be deleted"
+        );
+
+        fs::remove_file(input.join("sub/c.md")).expect("delete one deck");
+        build_site(&configured, &mut Diagnostics::new(false)).expect("the rebuild succeeds");
+
+        assert!(
+            !target.join("sub/c.html").exists(),
+            "the page of the deleted deck is pruned in the directory the link names"
+        );
+        assert!(
+            !target.join("sub").exists(),
+            "the directory the deleted deck's page sat in is pruned with it"
+        );
+        assert!(
+            target.join("index.html").is_file() && target.join("a.html").is_file(),
+            "the rebuild landed in the directory the link names"
+        );
+        let index = fs::read_to_string(target.join("index.html")).expect("read the index");
+        assert!(
+            !index.contains("sub/c.html"),
+            "the index drops the deleted deck: {index}"
+        );
+    }
+
     #[test]
     fn a_site_dir_that_contains_the_input_is_refused() {
         let workspace = workspace();
@@ -1839,6 +2038,116 @@ mod tests {
             error.to_string(),
             format!("site dir not writable: {}", site.display())
         );
+    }
+
+    /// A site dir that is a symlink to a directory is that directory: the build writes through the
+    /// link, so the target holds every page, the copied asset and the payload (`AAP` 0.4.1, 0.4.3).
+    ///
+    /// The link survives the build as the link the user made, which is what a remove-and-recreate of
+    /// the site dir would have replaced with a directory of its own, leaving the published directory
+    /// stale.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_dir_that_is_a_symlink_to_a_directory_is_built_into() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let target = workspace.path().join("published");
+        let site = workspace.path().join("alias");
+        fixture(&input);
+        fs::create_dir(&target).expect("the directory the link names");
+        symlink(&target, &site).expect("a symlink to the published directory");
+
+        let outcome = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("a site dir that is a symlink to a directory is writable");
+
+        assert_eq!(outcome.deck_count, 2);
+        for path in [
+            "index.html",
+            "a.html",
+            "sub/c.html",
+            "img/pic.png",
+            "revealjs/dist/reveal.js",
+        ] {
+            assert!(
+                target.join(path).is_file(),
+                "{path} should be written to the directory the link names"
+            );
+        }
+        assert!(
+            fs::symlink_metadata(&site)
+                .expect("the site dir is still there")
+                .file_type()
+                .is_symlink(),
+            "the site dir is still the link the user made"
+        );
+        assert!(
+            !names_under(&target)
+                .iter()
+                .any(|name| name.starts_with(STAGING_PREFIX)),
+            "the staging tree is cleaned up: {:?}",
+            names_under(&target)
+        );
+    }
+
+    /// The two link spellings of "not a directory" stay `D-13`, naming the site dir as the user
+    /// spelled it (`AAP` 0.4.7).
+    ///
+    /// A link to a regular file is refused like the file it names, and a link with no target is
+    /// refused rather than followed by a create that cannot succeed; neither leaves anything behind
+    /// in the place the link points at.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_dir_that_is_a_symlink_to_something_that_is_not_a_directory_is_not_writable() {
+        use std::os::unix::fs::symlink;
+
+        /// Where the link points, and what the build must leave there: the file's bytes, or nothing
+        /// at all for a link with no target.
+        type Setup = fn(&Path) -> (PathBuf, Option<&'static str>);
+        let cases: [(&str, Setup); 2] = [
+            ("a regular file", |workspace| {
+                let file = workspace.join("a-file");
+                write(&file, "a file, not a directory");
+                (file, Some("a file, not a directory"))
+            }),
+            ("no target at all", |workspace| {
+                (workspace.join("gone/site"), None)
+            }),
+        ];
+
+        for (name, setup) in cases {
+            let workspace = workspace();
+            let input = workspace.path().join("slides");
+            let (target, left_behind) = setup(workspace.path());
+            let site = workspace.path().join("alias");
+            fixture(&input);
+            symlink(&target, &site).expect("a symlink that does not name a directory");
+
+            let error = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+                .expect_err("a site dir that cannot be created or emptied is refused");
+
+            assert!(
+                matches!(error, MkslidesError::SiteDirNotWritable { .. }),
+                "{name}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("site dir not writable: {}", site.display()),
+                "{name}: the site dir is named as the user spelled it"
+            );
+            match left_behind {
+                Some(contents) => assert_eq!(
+                    fs::read(&target).expect("read the file the link names"),
+                    contents.as_bytes(),
+                    "{name}: the file the link names is left as it was"
+                ),
+                None => assert!(
+                    !target.exists(),
+                    "{name}: the build creates nothing where the link points"
+                ),
+            }
+        }
     }
 
     /// The site dir is the caller's directory: `serve` builds into an owner-only temporary tree
@@ -2258,6 +2567,51 @@ mod tests {
         let upper = index.find("B.html").expect("B.html is listed");
         let lower = index.find("a.html").expect("a.html is listed");
         assert!(upper < lower, "byte order puts B.md before a.md: {index}");
+    }
+
+    /// Two deck names that differ only in bytes which are not valid UTF-8 are two pages, written
+    /// under those bytes and listed in byte order (`NFR-7`, `FR-9`).
+    ///
+    /// Their lossy renderings are equal, so a plan that compared the rendering would refuse the build
+    /// as a collision between two decks that map to two distinct pages, and the sort would then have
+    /// no pair left to order.
+    #[cfg(unix)]
+    #[test]
+    fn two_decks_named_with_non_utf8_bytes_are_two_pages_in_byte_order() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fs::create_dir_all(&input).expect("create the fixture directory");
+        // Created in the reverse of the expected order, so the order cannot come from the directory.
+        for name in [b"deck-\xff.md".to_vec(), b"deck-\xfe.md".to_vec()] {
+            fs::write(input.join(OsString::from_vec(name)), "# Deck\n").expect("write the deck");
+        }
+
+        let outcome = build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("two decks whose names differ in bytes are two pages");
+
+        assert_eq!(outcome.deck_count, 2);
+        for name in [b"deck-\xfe.html".to_vec(), b"deck-\xff.html".to_vec()] {
+            assert!(
+                site.join(OsString::from_vec(name)).is_file(),
+                "each page keeps the bytes of its deck's name"
+            );
+        }
+
+        let index = fs::read_to_string(site.join("index.html")).expect("read the index");
+        let earlier = index
+            .find("deck-%FE.html")
+            .expect("deck-%FE.html is listed");
+        let later = index
+            .find("deck-%FF.html")
+            .expect("deck-%FF.html is listed");
+        assert!(
+            earlier < later,
+            "byte order puts the 0xfe deck before the 0xff one: {index}"
+        );
     }
 
     /// A deck named with a byte that is not UTF-8 is written and linked under that same name

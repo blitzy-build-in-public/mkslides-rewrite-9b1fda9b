@@ -30,6 +30,10 @@
     few pixels above the top of the viewport. The rest of that structure still stops here: the index variable
     table defines no `plugins` or `revealjs_config`, so no reveal.js bundle, no plugin script and no
     Reveal.initialize call is emitted on the listing.
+    `<html lang="en">` is a fixed value rather than a template variable: neither the config schema nor the front
+    matter contract names a language (AAP 0.4.4), so the page states the default WCAG 3.1.1 asks of every
+    document, and a site in another language states its own through the `index.template` file the config names,
+    which stands in for this template entirely — the deck pages take theirs from `slides.template` the same way.
     Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs under minijinja with those
     strict-undefined lookups and the environment's auto-escaping, and replaced wholesale by the user template
     named in index.template. The path values the build composes — `base` and each entry's `url` — arrive from
@@ -37,7 +41,7 @@
     while `title`, `favicon`, `theme`, `highlight_theme` and each entry's `title` stay ordinary values and keep
     their auto-escaping, which is what stops a theme name from injecting into the attribute that names it. -#}
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <title>{{ title }}</title>{% if favicon %}
