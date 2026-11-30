@@ -472,21 +472,23 @@ accidental divergence fails the suite.
 
 ### How each claim is verified, and what happens when a check disagrees
 
-Every row of the register but three rests on a check run against the installed 2.0.24, never on recall, and the
+Every row of the register but two rests on a check run against the installed 2.0.24, never on recall, and the
 checks are executable: the deviation-register stage of `tests/parity/generate_upstream.sh` reads the release it
 has just installed and asserts each such row's upstream column against it. Each check prints one line on stderr
 naming its row, and a contradiction fails the run quoting the row, the value recorded in the register and the
-value the installed package actually gives. The three rows no upstream read settles are DR-20, DR-24 and DR-25.
+value the installed package actually gives. The two rows no upstream read settles are DR-20 and DR-24.
 DR-20 records a pin this project holds for its own MSRV, and `cargo +1.85.0 build --locked` is what checks it.
 DR-24 records what upstream's own build does with two producers of one site-relative path — the last writer
 wins — and only a build of such an input shows that, never a read of the package; the row is checked from this
 side instead, by the collision cases in `src/builder/mod.rs` and their end-to-end counterparts in
 `tests/builder.rs`. DR-25 records a page-level decision this tool makes about the deck page's stylesheet set —
-the extra `revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link after the theme stylesheet — so no
-read of the installed package settles it; it is checked from this side by `tests/builder.rs`'s
-`every_deck_page_links_the_league_gothic_face_sheet`, which asserts that link on a root deck and on a nested
-deck, and by `tests/parity.rs`, whose `theme_stem` filter drops any sheet under `theme/fonts/`, so the theme
-comparison still means exactly one reveal.js theme.
+the extra `revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link after the theme stylesheet. Its
+upstream column is settled on every parity run by that stage's deck-stylesheet check, which reads the installed
+package's `assets/templates/slideshow.html.jinja` and requires exactly one stylesheet link carrying the theme
+variable and no `league-gothic` heading-face link of its own. The product half is checked from this side, by
+`tests/builder.rs`'s `every_deck_page_links_the_league_gothic_face_sheet`, which asserts that link on a root
+deck and on a nested deck, and by `tests/parity.rs`, whose `theme_stem` filter drops any sheet under
+`theme/fonts/`, so the theme comparison still means exactly one reveal.js theme.
 
 | Claim class | Check | If the check contradicts the register |
 |-------------|-------|----------------------------------------|
@@ -502,15 +504,14 @@ comparison still means exactly one reveal.js theme.
 | Custom template paths (DR-27) | It reads the loader the installed `constants.py` builds for a custom template, `FileSystemLoader(".")`, so a template name resolves from the process's current directory and never from the packaged templates. | The upstream column is corrected; the config-file-relative base stays, because it is the one base a build started from another directory can honour (`AAP` 0.4.4). |
 | Favicon output path (DR-28) | It checks `markupgenerator.py` for the favicon's URL passthrough and for the link it takes from `self.output_directory_path / favicon`, the path the general non-Markdown copy leaves the file at. | The upstream column is corrected; the site-root copy stays, because the index page has no directory of its own to reach back from (`AAP` 0.4.4). |
 | Deck page and site-path collisions (DR-24) | The collision cases in `src/builder/mod.rs` — `a_root_index_md_deck_is_refused_and_the_last_good_site_survives`, `a_single_file_path_named_index_md_is_refused_the_same_way`, `two_decks_that_map_to_one_page_are_refused_naming_both`, `an_asset_on_a_payload_path_warns_and_keeps_the_vendored_file` and `a_deck_on_a_payload_file_an_asset_on_a_page_and_a_favicon_collision_are_refused` — together with their end-to-end counterparts in `tests/builder.rs`, `a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives` and `two_decks_that_map_to_one_page_are_refused`. | A contradiction is a defect in the code, not a correction to the row: the refusals are the request's output layout (`FR-5`, `FR-7`, `FR-9`), `NFR-8` requires each to name what the user must change, and the row's upstream column records behaviour no check here re-reads. |
-| Deck page stylesheet set (DR-25) | The `tests/builder.rs` case `every_deck_page_links_the_league_gothic_face_sheet`, which asserts the `<page-relative base>revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link on a root deck and on a nested deck, and the `theme_stem` filter in `tests/parity.rs`, which drops any stylesheet under `theme/fonts/` so the theme comparison still means exactly one reveal.js theme. | A contradiction is a defect in the code or in its tests, not a correction to the row: the link is what makes a face a vendored theme names actually render, and the row's upstream column records a decision no read of the installed package settles. |
+| Deck page stylesheet set (DR-25) | The deviation-register stage's deck-stylesheet check, which reads the installed package's `assets/templates/slideshow.html.jinja` and requires exactly one stylesheet `<link>` carrying the theme variable and no `league-gothic` heading-face link of its own; then, from this side, the `tests/builder.rs` case `every_deck_page_links_the_league_gothic_face_sheet`, which asserts the `<page-relative base>revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link on a root deck and on a nested deck, and the `theme_stem` filter in `tests/parity.rs`, which drops any stylesheet under `theme/fonts/` so the theme comparison still means exactly one reveal.js theme. | A contradiction in the stage's check means the installed release's template changed, so the row's upstream column or the check that reads it is the thing to change, not the product; a contradiction in the `tests/builder.rs` case is a defect in the code, because the link is what makes a face a vendored theme names actually render. |
 | `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle --locked`, failing unless exactly one `raw-window-handle v` line appears and it lies in the 0.6 line. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
 
-Every check in the table but the last three is performed by the deviation-register stage on every parity run —
+Every row of the table but two has a check the deviation-register stage performs on every parity run —
 `PARITY_PYTHON="$(command -v python3)" cargo test --test parity --locked -- --ignored`, which the Ubuntu job in
 `.github/workflows/ci.yml` runs — because the harness runs the stage against the release it has just installed.
-The three the stage does not run are the collision row, whose cases live in the crate's own test targets; the
-deck page stylesheet row, whose `tests/builder.rs` case lives there too and whose `theme_stem` half runs with
-the comparison in `tests/parity.rs`; and the pairing gate, whose check is the `cargo tree` step.
+The two the stage does not run are the collision row, whose cases live in the crate's own test targets, and the
+pairing gate, whose check is the `cargo tree` step.
 
 Apart from the Markdown row and the two rows checked from this side, a contradicting parity check
 corrects the upstream column of the register and nothing else: AAP A2 makes the request's contract

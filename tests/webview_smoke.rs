@@ -1,6 +1,6 @@
 //! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
 //!
-//! The nine cases here prove **SC-3** — the window opens on the index page, follows a link into a
+//! The eleven cases here prove **SC-3** — the window opens on the index page, follows a link into a
 //! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
 //! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
 //! within 2 s at p95 without losing the current slide, a real `serve` picks an edit up in its served
@@ -8,7 +8,9 @@
 //! configuration names outside the deck source `PATH` — while that `serve` is still starting up,
 //! invalid front matter shows the in-window overlay and the fix clears it, and `--no-reload` starts
 //! no watcher — plus `AAP` 0.4.9's row for a deck deleted while serving, whose window must end up on
-//! the index page. `AAP` 0.12.4 states each case; 0.12.8 runs this file on the Ubuntu job only:
+//! the index page, and `D-17` of `AAP` 0.4.7: a `serve` whose watcher cannot start still opens its
+//! window and exits `0`, under `--strict` too (0.4.8, `DR-19`). `AAP` 0.12.4 states each case;
+//! 0.12.8 runs this file on the Ubuntu job only:
 //! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 //!
 //! # Two mechanisms, because a window cannot be scripted from outside
@@ -20,12 +22,14 @@
 //! * **Mechanism A — the compiled binary as a child process**, used by
 //!   [`sc3_window_close_exits_zero_and_removes_temp_dir`], by the socket clause of
 //!   [`sc3_window_opens_index_and_navigates`], by [`sc4_edit_reaches_the_served_site_end_to_end`],
-//!   by [`sc4_edit_during_start_up_is_not_lost`] and by the child part of
-//!   [`sc4_no_reload_skips_watcher`]. Only a separate process has an exit status, a temporary site
-//!   directory of its own and an entry in the host's listening-socket table, and only a real `serve`
-//!   runs the shipped watcher and its 200 ms debounce, which
-//!   [`sc4_edit_reaches_the_served_site_end_to_end`] times by watching the page the child serves
-//!   change.
+//!   by [`sc4_edit_during_start_up_is_not_lost`], by the child part of
+//!   [`sc4_no_reload_skips_watcher`], and by
+//!   [`d17_watcher_unavailable_still_opens_the_window_under_strict`] and
+//!   [`serve_strict_stops_at_a_front_matter_warning_without_opening_a_window`]. Only a separate
+//!   process has an exit status, a temporary site directory of its own and an entry in the host's
+//!   listening-socket table, and only a real `serve` runs the shipped watcher and its 200 ms
+//!   debounce, which [`sc4_edit_reaches_the_served_site_end_to_end`] times by watching the page the
+//!   child serves change.
 //! * **Mechanism B — the in-process harness**, used by every scripted assertion. It builds the
 //!   reference fixture with the library and drives one real `tao` window and `wry` WebView over
 //!   `mkslides://localhost/`, created once and reused with a swapped site root, delegating every
@@ -64,6 +68,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
@@ -231,6 +236,60 @@ const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_WINDOWS;
 /// `wry` serves any other target through WebKitGTK, so the Linux sentence is the one that helps.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 const WEBVIEW_GUIDANCE: &str = mkslides::error::WEBVIEW_GUIDANCE_LINUX;
+
+/// The Linux `D-16` sentence of `AAP` 0.6.1, written out as a literal here on purpose.
+///
+/// Exactly as `tests/cli.rs` pins the same sentence: a suite that compared only against the binary's
+/// own constant would keep passing if that constant and the contract drifted together, and the
+/// wording is the product's contract with its user. The two copies are held to each other by
+/// [`same_bytes`], which fails this target's compilation the moment either one drifts.
+#[cfg(target_os = "linux")]
+const WEBVIEW_GUIDANCE_CONTRACT: &str =
+    "install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)";
+
+/// The macOS `D-16` sentence of `AAP` 0.6.1, written out as a literal here on purpose.
+#[cfg(target_os = "macos")]
+const WEBVIEW_GUIDANCE_CONTRACT: &str = "macOS 11 or newer is required";
+
+/// The Windows `D-16` sentence of `AAP` 0.6.1, written out as a literal here on purpose.
+#[cfg(target_os = "windows")]
+const WEBVIEW_GUIDANCE_CONTRACT: &str = "install the Microsoft Edge WebView2 Evergreen Runtime";
+
+/// The Linux `D-16` sentence, for a platform `NFR-5` does not name and `wry` serves through
+/// WebKitGTK, written out as a literal here on purpose.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const WEBVIEW_GUIDANCE_CONTRACT: &str =
+    "install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)";
+
+/// Compares two strings byte for byte in a `const` context.
+///
+/// String equality is not a `const fn` operation on the declared MSRV, so the bytes are walked
+/// directly. This runs at compile time only, serving the assertion below.
+const fn same_bytes(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Fails the compilation of this target if either copy of the `D-16` guidance drifts (`AAP` 0.6.1).
+///
+/// What it protects is the only thing this suite's `D-16` failure message is worth: that the
+/// sentence it prints is the contract's, not merely whatever the binary happens to carry. Without
+/// it a change to the wording in `mkslides::error` would move the message and the constant it comes
+/// from together and this suite would print the drifted sentence without a word.
+const _: () = assert!(
+    same_bytes(WEBVIEW_GUIDANCE, WEBVIEW_GUIDANCE_CONTRACT),
+    "the D-16 guidance sentence this suite prints has drifted from the AAP 0.6.1 contract wording"
+);
 
 /// A copy of the reference fixture in a [`TempDir`] of its own, so no case writes into the repository.
 ///
@@ -490,15 +549,67 @@ fn serve_command(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Comman
     command
 }
 
+/// A spawned `serve` child that kills and reaps its process when the case lets it go.
+///
+/// `std::process::Child` owns a process but not its lifetime: its `Drop` neither kills nor waits, so a
+/// panic anywhere between a spawn and the reap that follows it would leave the preview process running
+/// until the debug-only `MKSLIDES_CLOSE_AFTER_MS` hook closed its window, and indefinitely in a build
+/// without that hook. Every Mechanism A spawn returns this guard instead, so the child is reaped on the
+/// path where the assertions pass and on the path where one of them panics alike, and nothing here
+/// depends on the hook for cleanup. The hook keeps its own purpose: it is what makes the child close
+/// its window so `wait_for_exit` can observe the exit code this suite asserts (`AAP` 0.9.1, 0.12.4).
+///
+/// The `Child` is one deref away, so every helper that takes `&mut Child` — [`wait_for_exit`],
+/// [`take_stderr`], [`await_serve_window_in`], [`served_site_dir`], [`await_served_text`] — keeps its
+/// signature and its call sites.
+struct ServeChild {
+    /// The process this guard owns until it is dropped.
+    child: Child,
+}
+
+impl Deref for ServeChild {
+    /// The process, so a helper that takes `&mut Child` reaches it without unwrapping the guard.
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl DerefMut for ServeChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+/// Kills and reaps the child, whichever way the case that owns it ended.
+///
+/// Doing this after a completed [`wait_for_exit`] is harmless: `std` keeps the exit status it has
+/// already collected and issues no signal for a process it has reaped — measured on the declared
+/// toolchain, where `kill()` there returns `Ok(())` and the pid is gone — so a pid the kernel may have
+/// handed to another process is never at risk, and `wait()` reports the status it already holds. What
+/// this covers is the other path, where the case panicked before its reap and the pid still belongs to
+/// a live preview process.
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Spawns `command` for a case whose working directory is `dir`, naming `dir` if it cannot start.
-fn spawn_command(mut command: Command, dir: &Path) -> Child {
-    command.spawn().unwrap_or_else(|error| {
+///
+/// The returned [`ServeChild`] reaps the process when the case ends, whether it ended on an assertion
+/// or on a panic, so a case never has to reach its own kill to stop the child it started.
+fn spawn_command(mut command: Command, dir: &Path) -> ServeChild {
+    let child = command.spawn().unwrap_or_else(|error| {
         panic!(
             "cannot start {} serve in {}: {error}",
             env!("CARGO_BIN_EXE_mkslides"),
             dir.display()
         )
-    })
+    });
+    ServeChild { child }
 }
 
 /// Spawns `mkslides serve` in `dir` with the debug-build auto-close hook armed.
@@ -506,7 +617,11 @@ fn spawn_command(mut command: Command, dir: &Path) -> Child {
 /// The child inherits the harness environment, so it resolves `std::env::temp_dir()` exactly as the
 /// harness does — normally the host's shared temp directory, which is why no case may assert a
 /// *negative* over [`serve_temp_dirs`]; [`spawn_serve_confined_to`] is the variant for that one.
-fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Child {
+///
+/// The returned [`ServeChild`] reaps the process when the case ends or panics, so the auto-close hook
+/// decides only when the child closes its own window — what `wait_for_exit` observes — and never
+/// whether a child a failed case left behind is stopped.
+fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> ServeChild {
     spawn_command(serve_command(dir, close_after_ms, extra_args), dir)
 }
 
@@ -518,12 +633,15 @@ fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Child {
 /// (`AAP` 0.12.4). Only the teardown case needs it: every other case identifies its own child's
 /// directory by a marker only this run writes, so a foreign entry in the shared temp directory
 /// cannot mislead it.
+///
+/// The returned [`ServeChild`] reaps the process when the case ends or panics, exactly as
+/// [`spawn_serve`]'s does.
 fn spawn_serve_confined_to(
     namespace: &Path,
     dir: &Path,
     close_after_ms: u64,
     extra_args: &[&str],
-) -> Child {
+) -> ServeChild {
     let mut command = serve_command(dir, close_after_ms, extra_args);
     command
         .env("TMPDIR", namespace)
@@ -725,8 +843,8 @@ fn await_served_text(
 struct StartUpWindow {
     /// The fixture copy the child reads; held for the child's whole run because it owns the sources.
     _workspace: TempDir,
-    /// The running child.
-    child: Child,
+    /// The running child, owned through a guard that reaps it once this window is dropped.
+    child: ServeChild,
     /// The deck source `PATH` — the child's working directory, with `-f ../mkslides.yml` beside it.
     input: PathBuf,
     /// The custom template `slides.template` names, resolved outside `input` (`AAP` 0.4.1).
@@ -812,7 +930,8 @@ impl StartUpWindow {
     ///
     /// A write that was lost leaves the page without `wanted`, so this fails the case with the path
     /// and the text it was waiting for. The child is consumed here because the workspace and its
-    /// window are done with once the assertion has been made.
+    /// window are done with once the assertion has been made, and its guard reaps the process as it
+    /// goes — after this reap, or instead of it if the assertion above panicked.
     fn await_page_and_exit(mut self, wanted: &str) -> String {
         let page = await_served_text(
             &mut self.child,
@@ -2071,8 +2190,15 @@ fn sc4_overlay_on_invalid_front_matter_then_clears() {
 ///   was never started.
 /// * **Mechanism B**, the in-process harness: a build with `live` unset emits no
 ///   `__mkslides/live.js`, the page carries no `window.__mkslidesError` and no
-///   `window.__mkslidesClear`, and the visible slide text is unchanged after the same kind of edit,
-///   which is the consequence a reader of the window sees.
+///   `window.__mkslidesClear`, and the same kind of edit leaves the slide a reader is looking at
+///   showing the deck the build wrote — `AAP` 0.12.4's "the visible slide text is unchanged after
+///   2.5 s".
+///
+/// Mechanism B's assertions can fail as well: reading back the page its own build wrote catches a
+/// rebuild that reached that site, the slide text is read on the deck's last slide — where `deck`
+/// puts its argument, so it is the content the edit would have replaced — and the reload the case
+/// then sends is what would carry a rebuild into the visible slide. A `--no-reload` that armed a real
+/// watcher is caught on Mechanism A's side (`FR-12`), which is the child a watcher would have rebuilt.
 ///
 /// Mechanism A runs first, so a host with no display or no WebView runtime fails here — with the
 /// child's own `stderr` in the failure — rather than passing on the scripted half alone.
@@ -2091,6 +2217,10 @@ fn sc4_no_reload_skips_watcher() {
     // file holds are acquired in the opposite order there, and no case may wait for both.
     assert_no_reload_child_ignores_edits(&input);
 
+    // The deck this half builds carries a text only this run writes, so "the slide still shows the
+    // built deck" is a claim about this run's content rather than about any deck of the fixture.
+    let built = unique_text("no-reload-built");
+    write(&input.join("a.md"), &deck(&built));
     build(&input, &site, false).unwrap_or_else(|error| {
         panic!("the reference site must build without the live client: {error}")
     });
@@ -2115,22 +2245,223 @@ fn sc4_no_reload_skips_watcher() {
         "without the live client nothing clears an overlay"
     );
 
+    // Park where the deck carries the built text: `deck` puts its argument on the last slide, so that
+    // is the text an edit would replace and the one the comparison below is about.
+    page.run(&format!("Reveal.slide({RELOAD_SLIDE}, 0)"));
+    let parked = format!("{RELOAD_SLIDE}:0");
+    page.wait_until("the parked slide", INDICES, READY_TIMEOUT, |value| {
+        value == parked
+    });
     let before = page.text(CURRENT_SLIDE_TEXT);
     assert!(
-        !before.is_empty() && before != "pending",
-        "the page must show a slide before the edit, got {before:?}"
+        before.contains(&built),
+        "slide {RELOAD_SLIDE} must show the deck this case built, carrying {built:?}, but it reads \
+         {before:?}"
     );
 
-    write(&input.join("a.md"), &deck("mkslides-smoke-no-reload"));
+    // The edit a `--no-reload` must ignore, carrying a text of its own so nothing it reaches can be
+    // mistaken for what the build wrote.
+    let edited = unique_text("no-reload-edit");
+    write(&input.join("a.md"), &deck(&edited));
     thread::sleep(NO_RELOAD_SETTLE);
 
+    // The discriminating half: a `--no-reload` that armed a watcher would have rebuilt the served
+    // page during the settle, and this reads the page the window is served from to see whether it did.
+    let served_page = site.join("a.html");
+    let on_disk = fs::read_to_string(&served_page)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", served_page.display()));
+    assert!(
+        on_disk.contains(&built),
+        "`serve --no-reload` starts no watcher (FR-12, AAP 0.4.1), so the edit must leave {} \
+         carrying the deck the build wrote ({built:?}), but that text is gone",
+        served_page.display()
+    );
+    assert!(
+        !on_disk.contains(&edited),
+        "`serve --no-reload` starts no watcher (FR-12, AAP 0.4.1), so {} must not carry the edit \
+         ({edited:?}), which only a rebuild could have put there",
+        served_page.display()
+    );
+
+    // And the same absence through the window: this sends the reload a working watcher's rebuild
+    // would have been followed by, and the slide a reader is on must still show the built deck.
+    page.reload();
+    page.ready();
+    page.run(&format!("Reveal.slide({RELOAD_SLIDE}, 0)"));
+    page.wait_until("the parked slide", INDICES, READY_TIMEOUT, |value| {
+        value == parked
+    });
     let after = page.text(CURRENT_SLIDE_TEXT);
     assert_eq!(
         before, after,
-        "with --no-reload nothing watches the sources and nothing reloads the page"
+        "with --no-reload nothing watches the sources, so nothing rebuilds and reloads the page; \
+         the window must still show the slide it showed"
+    );
+    assert!(
+        !after.contains(&edited),
+        "with --no-reload nothing rebuilds the page, but the slide carries the edit {edited:?}: \
+         {after:?}"
     );
     assert!(
         !live_client.exists(),
         "--no-reload must still not emit the live client after an edit"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// `D-17` of `AAP` 0.4.7 and its `--strict` exemption (0.4.8, `DR-19`), plus the build-time half of
+// `serve --strict`: the rows only a display and a real `serve` process can show. Both cases run the
+// compiled binary as a child (Mechanism A).
+// ---------------------------------------------------------------------------------------------
+
+/// `mkslides serve --strict` in `dir`, with both streams captured and `hooks` set on the child.
+///
+/// [`serve_command`] already pipes `stderr` and arms the auto-close hook; this adds the `stdout`
+/// pipe its other Mechanism A callers never read and the environment the case under test is about.
+fn strict_serve_command(dir: &Path, hooks: &[(&str, &str)]) -> Command {
+    let mut command = serve_command(dir, CLOSE_AFTER_MS, &["--strict"]);
+    command.stdout(Stdio::piped());
+    for (name, value) in hooks {
+        command.env(name, value);
+    }
+    command
+}
+
+/// Runs `command` to completion in `dir`, returning its status, `stdout` and `stderr`.
+///
+/// The wait is bounded by `timeout`, which [`wait_for_exit`] enforces by stopping the child: a
+/// regression that kept the window open would then fail the case instead of hanging the suite.
+/// `stdout` is drained once the child has ended rather than while it runs, because `serve` writes
+/// nothing there (`AAP` 0.4.2) — a run that filled the pipe would block and be reported by that
+/// timeout, which is the diagnosis this wants rather than a case passing on the wrong stream.
+fn run_to_exit(
+    command: Command,
+    dir: &Path,
+    timeout: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    let mut child = spawn_command(command, dir);
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .expect("the child's stdout is piped by strict_serve_command");
+    let (status, stderr) = wait_for_exit(&mut child, timeout);
+    let mut stdout = String::new();
+    let _ = stdout_pipe.read_to_string(&mut stdout);
+    (status, stdout, stderr)
+}
+
+/// `D-17` under `--strict`: the watcher cannot start and the preview still opens and exits `0`.
+///
+/// `AAP` 0.4.7 fixes the row as `warning: file watching unavailable: <detail>; continuing without
+/// hot reload`, and 0.4.8 exempts it from strict escalation (`DR-19`): a preview without hot reload
+/// is still useful while a preview that refuses to open is not. `serve --strict` therefore exits `0`
+/// once its window closes, writes nothing to `stdout` (0.4.2) and prints no `error:` line at all.
+///
+/// The failure comes from the watcher's debug-build hook, `MKSLIDES_NO_WATCHER` — a hook exists only
+/// while `debug_assertions` is on (`AAP` 0.9.1) — because no filesystem on this host refuses a
+/// watch. The sentence is pinned as a literal rather than imported from `mkslides::error`, so a
+/// message that drifted from the contract fails this case instead of travelling with it.
+///
+/// The child's `stderr` also carries whatever the WebView runtime behind it writes there: the
+/// graphics stack of a software-only X server prints `libEGL warning: …` lines of its own. The two
+/// streams are therefore compared through the prefixes the tool's diagnostics carry (`AAP` 0.4.7) —
+/// every line it prints starts with `warning: ` or `error: ` — which pins its output exactly and
+/// leaves the runtime's chatter out of a comparison it has nothing to do with.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn d17_watcher_unavailable_still_opens_the_window_under_strict() {
+    const WATCHER_UNAVAILABLE: &str = "warning: file watching unavailable: MKSLIDES_NO_WATCHER is \
+                                       set, so no filesystem watcher was started; continuing \
+                                       without hot reload";
+
+    let _serialised = temp_dir_guard();
+    let fixture = fixture_copy();
+    let started = Instant::now();
+    let (status, stdout, stderr) = run_to_exit(
+        strict_serve_command(fixture.path(), &[("MKSLIDES_NO_WATCHER", "1")]),
+        fixture.path(),
+        SERVE_TIMEOUT,
+    );
+
+    assert!(
+        status.success(),
+        "D-17 is exempt from strict escalation, so `serve --strict` must still exit 0 (AAP 0.4.8), \
+         got {status}; stderr: {stderr}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(CLOSE_AFTER_MS),
+        "the run returned after {:?}, before the window could have closed, so it left through some \
+         other path than the event loop; stderr: {stderr}",
+        started.elapsed()
+    );
+    assert!(
+        stdout.is_empty(),
+        "`serve` writes nothing to stdout (AAP 0.4.2), got {stdout:?}"
+    );
+
+    let diagnostics: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning: ") || line.starts_with("error: "))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [WATCHER_UNAVAILABLE],
+        "the run must print exactly the D-17 warning and no other diagnostic; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("error: ")),
+        "a strict run must not turn the watcher's absence into an error (AAP 0.4.8, DR-19); \
+         stderr: {stderr}"
+    );
+}
+
+/// `serve --strict` stops at a `D-6` warning in its initial build, before the window opens.
+///
+/// The initial build is where a strict `serve` meets its first warning (`AAP` 0.4.1: the switch
+/// applies to the initial build and to every rebuild), so the run ends with `error: <warning>` and
+/// exit `1` instead of opening a window on a deck it has just rejected — the half of `serve
+/// --strict` no display-free suite can reach, because D-16's display probe runs first there. The
+/// auto-close hook stays armed, so a regression that opened the window anyway would still end and
+/// fail here rather than hang.
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn serve_strict_stops_at_a_front_matter_warning_without_opening_a_window() {
+    let _serialised = temp_dir_guard();
+    let fixture = fixture_copy();
+    write(
+        &fixture.path().join("b.md"),
+        "---\ntheme: dracula\nnonsense: 1\n---\n\n# Deck B\n",
+    );
+
+    let (status, stdout, stderr) = run_to_exit(
+        strict_serve_command(fixture.path(), &[]),
+        fixture.path(),
+        SERVE_TIMEOUT,
+    );
+
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a strict `serve` must fail on its initial build's first warning (AAP 0.4.7); stderr: \
+         {stderr}"
+    );
+    assert!(
+        stdout.is_empty(),
+        "a failing run writes nothing to stdout (AAP 0.4.2), got {stdout:?}"
+    );
+    assert_eq!(
+        stderr, "error: unknown front matter key 'nonsense' in ./b.md\n",
+        "the run must print the escalated D-6 sentence and nothing else"
+    );
+    assert!(
+        !stderr.contains("no WebView runtime"),
+        "the initial build refuses the deck before the preview's runtime check can answer, but \
+         stderr carries D-16: {stderr}"
     );
 }

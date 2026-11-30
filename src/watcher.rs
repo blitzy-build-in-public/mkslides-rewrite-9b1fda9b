@@ -61,6 +61,14 @@
 //! anyway (`FR-12`, AAP 0.4.8). There is no retry and no polling fallback: an OS event source
 //! debounced by 200 ms, consumed by an event loop that waits rather than polls, is the whole
 //! design (`NFR-2`).
+//!
+//! A debug build carries one further way to reach that failure: a set `MKSLIDES_NO_WATCHER` makes
+//! [`spawn`] return the error before it registers anything. It is a deliberate third test hook beside
+//! the two `src/preview/window.rs` owns — AAP 0.9.1 names those two, and this one exists because no
+//! filesystem here refuses a watch, which would leave `D-17` and its `--strict` exemption (AAP 0.4.7
+//! D-17, 0.4.8, DR-19) unassertable at the binary boundary `SC-5` holds the tool to. Like both of
+//! those it is compiled in only under `debug_assertions`, so no release binary carries it, and with
+//! the variable unset [`spawn`] behaves exactly as it would without the switch.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -99,6 +107,14 @@ const DECK_EXTENSION: &str = "md";
 /// add a delay of its own: an eighth of the quiet window is 25 ms for the 200 ms `serve` passes, so
 /// an edit reaches the callback in about one batching window, one tick and the quiet window (`DR-9`).
 const BATCHING_DIVISOR: u32 = 8;
+
+/// Debug-build switch that makes [`spawn`] fail to start a watcher (`D-17`).
+///
+/// No filesystem on a developer machine or a CI runner refuses an inotify, FSEvents or
+/// `ReadDirectoryChangesW` watch, so `D-17`'s degradation is otherwise unreachable from the binary.
+/// Compiled in only when `debug_assertions` is on, so no release binary carries it.
+#[cfg(debug_assertions)]
+const NO_WATCHER_ENV: &str = "MKSLIDES_NO_WATCHER";
 
 /// The watch registrations one watcher holds, and the debouncer they are registered on (`FR-12`).
 ///
@@ -382,11 +398,25 @@ fn batching_window(debounce: Duration) -> Duration {
 /// unwatchable filesystem, or an exhausted kernel watch limit — and one from the thread that
 /// collapses the batches. The caller reports it as `D-17` and continues without hot reload; this
 /// module neither prints nor retries.
+///
+/// A debug build adds one more way to get that error: a set `MKSLIDES_NO_WATCHER` returns it before
+/// anything is registered, which is what makes `D-17` reachable on a host whose every filesystem
+/// accepts a watch. That switch is compiled in only under `debug_assertions`, and the module header
+/// gives the reason it exists (AAP 0.4.7 D-17, 0.4.8, DR-19).
 pub fn spawn(
     spec: &WatchSpec,
     debounce: Duration,
     on_change: impl Fn() + Send + 'static,
 ) -> Result<WatchHandle> {
+    // The hook comes first, before a watch or a thread exists, so the caller's `D-17` arm is reached
+    // with nothing to clean up — exactly the state a filesystem that refuses a watch leaves it in.
+    #[cfg(debug_assertions)]
+    if std::env::var_os(NO_WATCHER_ENV).is_some() {
+        return Err(anyhow!(
+            "{NO_WATCHER_ENV} is set, so no filesystem watcher was started"
+        ));
+    }
+
     // One filter, shared: the handler judges every batch by it on the debouncer's thread, and
     // `WatchHandle::tracked_set` retargets it from the thread that runs the rebuilds (`FR-12`).
     let filter = Arc::new(RwLock::new(ChangeFilter::new(spec)));

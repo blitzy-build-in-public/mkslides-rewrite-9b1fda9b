@@ -14,11 +14,32 @@
 # It also re-checks the upstream column of COMPATIBILITY.md's deviation register against
 # the release it has just installed, so a pinned upstream that renamed a constant, moved
 # a default or changed a template fails the parity run instead of leaving the register
-# silently stale.
+# silently stale. Two rows rest on a check that is not a read of that release, and the
+# stage names them rather than pretending to settle them: DR-20 records the pin this
+# project holds for its own MSRV, which `cargo +1.85.0 build --locked` checks, and DR-24
+# records what upstream's own build does with two producers of one site-relative path,
+# which only a build of such an input shows and which the collision cases in
+# src/builder/mod.rs and tests/builder.rs check from this side. Every other row is
+# settled in the stage, whose last check reads COMPATIBILITY.md's row list back and fails
+# on a row no check settles, so the register and the executable half cannot drift apart
+# again.
 #
-# It installs nothing globally, writes only under target/parity/, keeps stdout empty,
-# and never skips: a missing or too-old interpreter, a failed install and a failed
-# upstream build are all exit 1 with a diagnostic on stderr.
+# It installs nothing globally and leaves nothing behind outside target/parity/: pip's
+# download cache is disabled for the one install, and the single temporary directory the
+# default-PATH check creates is removed before that check returns. Under target/parity/
+# it holds the venv, the translated input, the upstream build, and the lock directory
+# (`target/parity/lock`) that makes a second simultaneous run fail instead of removing
+# the first run's trees. Stdout stays empty, and nothing is ever skipped: a missing or
+# too-old interpreter, a failed install and a failed upstream build are all exit 1 with a
+# diagnostic on stderr.
+#
+# Requirements: none of the three is optional, and a run that lacks one is exit 1 rather
+# than a skip.
+#   - a POSIX `sh` and the POSIX utilities this script drives; dash is /bin/sh here, and
+#     the script is kept clean under `dash -n`;
+#   - CPython 3.13 or newer — upstream 2.0.24's `requires-python` — taken from
+#     PARITY_PYTHON, or `python3` from PATH when that variable is unset;
+#   - network access for the one `pip install` of the pinned release.
 #
 # Usage: tests/parity/generate_upstream.sh      (no arguments; any are ignored)
 #
@@ -97,9 +118,36 @@ at_least_3_13 "$PY_MM" || {
 
 printf 'generate_upstream.sh: using %s (CPython %s)\n' "$PY" "$PY_MM" >&2
 
-# --- target/parity/venv ----------------------------------------------------------
+# --- Run lock --------------------------------------------------------------------
+#
+# One run at a time. A second run would remove target/parity/input and
+# target/parity/upstream from under the first one mid-build, after which the first run
+# would compare a site it no longer owns. The lock is a directory rather than a file
+# because `mkdir` is the one create-if-absent primitive POSIX gives a shell: `flock` is
+# not POSIX and is absent on macOS. It is taken before the first removal below, and the
+# traps release it however the run ends.
 
 mkdir -p "$PARITY_DIR" || fail "could not create $PARITY_DIR"
+
+LOCK_DIR="$PARITY_DIR/lock"
+LOCK_HELD=0
+
+release_lock() {
+    [ "${LOCK_HELD:-0}" -eq 1 ] || return 0
+    LOCK_HELD=0
+    rmdir "$LOCK_DIR" 2>/dev/null ||
+        printf 'generate_upstream.sh: note: could not remove the run lock %s\n' "$LOCK_DIR" >&2
+}
+
+trap release_lock EXIT
+trap 'release_lock; exit 1' HUP INT TERM
+
+mkdir "$LOCK_DIR" 2>/dev/null || fail "another parity run holds the lock at $LOCK_DIR. Two runs would \
+remove each other's target/parity/input and target/parity/upstream trees; wait for the other run to \
+finish, or remove $LOCK_DIR if no run is active."
+LOCK_HELD=1
+
+# --- target/parity/venv ----------------------------------------------------------
 
 venv_is_current() {
     [ -x "$VENV/bin/python" ] || return 1
@@ -109,7 +157,7 @@ venv_is_current() {
 }
 
 if [ -d "$VENV" ] && ! venv_is_current; then
-    printf 'generate_upstream.sh: note: recreating %s, its interpreter is older than CPython 3.13\n' \
+    printf 'generate_upstream.sh: note: recreating %s, it has no usable CPython 3.13 interpreter\n' \
         "target/parity/venv" >&2
     guard_removal_target
     rm -rf "$VENV" || fail "could not remove the unusable virtualenv at $VENV"
@@ -144,12 +192,15 @@ case "$UPSTREAM_VERSION" in
         ;;
 esac
 
-# pip's output is captured into a variable rather than a log file so that a run leaves
-# nothing under target/parity/ but venv, input and upstream; a failure still quotes the
-# tail of what pip said, which is what makes a version or network problem actionable.
+# pip's output is captured into a variable rather than a log file, and its download cache
+# is disabled, so a run leaves nothing under target/parity/ but venv, input, upstream and
+# the run lock, and nothing in pip's own cache directory outside it; a failure still
+# quotes the tail of what pip said, which is what makes a version or network problem
+# actionable.
 PIP_OUTPUT=""
 if ! PIP_OUTPUT=$(PIP_DISABLE_PIP_VERSION_CHECK=1 "$VENV/bin/python" -m pip install \
-    --disable-pip-version-check --no-input --quiet "mkslides==$UPSTREAM_VERSION" 2>&1); then
+    --disable-pip-version-check --no-cache-dir --no-input --quiet \
+    "mkslides==$UPSTREAM_VERSION" 2>&1); then
     if [ -n "$PIP_OUTPUT" ]; then
         printf 'generate_upstream.sh: note: pip output follows\n' >&2
         printf '%s\n' "$PIP_OUTPUT" | tail -n 40 >&2
@@ -171,13 +222,19 @@ fi
 # instead of leaving that column silently stale. Each check prints one line on stderr
 # naming its register row; a contradiction names the row, quotes the value the register
 # records and the value the installed package gives, and exits 1. The stage writes
-# nothing to disk and nothing to stdout, so target/parity/ still holds only venv, input
-# and upstream. DR-20, DR-24 and DR-25 are the three rows no upstream read settles:
-# DR-20 records a pin this project holds for its own MSRV, DR-24 what upstream's own
-# build does with two producers of one site-relative path, and DR-25 a page-level
-# stylesheet decision, and README.md says what checks each of them instead.
+# nothing to disk and nothing to stdout, so target/parity/ still holds only venv, input,
+# upstream and the run lock.
+#
+# Two rows are declared unreadable rather than settled, and the stage says so instead of
+# claiming them: DR-20 records the pin this project holds for its own MSRV, which
+# `cargo +1.85.0 build --locked` checks, and DR-24 records what upstream's own build does
+# with two producers of one site-relative path, which only a build of such an input shows
+# and which the collision cases in src/builder/mod.rs and tests/builder.rs check from
+# this side. The last check reads COMPATIBILITY.md's row list back, so a row that is
+# neither settled above nor declared unreadable — a new row landing without its check
+# included — fails the run naming that row.
 
-"$VENV/bin/python" - "$UPSTREAM_VERSION" <<'PY' || fail "the deviation register claims do not hold for mkslides $UPSTREAM_VERSION"
+"$VENV/bin/python" - "$UPSTREAM_VERSION" "$REPO_ROOT" <<'PY' || fail "the deviation register claims do not hold for mkslides $UPSTREAM_VERSION"
 """Re-read COMPATIBILITY.md's deviation register out of the installed upstream release.
 
 `COMPATIBILITY.md` records what upstream `mkslides` 2.0.24 does; this stage reads the
@@ -185,16 +242,20 @@ same facts back out of the release the harness has just installed, so a pinned r
 that renamed a constant, moved a default or changed its templates fails the parity run
 instead of leaving the register's upstream column silently stale. Every check prints
 one line on stderr naming its register row; a contradiction quotes the row, the value
-the register records and the value the installed package gives, and names that column
-as what must be corrected. Nothing is written to disk and stdout stays empty.
+the register records and the value the installed package gives, and leaves the
+maintainer to decide whether the row or the check that reads it is wrong. The last check
+compares the rows settled above with COMPATIBILITY.md's own row list. Nothing is written
+to disk and stdout stays empty.
 """
 
+import ast
 import dataclasses
 import importlib.resources as resources
 import inspect
 import jinja2
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -237,10 +298,65 @@ INDEX_LINK_SUFFIXES = (
     "?print-pdf&showNotes=separate-page",
 )
 
+# DR-25's own subject: a `<link>` element, the attribute that makes it a stylesheet
+# element, the href it points at, and the theme variable the deck template interpolates
+# into it. The element is matched rather than one literal attribute string, so a template
+# that reorders `rel` and `href`, re-spaces them or prefixes the theme's own path still
+# settles the row, and the variable is matched as an expression rather than as one literal
+# spelling, so a template that filters it (`{{ theme|e }}`) still settles it, exactly as
+# MARKDOWN_VARIABLE below settles A3 for a filtered `markdown`. The `\b` keeps the
+# highlight stylesheet's `{{ highlight_theme }}` from being read as the theme's own link.
+LINK_ELEMENT = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+LINK_REL = re.compile(r"""rel\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+LINK_HREF = re.compile(r"""href\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+THEME_VARIABLE = re.compile(r"\{\{\s*theme\b[^}]*\}\}")
+
+# A3's subject: the `markdown` variable inside a Jinja expression. The expression is
+# matched rather than one literal spelling, so a template that filters the value
+# (`{{ markdown|e }}`) still settles the row.
+MARKDOWN_VARIABLE = re.compile(r"\{\{\s*markdown\b[^}]*\}\}")
+
+# A row of COMPATIBILITY.md's deviation register, `| DR-<n> | ...`, which the coverage
+# check parses so the register's row list is read from the document rather than repeated.
+REGISTER_ROW = re.compile(r"^\|\s*(DR-[0-9]+)\s*\|", re.MULTILINE)
+
+# DR-4's subject: a `<script>` element and the `src` it carries. The element is matched
+# rather than one literal path string, because the row records the paths upstream links
+# and not the spelling it links them with.
+SCRIPT_ELEMENT = re.compile(r"<script\b[^>]*>", re.IGNORECASE)
+SCRIPT_SRC = re.compile(r"""src\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+
+# DR-14 and DR-15 read a packaged Jinja template. A construct is an expression or a
+# statement, and a `{# ... #}` comment is stripped first because it names no variable.
+JINJA_CONSTRUCT = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+
+# DR-23's subject: an asset-copy destination under the output directory, built from the
+# source root. The receiver of `relative_to` is matched rather than spelled, because the
+# row records where the copy lands, not the loop variable upstream reaches it through.
+ASSET_DESTINATION = re.compile(
+    r"^self\.output_directory_path / [A-Za-z_][A-Za-z0-9_]*"
+    r"\.relative_to\(self\.md_root_path\)$"
+)
+
 UPSTREAM_ONLY_KEYS = (
     ("index", upstream_config.Index, ("favicon", "theme", "nav", "enable_footer")),
     ("slides", upstream_config.Slides, ("charset", "preprocess_script", "title")),
 )
+
+# Every register row a check below has settled, collected from the row label each check
+# hands to `confirm`, together with the rows no read of the installed package can settle.
+# `check_register_coverage` compares both against COMPATIBILITY.md's own row list, so a
+# row added to the register without its check fails the run instead of drifting.
+SETTLED_ROWS = set()
+
+UNREADABLE_ROWS = {
+    "DR-20": "the pin this project holds for its own MSRV, checked by "
+    "`cargo +1.85.0 build --locked`",
+    "DR-24": "what upstream's own build does with two producers of one site-relative "
+    "path, checked from this side by the collision cases in src/builder/mod.rs and "
+    "tests/builder.rs",
+}
 
 
 def contradict(row, recorded, installed):
@@ -248,14 +364,16 @@ def contradict(row, recorded, installed):
     sys.stderr.write(
         "generate_upstream.sh: error: register check %s contradicts COMPATIBILITY.md: "
         "the register records %s; the installed mkslides %s gives %s. "
-        "Correct that row's upstream column in COMPATIBILITY.md.\n"
+        "The installed release no longer matches that row, so decide whether the row's "
+        "upstream column or the check that reads it is the one to change.\n"
         % (row, recorded, upstream_constants.VERSION, installed)
     )
     raise SystemExit(1)
 
 
 def confirm(row, recorded):
-    """Report the one register row this check settled."""
+    """Report the one register row this check settled, and record it as settled."""
+    SETTLED_ROWS.update(re.findall(r"DR-[0-9]+", row))
     sys.stderr.write("generate_upstream.sh: register check %s holds: %s\n" % (row, recorded))
 
 
@@ -281,8 +399,105 @@ def css_stems(*parts):
 
 
 def collapsed(source):
-    """Return `source` with every run of whitespace reduced to one space."""
+    """Return `source` with every run of whitespace reduced to one space.
+
+    A check that reads a statement out of a module's source is the one caller: collapsing
+    the whitespace lets it match the statement across the line breaks a formatter inserts.
+    """
     return " ".join(source.split())
+
+
+def stylesheet_hrefs(template):
+    """Return the `href` of every `<link rel="stylesheet">` in `template`, in document order."""
+    hrefs = []
+    for element in LINK_ELEMENT.finditer(template):
+        rel = LINK_REL.search(element.group(0))
+        if rel is None or "stylesheet" not in rel.group(1).lower().split():
+            continue
+        href = LINK_HREF.search(element.group(0))
+        if href is not None:
+            hrefs.append(href.group(1).strip())
+    return hrefs
+
+
+def expression(source):
+    """Return `source` in the canonical form `ast.unparse` gives the same expression.
+
+    Comparing two parsed forms rather than two spellings keeps a check free of quoting and
+    spacing: `"index.html"` and `'index.html'` are one value, and `ast.unparse` writes both
+    the way it writes any other string constant.
+    """
+    return ast.unparse(ast.parse(source, mode="eval").body)
+
+
+def assigned_values(module_source):
+    """Return every `(target, value)` pair an assignment in `module_source` states.
+
+    The source is parsed rather than searched, because a register row records what an
+    assignment does and not how it is spelled: a reflowed, re-spaced or otherwise
+    reformatted assignment has to settle the row exactly as a one-line one does.
+    """
+    pairs = []
+    for node in ast.walk(ast.parse(module_source)):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        for target in targets:
+            pairs.append((ast.unparse(target), ast.unparse(value)))
+    return pairs
+
+
+def script_sources(template):
+    """Return the `src` of every `<script>` element in `template`, in document order."""
+    sources = []
+    for element in SCRIPT_ELEMENT.finditer(template):
+        src = SCRIPT_SRC.search(element.group(0))
+        if src is not None:
+            sources.append(src.group(1).strip())
+    return sources
+
+
+def plugin_script(source, name):
+    """Return True when a script's `src` names `dist/plugin/` and the plugin `name`.
+
+    DR-4 records the paths upstream ships and links, not the spelling it links them with:
+    a template that builds the name from a loop variable (`dist/plugin/{{ name }}.js`)
+    links the same asset, and the `.js` suffix is not required because the `.mjs` module
+    build is the same plugin. Only the path segment immediately after `dist/plugin/` can
+    name that asset, so a construct there — `{%` or `{{` — is the name itself, and every
+    other spelling falls through to the whole-word name match on that same segment. A
+    construct later in the `src` names no plugin, which keeps a cache-busting query such
+    as `dist/plugin/static.js?v={{ stamp }}` from satisfying the row for all six names.
+    """
+    marker = "dist/plugin/"
+    position = source.find(marker)
+    if position < 0:
+        return False
+    segment = re.split(r"[/?#]", source[position + len(marker):], maxsplit=1)[0]
+    if segment.startswith("{{") or segment.startswith("{%"):
+        return True
+    return (
+        re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(name), segment)
+        is not None
+    )
+
+
+def jinja_named(template, name):
+    """Return True when `template` names `name` inside a Jinja expression or statement.
+
+    A bare substring test is what this replaced: `title` survives in a `<title>` element
+    and in a `title="..."` attribute of a template that no longer interpolates it, so the
+    check passed on exactly the drift it exists to catch. Requiring a `{{ name` prefix
+    would be too strict in the other direction — the pinned 2.0.24 names `plugins`,
+    `revealjs_config` and `markdown_data_options` only inside `{% if %}` and `{% for %}`
+    statements — so the name is matched as a whole word inside any Jinja construct.
+    """
+    body = JINJA_COMMENT.sub("", template)
+    pattern = re.compile(r"\b%s\b" % re.escape(name))
+    return any(pattern.search(construct) for construct in JINJA_CONSTRUCT.findall(body))
 
 
 def field_names(dataclass_type):
@@ -322,9 +537,21 @@ def check_default_path():
         previous = os.getcwd()
         os.chdir(root)
         try:
-            same(row, recorded, slides.resolve(), upstream_main.get_input_path(None))
+            # Both sides are resolved, so the row is settled by which directory upstream
+            # picks and not by whether it returns it relative or absolute.
+            same(
+                row,
+                recorded,
+                slides.resolve(),
+                Path(upstream_main.get_input_path(None)).resolve(),
+            )
             slides.rmdir()
-            same(row, recorded, docs.resolve(), upstream_main.get_input_path(None))
+            same(
+                row,
+                recorded,
+                docs.resolve(),
+                Path(upstream_main.get_input_path(None)).resolve(),
+            )
             docs.rmdir()
             try:
                 upstream_main.get_input_path(None)
@@ -394,16 +621,17 @@ def check_plugin_layout():
         .joinpath("assets", "reveal.js", "dist", "plugin")
         .iterdir()
     }
-    deck_template = packaged_text("assets", "templates", "slideshow.html.jinja")
     for name in PLUGIN_NAMES:
         for suffix in (".js", ".mjs"):
             if name + suffix not in shipped:
                 contradict(row, recorded, "no dist/plugin/%s%s" % (name, suffix))
-        if "dist/plugin/%s.js" % name not in deck_template:
+    linked = script_sources(packaged_text("assets", "templates", "slideshow.html.jinja"))
+    for name in PLUGIN_NAMES:
+        if not any(plugin_script(source, name) for source in linked):
             contradict(
                 row,
                 recorded,
-                "a deck template that links no dist/plugin/%s.js" % name,
+                "a deck template with no script element linking dist/plugin for %s" % name,
             )
     confirm(row, recorded)
 
@@ -452,13 +680,16 @@ def check_single_file_output():
     """DR-8 / PA-5: a single-file PATH is always written to `index.html`."""
     row = "DR-8 / PA-5"
     recorded = "a single-file PATH is always written to index.html"
-    source = inspect.getsource(upstream_markupgenerator)
-    for assignment in (
-        'destination_path = self.output_directory_path / "index.html"',
-        'md_files[0].destination_path = self.output_directory_path / "index.html"',
-    ):
-        if assignment not in source:
-            contradict(row, recorded, "no assignment reading '%s'" % assignment)
+    index_page = expression('self.output_directory_path / "index.html"')
+    pairs = assigned_values(inspect.getsource(upstream_markupgenerator))
+    for target in ("destination_path", "md_files[0].destination_path"):
+        if (target, index_page) not in pairs:
+            contradict(
+                row,
+                recorded,
+                'no assignment of self.output_directory_path / "index.html" to %s'
+                % target,
+            )
     confirm(row, recorded)
 
 
@@ -552,13 +783,15 @@ def check_asset_paths():
         "and the highlight themes into a highlight-js-themes child"
     )
     same(row, recorded, "mkslides-assets", upstream_constants.OUTPUT_ASSETS_DIRNAME)
-    source = collapsed(inspect.getsource(upstream_markupgenerator))
-    for snippet in (
-        'self.output_assets_path / "reveal-js"',
-        'self.output_assets_path / "highlight-js-themes"',
-    ):
-        if snippet not in source:
-            contradict(row, recorded, "no '%s' in markupgenerator" % snippet)
+    pairs = assigned_values(inspect.getsource(upstream_markupgenerator))
+    for child in ("reveal-js", "highlight-js-themes"):
+        wanted = expression('self.output_assets_path / "%s"' % child)
+        if not any(value == wanted for _, value in pairs):
+            contradict(
+                row,
+                recorded,
+                "no assignment of self.output_assets_path / %r in markupgenerator" % child,
+            )
     confirm(row, recorded)
 
 
@@ -567,9 +800,16 @@ def check_index_template():
     row = "DR-14"
     recorded = "the index template carries %s" % ", ".join(INDEX_TEMPLATE_VARIABLES)
     template = packaged_text("assets", "templates", "index.html.jinja")
-    missing = [name for name in INDEX_TEMPLATE_VARIABLES if name not in template]
+    missing = [
+        name for name in INDEX_TEMPLATE_VARIABLES if not jinja_named(template, name)
+    ]
     if missing:
-        contradict(row, recorded, "an index template without %s" % ", ".join(missing))
+        contradict(
+            row,
+            recorded,
+            "an index template that never names %s in a Jinja expression or statement"
+            % ", ".join(missing),
+        )
     confirm(row, recorded)
 
 
@@ -578,9 +818,16 @@ def check_deck_template():
     row = "DR-15"
     recorded = "the deck template carries %s" % ", ".join(DECK_TEMPLATE_VARIABLES)
     template = packaged_text("assets", "templates", "slideshow.html.jinja")
-    missing = [name for name in DECK_TEMPLATE_VARIABLES if name not in template]
+    missing = [
+        name for name in DECK_TEMPLATE_VARIABLES if not jinja_named(template, name)
+    ]
     if missing:
-        contradict(row, recorded, "a deck template without %s" % ", ".join(missing))
+        contradict(
+            row,
+            recorded,
+            "a deck template that never names %s in a Jinja expression or statement"
+            % ", ".join(missing),
+        )
     confirm(row, recorded)
 
 
@@ -660,15 +907,41 @@ def check_asset_root():
     """DR-23: non-Markdown assets are copied to a path taken from the source root."""
     row = "DR-23"
     recorded = "referenced assets are resolved against the source root and copied"
-    source = collapsed(inspect.getsource(upstream_markupgenerator))
-    if (
-        "destination_path = self.output_directory_path / file.relative_to( "
-        "self.md_root_path, )"
-    ) not in source:
+    pairs = assigned_values(inspect.getsource(upstream_markupgenerator))
+    destinations = [value for target, value in pairs if target == "destination_path"]
+    if not any(ASSET_DESTINATION.match(value) for value in destinations):
         contradict(
             row,
             recorded,
-            "an asset-copy destination that is not derived from self.md_root_path",
+            "no asset-copy destination of the form self.output_directory_path / "
+            "<file>.relative_to(self.md_root_path); destination_path is assigned %s"
+            % (", ".join(repr(value) for value in destinations) or "nowhere"),
+        )
+    confirm(row, recorded)
+
+
+def check_deck_stylesheets():
+    """DR-25: one theme stylesheet link, and no heading-face stylesheet of its own."""
+    row = "DR-25"
+    recorded = (
+        "the deck template links the theme stylesheet with one link element, and leaves "
+        "a heading face the theme does not import to the reader's browser"
+    )
+    template = packaged_text("assets", "templates", "slideshow.html.jinja")
+    hrefs = stylesheet_hrefs(template)
+    theme_links = [href for href in hrefs if THEME_VARIABLE.search(href)]
+    if len(theme_links) != 1:
+        contradict(
+            row,
+            recorded,
+            "%d stylesheet link elements carrying the theme variable" % len(theme_links),
+        )
+    faces = [href for href in hrefs if "league-gothic" in href.lower()]
+    if faces:
+        contradict(
+            row,
+            recorded,
+            "a deck template that links the heading face itself (%s)" % ", ".join(faces),
         )
     confirm(row, recorded)
 
@@ -774,22 +1047,59 @@ def check_client_side_markdown():
     closing = template.find("</textarea>", opening + 1)
     if opening < 0 or closing < 0:
         contradict(row, recorded, "a deck template without a textarea data-template")
-    if template.count("{{ markdown }}") != 1:
+    occurrences = MARKDOWN_VARIABLE.findall(template)
+    if len(occurrences) != 1:
         contradict(
             row,
             recorded,
-            "%d occurrences of the markdown variable" % template.count("{{ markdown }}"),
+            "%d occurrences of the markdown variable" % len(occurrences),
         )
-    if "{{ markdown }}" not in template[opening:closing]:
+    if not MARKDOWN_VARIABLE.search(template[opening:closing]):
         contradict(row, recorded, "the markdown variable outside the textarea")
     confirm(row, recorded)
 
 
-def main(argv):
-    if len(argv) != 2:
+def check_register_coverage(repo_root):
+    """Cover the whole register: every row is settled by a check above, or declared unreadable."""
+    row = "coverage"
+    recorded = (
+        "every row of COMPATIBILITY.md is settled by a check above, or declared "
+        "unreadable (%s)" % ", ".join(sorted(UNREADABLE_ROWS))
+    )
+    register = Path(repo_root) / "COMPATIBILITY.md"
+    try:
+        text = register.read_text(encoding="utf-8")
+    except OSError as exc:
         sys.stderr.write(
-            "generate_upstream.sh: error: the deviation register stage expects one "
-            "argument, the installed upstream version\n"
+            "generate_upstream.sh: error: cannot read %s, so the register cannot be "
+            "checked for a row that no check settles: %s\n" % (register, exc)
+        )
+        raise SystemExit(1)
+    rows = REGISTER_ROW.findall(text)
+    if not rows:
+        sys.stderr.write(
+            "generate_upstream.sh: error: %s carries no '| DR-<n> |' row, so there is "
+            "nothing to compare this stage's checks with\n" % register
+        )
+        raise SystemExit(1)
+    unsettled = sorted(set(rows) - SETTLED_ROWS - set(UNREADABLE_ROWS))
+    if unsettled:
+        sys.stderr.write(
+            "generate_upstream.sh: error: register check %s contradicts COMPATIBILITY.md: "
+            "%s has no check in this stage and is not declared unreadable, so its upstream "
+            "column rests on recall. Add a check that settles it, or record it as "
+            "unreadable with the check that settles it elsewhere.\n"
+            % (row, ", ".join(unsettled))
+        )
+        raise SystemExit(1)
+    confirm(row, recorded)
+
+
+def main(argv):
+    if len(argv) != 3:
+        sys.stderr.write(
+            "generate_upstream.sh: error: the deviation register stage expects two "
+            "arguments, the installed upstream version and the repository root\n"
         )
         raise SystemExit(1)
     check_default_path()
@@ -813,12 +1123,15 @@ def main(argv):
     check_strict_help()
     check_revealjs_default()
     check_asset_root()
+    check_deck_stylesheets()
     check_theme_lists()
     check_deck_katex_config()
     check_custom_template_paths()
     check_favicon_output_path()
     check_shared_null_keys()
     check_client_side_markdown()
+    # Last, because it reads the set the checks above recorded as they settled their rows.
+    check_register_coverage(argv[2])
 
 
 main(sys.argv)
@@ -1014,13 +1327,16 @@ def main(argv):
 main(sys.argv)
 PY
 
-# A copy or translation that lost a deck, or that touched the config, must fail here
+# A copy or translation that lost a file, or that touched the config, must fail here
 # with a clear message rather than deep inside the comparison in tests/parity.rs.
-for rel in a.md b.md sub/c.md; do
-    [ -f "$INPUT_DIR/$rel" ] || fail "the translated input is missing $rel"
+for rel in a.md b.md sub/c.md img/pic.png; do
+    [ -f "$INPUT_DIR/$rel" ] ||
+        fail "the translated input is missing $rel; the copy step is broken"
 done
 cmp -s "$FIXTURE/mkslides.yml" "$INPUT_DIR/mkslides.yml" ||
     fail "target/parity/input/mkslides.yml differs from the reference fixture; the copy step is broken"
+cmp -s "$FIXTURE/img/pic.png" "$INPUT_DIR/img/pic.png" ||
+    fail "target/parity/input/img/pic.png differs from the reference fixture; the copy step is broken"
 
 # --- Build upstream into target/parity/upstream/ ---------------------------------
 #

@@ -5,7 +5,9 @@
 //! contract: the command surface and its defaults (`AAP` 0.4.1), the exit-code and stream contract
 //! (0.4.2), input selection (0.4.3), and the diagnostics `D-1` … `D-16` of 0.4.7. The diagnostic
 //! text is pinned as a literal, so a message change fails this suite by design: that wording is the
-//! product's contract with its user, not an implementation detail.
+//! product's contract with its user, not an implementation detail. `D-17` (0.4.7) is asserted in
+//! `tests/webview_smoke.rs`, the display-bound ignored suite, because its trigger needs a display
+//! and a real `serve` process.
 //!
 //! Three conventions hold throughout:
 //!
@@ -1374,4 +1376,117 @@ fn serve_no_webview_runtime_exits_1() {
             }) && second == Some(WEBVIEW_GUIDANCE)
                 && lines.next().is_none()
         }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// `serve`'s `-s/--strict` and its short alias, driven at the binary boundary as `SC-5` requires.
+// The one `serve` row a display-free host cannot reach is `D-17`'s strict exemption (AAP 0.4.8),
+// which `tests/webview_smoke.rs` asserts where a window and a real `serve` process exist.
+// ---------------------------------------------------------------------------------------------
+
+/// `serve --strict` escalates `D-5` and stops before any part of the preview begins.
+///
+/// Both spellings of the switch are run, because `AAP` 0.4.1 gives `--strict` the short alias `-s`
+/// and `SC-5` requires every option to be covered by a run of the compiled binary. The escalation
+/// happens in the command-line stage, before the preview creates its temporary site directory: that
+/// directory would land in the child's own `std::env::temp_dir()`, which this case hands it as a
+/// namespace nothing else writes into, so an empty namespace afterwards is the proof that neither
+/// the `TempDir` nor the window was reached. `AAP` 0.4.2 is asserted with it: empty `stdout`, one
+/// `error:` line, exit `1`.
+#[test]
+fn serve_strict_escalates_an_unknown_config_key_and_starts_no_window() {
+    for flag in ["--strict", "-s"] {
+        let workspace = fixture_copy();
+        write(
+            &workspace.path().join("mkslides.yml"),
+            "index:\n  title: Reference\nbogus: 1\n",
+        );
+        let namespace = TempDir::new().expect("a temporary directory only this run can write into");
+
+        in_workspace(workspace.path())
+            .args(["serve", ".", flag])
+            .env("TMPDIR", namespace.path())
+            .env("TEMP", namespace.path())
+            .env("TMP", namespace.path())
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::eq(
+                "error: unknown config key 'bogus' in mkslides.yml\n",
+            ));
+
+        let entries: Vec<String> = fs::read_dir(namespace.path())
+            .expect("read the namespace the preview's temp dir would go in")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "`serve {flag}` must stop before the preview creates its site dir, but the child's temp \
+             namespace holds {entries:?}"
+        );
+    }
+}
+
+/// Without the switch the same key stays a warning and the run reaches the preview's first check.
+///
+/// This is the discriminating contrast for the case above: one config file and one binary, with the
+/// switch the only difference, so the `error:` prefix there is `--strict`'s doing (`AAP` 0.4.7)
+/// rather than the row's own. `MKSLIDES_NO_WEBVIEW` is set so the run ends on a machine that does
+/// have a display as well; only the `error: no WebView runtime: ` prefix is pinned, never the detail
+/// that follows it, which is the platform's and changes with it.
+#[test]
+fn serve_without_strict_reports_the_config_warning_and_reaches_the_webview_probe() {
+    let workspace = fixture_copy();
+    write(
+        &workspace.path().join("mkslides.yml"),
+        "index:\n  title: Reference\nbogus: 1\n",
+    );
+
+    in_workspace(workspace.path())
+        .arg("serve")
+        .env("MKSLIDES_NO_WEBVIEW", "1")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::starts_with(
+            "warning: unknown config key 'bogus' in mkslides.yml\n",
+        ))
+        .stderr(predicate::str::contains("error: no WebView runtime: "))
+        .stderr(predicate::str::contains(WEBVIEW_GUIDANCE))
+        .stderr(predicate::str::contains("error: unknown config key").not());
+}
+
+/// `build`'s short alias escalates `D-6` exactly as the long spelling does.
+///
+/// `AAP` 0.4.1 lists `-s, --strict` for both sub-commands, and `SC-5` requires every option to be
+/// covered by a run of the compiled binary, so both spellings are run here. The build plans every
+/// page in memory and commits only once the plan succeeds (`AAP` 0.9.1), so a run that stops at the
+/// first warning leaves no page of that deck in the site dir.
+#[test]
+fn build_short_alias_escalates_a_front_matter_warning() {
+    for flag in ["--strict", "-s"] {
+        let workspace = fixture_copy();
+        let deck = workspace.path().join("b.md");
+        write(&deck, "---\ntheme: dracula\nnonsense: 1\n---\n\n# Deck B\n");
+
+        in_workspace(workspace.path())
+            .arg("build")
+            .arg(workspace.path())
+            .args(["-d", "site", flag])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::eq(format!(
+                "error: unknown front matter key 'nonsense' in {}\n",
+                shown(&deck)
+            )));
+
+        let page = workspace.path().join("site").join("b.html");
+        assert!(
+            !page.exists(),
+            "a build that stops at its first warning must write no page, but {} exists",
+            shown(&page)
+        );
+    }
 }
