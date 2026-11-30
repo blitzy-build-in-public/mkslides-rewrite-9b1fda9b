@@ -1,0 +1,31 @@
+{# Default deck page template for `mkslides build` and `mkslides serve`: one slideshow page per deck.
+   Implements the slide template variable set and the default page structure of that interface.
+   Compiled into the binary by src/assets.rs, rendered by src/builder/render.rs under strict
+   undefined handling with HTML auto-escaping; a `slides.template` file replaces it wholesale. -#}
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>{{ title }}</title>{% if favicon %}
+    <link rel="icon" href="{{ base }}{{ favicon }}">{% endif %}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
+    <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
+</head>
+<body>
+    <div class="reveal">
+        <div class="slides">
+            <section data-markdown data-separator="{{ separator }}" data-separator-vertical="{{ separator_vertical }}" data-separator-notes="{{ separator_notes }}"><textarea data-template>{{ markdown }}</textarea></section>
+        </div>
+    </div>
+    <script src="{{ base }}revealjs/dist/reveal.js"></script>{% for plugin in plugins %}{% for style in plugin.support_styles %}
+    <link rel="stylesheet" href="{{ base }}{{ style }}">{% endfor %}{% for script in plugin.support_scripts %}
+    <script src="{{ base }}{{ script }}"></script>{% endfor %}
+    <script src="{{ base }}{{ plugin.script }}"></script>{% endfor %}
+    <script>
+      Reveal.initialize(Object.assign({}, {{ revealjs_config }}, { plugins: [{% for plugin in plugins %}{{ plugin.name }}{% if not loop.last %}, {% endif %}{% endfor %}] }));
+    </script>{% if live %}
+    <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
+</body>
+</html>
