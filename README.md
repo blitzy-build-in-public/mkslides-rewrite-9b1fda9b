@@ -1,10 +1,10 @@
 # mkslides
 
 `mkslides` renders Markdown decks to a static reveal.js site and previews them in a native window. It is a
-single Rust binary that rewrites the user-facing contract of the Python
-[`mkslides`](https://github.com/MartenBE/mkslides) static site generator — the same two commands, a YAML
-config file, per-deck front matter and a static output tree — with the HTTP preview server replaced by a
-Webview window. Where its behaviour differs from the Python tool, the difference is recorded in
+single Rust binary that reimplements the user-facing contract of the Python
+[`mkslides`](https://github.com/MartenBE/mkslides) static site generator rather than porting its code: the same
+two commands, a YAML config file, per-deck front matter and a static output tree, with the HTTP preview server
+replaced by a Webview window. Where its behaviour differs from the Python tool, the difference is recorded in
 [`COMPATIBILITY.md`](COMPATIBILITY.md).
 
 `build` turns a directory of decks, or a single Markdown file, into a site: one HTML page per deck, an index
