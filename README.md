@@ -304,24 +304,27 @@ The five gates CI runs, in this order:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo build --release
-cargo tree -i raw-window-handle
-cargo test --all
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
+cargo tree -i raw-window-handle --locked
+cargo test --all --locked
 ```
 
-The fourth is the `wry` and `tao` co-resolution gate. `cargo tree -i raw-window-handle` has to print exactly
-one `raw-window-handle v0.6.2` line: a second line, or another patch, is the nearest-pair contingency, and that
-change has to be recorded in the register before the pins in `Cargo.toml` move. The Ubuntu job runs all five;
-the macOS and Windows jobs run the four that need nothing installed beyond the toolchain.
+The fourth is the `wry` and `tao` co-resolution gate. `cargo tree -i raw-window-handle --locked` has to print
+exactly one `raw-window-handle v0.6.` line: a second line, or one outside the 0.6 line, is the
+nearest-pair contingency, and that change has to be recorded in the register before the pins in
+`Cargo.toml` move. Every cargo gate but the first passes `--locked`, so CI tests the graph the
+committed `Cargo.lock` pins and a lockfile that has drifted from `Cargo.toml` fails the build
+instead of being silently re-resolved. The Ubuntu job runs all five; the macOS and Windows jobs run
+the four that need nothing installed beyond the toolchain.
 
 Three suites are marked `#[ignore]` because they need a display, a reference implementation or a wall clock.
 These are the commands CI runs on Linux:
 
 ```bash
-xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1
-PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity -- --ignored
-xvfb-run -a cargo test --test perf -- --ignored
+xvfb-run -a cargo test --test webview_smoke --locked -- --ignored --test-threads=1
+PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity --locked -- --ignored
+xvfb-run -a cargo test --test perf --locked -- --ignored
 ```
 
 Elsewhere, drop the `xvfb-run -a` prefix; CI runs these three on Linux only. `tests/parity.rs` compares this
@@ -379,13 +382,13 @@ instead, by the collision cases in `src/builder/mod.rs` and their end-to-end cou
 | Preview transport (DR-10) | It checks that the installed `mkslides/serve.py` is built on `livereload`, a local HTTP server. | The upstream column is corrected; the contract is unchanged. The request's core objective and assumption A1 fix the Webview here. |
 | Markdown rendering location (assumption A3) | It reads the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it. | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
 | Deck page and site-path collisions (DR-24) | The collision cases in `src/builder/mod.rs` — `a_root_index_md_deck_is_refused_and_the_last_good_site_survives`, `a_single_file_path_named_index_md_is_refused_the_same_way`, `two_decks_that_map_to_one_page_are_refused_naming_both`, `an_asset_on_a_payload_path_warns_and_keeps_the_vendored_file` and `a_deck_on_a_payload_file_an_asset_on_a_page_and_a_favicon_collision_are_refused` — together with their end-to-end counterparts in `tests/builder.rs`, `a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives` and `two_decks_that_map_to_one_page_are_refused`. | A contradiction is a defect in the code, not a correction to the row: the refusals are the request's output layout (`FR-5`, `FR-7`, `FR-9`), `NFR-8` requires each to name what the user must change, and the row's upstream column records behaviour no check here re-reads. |
-| `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle`, failing unless exactly one `raw-window-handle v` line appears and it reads `raw-window-handle v0.6.2`. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
+| `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle --locked`, failing unless exactly one `raw-window-handle v` line appears and it lies in the 0.6 line. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
 
 Every check but the last two is performed on every parity run —
-`PARITY_PYTHON="$(command -v python3)" cargo test --test parity -- --ignored`, which the Ubuntu job in
-`.github/workflows/ci.yml` runs — because the harness runs the stage against the release it has just installed.
-The two it does not run are the collision row, whose cases live in the crate's own test targets, and the pairing
-gate, whose check is the `cargo tree` step.
+`PARITY_PYTHON="$(command -v python3)" cargo test --test parity --locked -- --ignored`, which the
+Ubuntu job in `.github/workflows/ci.yml` runs — because the harness runs the stage against the
+release it has just installed. The two it does not run are the collision row, whose cases live
+in the crate's own test targets, and the pairing gate, whose check is the `cargo tree` step.
 
 Apart from the Markdown row, a contradicting parity check corrects the upstream column of the
 register and nothing else: AAP A2 makes the request's contract authoritative, so the Rust
@@ -424,6 +427,6 @@ recorded in the register.
 
 The window pair is `wry` 0.53.5 with `tao` 0.34.8. It resolves through a single
 `raw-window-handle` 0.6 line — `raw-window-handle` 0.6.2 in the committed `Cargo.lock` — so the
-request's nearest-pair contingency is not triggered. The gate is `cargo tree -i raw-window-handle`
-after resolution (AAP 0.5.4, PA-7); if it ever shows two incompatible lines, the change is
-recorded in the register before the pins in `Cargo.toml` move.
+request's nearest-pair contingency is not triggered. The gate is
+`cargo tree -i raw-window-handle --locked` after resolution (AAP 0.5.4, PA-7); if it ever shows two
+incompatible lines, the change is recorded in the register before the pins in `Cargo.toml` move.

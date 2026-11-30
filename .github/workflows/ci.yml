@@ -34,42 +34,45 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint with clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build the release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # PA-7, the `wry` and `tao` co-resolution row of COMPATIBILITY.md: both crates must
-      # agree on a single raw-window-handle 0.6 line. A second line, or a different
-      # patch, means the request's nearest-pair contingency has been triggered and that
-      # change has to be recorded in COMPATIBILITY.md before the pins in Cargo.toml move.
+      # agree on a single raw-window-handle 0.6 line, and any patch inside that line is
+      # fine. A second line, or a line outside the 0.6 line, means the request's
+      # nearest-pair contingency has been triggered and that change has to be recorded in
+      # COMPATIBILITY.md before the pins in Cargo.toml move.
       # awk counts, because a `grep -c` that finds nothing exits 1 and would end the step
       # with a misleading status under the runner's `bash -e`.
       - name: Check the wry/tao raw-window-handle resolution
         run: |
-          tree=$(cargo tree -i raw-window-handle)
+          tree=$(cargo tree -i raw-window-handle --locked)
           printf '%s\n' "$tree"
           count=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { n++ } END { print n + 0 }')
           first=$(printf '%s\n' "$tree" | awk '/^raw-window-handle v/ { print; exit }')
-          if [ "$count" -ne 1 ] || [ "$first" != "raw-window-handle v0.6.2" ]; then
-            echo "PA-7 (COMPATIBILITY.md, 'wry and tao co-resolution'): expected exactly one 'raw-window-handle v' line in v0.6.2; found $count line(s), first '$first'. The nearest-pair contingency must be recorded in COMPATIBILITY.md before the pins move." >&2
+          # The substitution leaves $first unchanged when the 0.6 prefix is absent, so this
+          # rejects a line outside the 0.6 line as well as a second one.
+          if [ "$count" -ne 1 ] || [ "${first#raw-window-handle v0.6.}" = "$first" ]; then
+            echo "PA-7 (COMPATIBILITY.md, 'wry and tao co-resolution'): expected exactly one 'raw-window-handle v' line and it must lie in the 0.6 line; found $count line(s), first '$first'. The nearest-pair contingency must be recorded in COMPATIBILITY.md before the pins move." >&2
             exit 1
           fi
 
       - name: Run the default test suite
-        run: cargo test --all
+        run: cargo test --all --locked
 
       # The three ignored suites need a display and, for parity, CPython 3.13, so
       # they run on Linux only. The window suite is single-threaded because each of
       # its tests opens a real window and edits the same reference fixture.
       - name: Run the window smoke suite
-        run: xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1
+        run: xvfb-run -a cargo test --test webview_smoke --locked -- --ignored --test-threads=1
 
       - name: Run the parity comparison against upstream mkslides
-        run: PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity -- --ignored
+        run: PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity --locked -- --ignored
 
       - name: Run the performance suite
-        run: xvfb-run -a cargo test --test perf -- --ignored
+        run: xvfb-run -a cargo test --test perf --locked -- --ignored
 
   macos-latest:
     name: macos-latest
@@ -82,13 +85,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint with clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build the release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Run the default test suite
-        run: cargo test --all
+        run: cargo test --all --locked
 
   windows-latest:
     name: windows-latest
@@ -101,10 +104,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint with clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build the release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Run the default test suite
-        run: cargo test --all
+        run: cargo test --all --locked
