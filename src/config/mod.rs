@@ -13,20 +13,24 @@
 //! apply silently, because a project that needs no configuration should not be told about a file it
 //! never wrote (AAP 0.4.9).
 //!
-//! # Unknown keys are data, not diagnostics (D-5)
+//! # Unknown keys are data, then a diagnostic (D-5)
 //!
 //! [`load`] returns the keys a document sets that the contract does not define in
-//! [`Config::unknown_keys`] and prints nothing itself. The wording of D-5 belongs to
-//! `crate::error::Warning::UnknownConfigKey`, and the decision to escalate it under `--strict`
-//! belongs to `crate::error::Diagnostics`, which the caller owns; reporting the keys after the load
-//! is also what keeps this module free of a `Diagnostics` handle that AAP 0.9.1's signature for
-//! [`load`] does not take. A config shared with a newer upstream therefore stays usable (DR-17).
+//! [`Config::unknown_keys`] and prints nothing itself, because AAP 0.9.1's signature for it takes no
+//! [`Diagnostics`] handle. `report_unknown_keys` is the other half, for a caller that owns one:
+//! the wording of D-5 belongs to `crate::error::Warning::UnknownConfigKey` and the decision to
+//! escalate it under `--strict` belongs to `crate::error::Diagnostics`. Reporting the keys through
+//! that helper is what a caller does as soon as it has loaded a file — once at the command line, and
+//! once per rebuild in the preview, so an unknown key introduced while `serve` runs is reported too
+//! (`FR-12`). A config shared with a newer upstream therefore stays usable (DR-17).
 //!
 //! # The diagnostics raised here
 //!
 //! * D-2 [`MkslidesError::ConfigFileNotFound`] — `-f` named a file that does not exist.
 //! * D-3 [`MkslidesError::InvalidConfigYaml`] — the file is not valid YAML, a key carries the wrong
 //!   type, or the file cannot be read as UTF-8 text.
+//! * D-5 [`Warning::UnknownConfigKey`] — the document sets a key the contract does not define;
+//!   `report_unknown_keys` raises one per key for the caller that holds the diagnostics.
 //! * D-7 [`MkslidesError::UnknownPlugin`] — `plugins` names something outside the allowlist, or
 //!   carries an entry that is not a name at all.
 //!
@@ -46,7 +50,7 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value;
 
-use crate::error::MkslidesError;
+use crate::error::{Diagnostics, MkslidesError, Warning};
 
 pub mod frontmatter;
 pub mod schema;
@@ -165,6 +169,39 @@ pub fn load(config_file: Option<&Path>) -> Result<(Config, Option<PathBuf>), Mks
 
     config.source_file = Some(path.clone());
     Ok((config, Some(config_directory(&path))))
+}
+
+/// Reports every key the config file sets that the contract does not define (`D-5`).
+///
+/// [`load`] collects those keys in [`Config::unknown_keys`] instead of printing them, because the
+/// signature AAP 0.9.1 fixes for it takes no [`Diagnostics`]; this is the other half, for a caller
+/// that owns one. Under `--strict` the first key aborts the run through [`Diagnostics::warn`]'s
+/// `Err` with its text unchanged (AAP 0.4.8), before any output exists to be half-written.
+///
+/// A preview calls it on every rebuild as well as at startup, so an unknown key introduced while
+/// `serve` runs is reported on the rebuild that reads it rather than only on the next restart
+/// (`FR-12`, AAP 0.4.9). The wording stays `crate::error`'s; nothing here composes a line.
+///
+/// # Errors
+///
+/// Returns [`MkslidesError::EscalatedWarning`] for the first unknown key when the run is strict.
+pub(crate) fn report_unknown_keys(
+    diagnostics: &mut Diagnostics,
+    config: &Config,
+    config_file: Option<&Path>,
+) -> Result<(), MkslidesError> {
+    // The keys are only ever non-empty for a document that was read, so the file is present
+    // whenever there is a key to report; with no file there is nothing a diagnostic could name.
+    let Some(file) = config_file else {
+        return Ok(());
+    };
+    for key in &config.unknown_keys {
+        diagnostics.warn(Warning::UnknownConfigKey {
+            key: key.clone(),
+            file: file.to_path_buf(),
+        })?;
+    }
+    Ok(())
 }
 
 /// Rejects the first `plugins` entry that is not an allowlisted name (D-7).

@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use tao::event_loop::EventLoopBuilder;
 
 use crate::builder::{build_site, BuildOptions};
 use crate::config::schema::Config;
@@ -54,19 +53,40 @@ pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
 ///
 /// `src/cli.rs` builds this value after applying the checks that belong to the command line — `D-1`
 /// for a missing `PATH`, `D-2` for a missing `-f` target, `D-5` for an unknown config key and `D-14`
-/// for an input inside the site dir — so nothing here re-validates them. The config is loaded once
-/// and reused by the initial build and by every rebuild: a preview re-reads sources when they
-/// change, not configuration (`FR-12`).
+/// for an input inside the site dir — so nothing here re-validates them.
+///
+/// The configuration travels in two spellings, because a rebuild needs a different one from the
+/// initial build: the values in [`ServeOptions::config`] with the file they came from
+/// ([`ServeOptions::config_file`]) are what the initial build reads, while
+/// [`ServeOptions::config_file_argument`] — the `-f` value as the user gave it — is what the window
+/// carries, so every rebuild re-resolves the file the way the command line did. That is what keeps
+/// a deleted `-f` target `D-2` and a deleted default `mkslides.yml` silent (`FR-12`, AAP 0.4.7,
+/// 0.4.9).
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     /// The deck source `PATH`: a directory of decks or a single `.md` file.
     pub input: PathBuf,
 
-    /// The typed config `config::load` returned (AAP 0.4.4).
+    /// The typed config `config::load` returned (AAP 0.4.4), used by the initial build.
     pub config: Config,
 
-    /// The config file that was loaded, when one was; `None` for the built-in defaults.
+    /// The config file `config::load` read, resolved the way the command line resolves it; `None`
+    /// when the run used the built-in defaults.
+    ///
+    /// The initial build uses it, and it is the file that build names among its watch paths, so
+    /// editing it rebuilds the served site (`FR-12`). It is deliberately not what the window
+    /// carries: a rebuild must re-resolve the default rather than demand the file this run
+    /// happened to resolve (see [`ServeOptions::config_file_argument`]).
     pub config_file: Option<PathBuf>,
+
+    /// The `-f/--config-file` value exactly as the user gave it, and `None` when the run fell back
+    /// to the default (AAP 0.4.3).
+    ///
+    /// Every rebuild re-resolves this, and the provenance is the diagnostic: `-f` names a file that
+    /// does not exist is `D-2` (`error: config file not found: <file>`, exit 1), while a default
+    /// `mkslides.yml` that is absent — at startup or after being deleted while `serve` runs — is
+    /// ignored silently and the built-in defaults apply (AAP 0.4.7 `D-2`, AAP 0.4.9).
+    pub config_file_argument: Option<PathBuf>,
 
     /// The directory that relative `index.template`, `slides.template` and `slides.favicon` resolve
     /// against — the config file's directory (AAP 0.4.1).
@@ -81,10 +101,11 @@ pub struct ServeOptions {
 }
 
 impl ServeOptions {
-    /// The build options for one build of this site.
+    /// The build options for the initial build of this site.
     ///
-    /// The site is built once at startup here and once per change from `window.rs`, and both builds
-    /// must agree on the six inputs a build takes. `live` is the only one this command decides:
+    /// A rebuild does not come through here: `window::rebuild_options` loads the configuration again
+    /// before it builds (`FR-12`), which is why this command keeps the values a build takes rather
+    /// than only the file they came from. `live` is the only one this command decides:
     /// `--no-reload` unsets it, so `FR-10`'s client and the overlay it defines are absent together
     /// with the watcher that would have driven them.
     fn build_options(&self, site_dir: &Path) -> BuildOptions {
@@ -103,22 +124,33 @@ impl ServeOptions {
 ///
 /// In order:
 ///
-/// 1. The WebView runtime is checked first (`D-16`). The check precedes both the build — whose
-///    result could never be displayed here — and the `tao` event loop, because constructing that
-///    loop is itself a display-backend initialisation and would abort before any diagnostic could
-///    be printed (see the module header of `window.rs`).
+/// 1. The WebView runtime is probed first (`D-16`): a host with no windowing system is refused
+///    before the build — whose result could never be displayed here — and before the `tao` event
+///    loop, which would abort before any diagnostic could be printed (see the module header of
+///    `window.rs`).
 /// 2. A fresh temporary directory named with [`TEMP_DIR_PREFIX`] becomes the site dir. It is
 ///    removed before the process exits, by the window's teardown path (`FR-2`).
 /// 3. One build runs, with the live client enabled unless `--no-reload` (`FR-10`). A failure is the
 ///    command's error: it propagates as exit `1` and takes the temporary directory with it.
-/// 4. The event loop is built and its proxy handed to the watcher, which is armed over the deck
-///    source `PATH` and the paths the build reported — the decks, the config file, the referenced
-///    assets and the user templates — and never over the site dir, whose every rebuild would
-///    trigger the next (`FR-12`).
+/// 4. The event loop is built through [`window::build_event_loop`], which wraps that construction
+///    because it initialises the display backend too and a `tao` loop reports a failure there by
+///    panicking: the wrapper is `D-16`'s second reach, so a display that is set but unreachable
+///    exits `1` with the guidance line rather than at `101` with a backtrace. Its proxy is then
+///    handed to the watcher, which is armed over the deck source `PATH` and the paths the build
+///    reported — the decks, the config file, the referenced assets and the user templates — and
+///    never over the site dir, whose every rebuild would trigger the next (`FR-12`).
 /// 5. When the watcher cannot start, `D-17` is reported and the preview continues without hot
 ///    reload: a preview without hot reload is still useful, while a preview that refuses to open is
 ///    not, so the warning stays non-fatal even under `--strict` (AAP 0.4.8, PF-5).
-/// 6. Control passes to [`window::run`], which never returns.
+/// 6. Control passes to [`window::run`], which never returns. Every rebuild it runs loads the config
+///    file again from the `-f` argument as the user gave it — `None` re-resolves the default — so a
+///    change to the configuration takes effect in the preview, a change that no longer loads is
+///    reported on the rebuild that reads it, and a deleted default `mkslides.yml` stays silent while
+///    a deleted `-f` target is `D-2` (`FR-12`, AAP 0.4.7, 0.4.9). Each successful rebuild also
+///    retargets the watcher's tracked set with the paths that build reported, so a custom template or
+///    a referenced asset the configuration names only after startup is watched from the rebuild that
+///    uses it rather than never (`FR-12`); a failed rebuild retargets nothing, leaving the last good
+///    site's watch set beside the site itself.
 ///
 /// # Errors
 ///
@@ -127,10 +159,18 @@ impl ServeOptions {
 /// [`MkslidesError::Other`] when the temporary directory cannot be created. Once the loop is
 /// entered there is no error path left: a failed rebuild is `stderr` plus the in-window overlay,
 /// never an exit (`FR-12`).
+///
+/// The typed error is this module's concrete spelling of AAP 0.9.1's key item, written
+/// `fn serve(&ServeOptions) -> Result<()>` in a column that elides the error type on every row:
+/// `Result<(), MkslidesError>` is kept because `src/main.rs` prints the diagnostic's `Display` and
+/// maps its `exit_code()` at the process boundary, and the typed error lifts through `?`, so no
+/// behaviour differs from the sketch.
 pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
     let mut diagnostics = Diagnostics::new(options.strict);
 
-    // `D-16` before anything else, and in particular before the loop is built.
+    // `D-16` before anything else, and in particular before the loop is built. This is the half of
+    // the check that needs no loop — a host with no windowing system at all; a display that is set
+    // but unreachable is `window::build_event_loop`'s to report, when it builds one.
     window::ensure_webview_available()?;
 
     // No `D-` row covers a temporary directory that cannot be created, so it is reported as an
@@ -145,16 +185,20 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
 
     // The loop is built here rather than in `window.rs` because the watcher needs an
     // `EventLoopProxy`, a proxy exists only once the loop does, and the loop cannot start until the
-    // site and the watcher are ready. `build` cannot fail in tao 0.34 — its constructor aborts
-    // instead of returning an error — which is why `D-16` is checked above rather than here.
-    let mut builder = EventLoopBuilder::<CustomEvent>::with_user_event();
-    let event_loop = builder.build();
+    // site and the watcher are ready. Constructing it initialises the display backend, and `tao`'s
+    // constructor reports a failure there by panicking rather than returning an error, so
+    // `window::build_event_loop` wraps the call and turns the abort into `D-16`: a `DISPLAY` that no
+    // server answers exits 1 with the guidance line instead of panicking at exit 101.
+    let event_loop = window::build_event_loop()?;
 
     // This is the only thing that ever sends `CustomEvent::Changed` (AAP 0.9.2). The handle is
     // bound rather than dropped: while it lives the watcher keeps watching, and it must stay alive
-    // until the loop takes over, which is why this local is never dropped early.
-    let _watcher = if options.no_reload {
-        None
+    // until the loop takes over, which is why this local is never dropped early. The route to the
+    // watcher's tracked set travels beside it: it is `Some` exactly when a watcher started, so a
+    // rebuild retargets the watcher that exists and nothing at all under `--no-reload` or after
+    // `D-17` (`FR-12`).
+    let (_watcher, tracked) = if options.no_reload {
+        (None, None)
     } else {
         let proxy = event_loop.create_proxy();
         // The loop may already have ended while the watcher was shutting down; there is then no
@@ -167,7 +211,10 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
         match watcher::spawn(&spec, WATCH_DEBOUNCE, move || {
             let _ = proxy.send_event(CustomEvent::Changed);
         }) {
-            Ok(handle) => Some(handle),
+            Ok(handle) => {
+                let tracked = handle.tracked_set();
+                (Some(handle), Some(tracked))
+            }
             Err(error) => {
                 // The `?` is kept so that a warning which does escalate under `--strict` still
                 // stops the run; `D-17` itself is strict-exempt and returns `Ok`, so the window
@@ -175,7 +222,7 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
                 diagnostics.warn(Warning::WatcherUnavailable {
                     detail: error.to_string(),
                 })?;
-                None
+                (None, None)
             }
         }
     };
@@ -184,16 +231,20 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
     // temporary directory is removed and the watcher stopped by that loop's teardown rather than by
     // a destructor of this frame, which never runs (AAP 0.3.2, 0.9.1). The `TempDir` moves into
     // the window for exactly that reason; do not close it here.
+    //
+    // The window receives the `-f` argument, not the path this run resolved from it: a rebuild
+    // re-resolves the default itself, so a default `mkslides.yml` deleted while serving falls back
+    // to the built-in defaults instead of becoming the `D-2` its absence is explicitly not
+    // (AAP 0.4.7, 0.4.9).
     window::run(WindowConfig {
         event_loop,
         site_dir,
         temp_dir,
         input: options.input.clone(),
-        config: options.config.clone(),
-        config_file: options.config_file.clone(),
-        config_dir: options.config_dir.clone(),
+        config_file: options.config_file_argument.clone(),
         strict: options.strict,
         live: !options.no_reload,
+        tracked,
     })
 }
 
@@ -238,6 +289,9 @@ mod tests {
             input: PathBuf::from("deck.md"),
             config: Config::default(),
             config_file: Some(PathBuf::from("mkslides.yml")),
+            // No `-f`: the file above is the default resolution, which is the pairing that must
+            // keep a deleted default silent in a rebuild (AAP 0.4.7 `D-2`).
+            config_file_argument: None,
             config_dir: Some(PathBuf::from("config")),
             strict: true,
             no_reload: false,

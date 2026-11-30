@@ -211,13 +211,13 @@ pub enum FaviconTarget {
 ///
 /// Returns the targets in order of first appearance, deduplicated by the target as normalised,
 /// so `![a](img/pic.png)` and `![b](<img/pic.png>)` count once. A target keeps its `#fragment` or
-/// `?query` here; dropping those is [`resolve_normalised_reference`]'s job, because a fragment
+/// `?query` here; dropping those is `resolve_normalised_reference`'s job, because a fragment
 /// selects a slide rather than a file and only the resolver knows what it is looking for.
 ///
 /// **Every target returned is normalised** — its surrounding `<>` and any trailing title are
 /// already gone (AAP 0.9.1) — so a caller that resolves one must not normalise it again: a second
 /// pass would split `<img/my pic.png>` at its space. [`collect_deck_assets`] therefore resolves
-/// through [`resolve_normalised_reference`], and [`resolve_asset`] is the entry point for a raw
+/// through `resolve_normalised_reference`, and [`resolve_asset`] is the entry point for a raw
 /// target straight out of a deck.
 ///
 /// Non-asset references of every kind listed in this module's documentation are simply absent from
@@ -254,10 +254,10 @@ pub fn referenced_assets(body: &str) -> Vec<String> {
 ///
 /// The argument is a *raw* target — the span a deck spells — so this entry point normalises it
 /// first: surrounding whitespace, the surrounding `<>` Markdown uses for a target containing
-/// spaces, and a trailing `"…"`/`'…'` title all come off ([`normalise_reference`]), which is the
+/// spaces, and a trailing `"…"`/`'…'` title all come off (`normalise_reference`), which is the
 /// trimming AAP 0.9.1 fixes for the scanner's targets. A caller that already holds a normalised
 /// reference must not come through here, because normalising it twice splits it at its first
-/// space; [`collect_deck_assets`] calls [`resolve_normalised_reference`] instead, and a direct
+/// space; [`collect_deck_assets`] calls `resolve_normalised_reference` instead, and a direct
 /// caller of this function passes what the deck wrote.
 ///
 /// A target whose literal path does not exist but whose percent-decoded form does is resolved
@@ -272,7 +272,7 @@ pub fn resolve_asset(deck: &Path, asset: &str, root: &Path) -> AssetTarget {
 
 /// Resolves a reference that is already normalised, as [`referenced_assets`] hands it over.
 ///
-/// The `<>` and title trimming of [`normalise_reference`] has already happened, so it must not
+/// The `<>` and title trimming of `normalise_reference` has already happened, so it must not
 /// happen again here: `<img/my pic.png>` normalised a second time would lose everything from the
 /// space on and look for `img/my`. That is why [`collect_deck_assets`] resolves through this
 /// function rather than through [`resolve_asset`], and why the destination an asset is copied to is
@@ -320,7 +320,7 @@ pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
     let mut destinations: HashSet<PathBuf> = HashSet::new();
     for reference in referenced_assets(body) {
         // [`referenced_assets`] returns normalised targets, so they are resolved without going
-        // through [`normalise_reference`] a second time (see [`resolve_normalised_reference`]).
+        // through `normalise_reference` a second time (see `resolve_normalised_reference`).
         match resolve_normalised_reference(deck, &reference, root) {
             AssetTarget::File { source, dest_rel } => {
                 if destinations.insert(dest_rel.clone()) {

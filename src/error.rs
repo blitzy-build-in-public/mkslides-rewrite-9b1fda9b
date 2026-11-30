@@ -71,7 +71,7 @@ fn splits_a_line(ch: char) -> bool {
     ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}'
 }
 
-/// Renders a path the way [`escaped`] renders text, so a path the user named cannot split a
+/// Renders a path the way `escaped` renders text, so a path the user named cannot split a
 /// diagnostic either (AAP 0.4.7, 0.4.2).
 ///
 /// The `to_str` fast path keeps the borrow; a path that is not valid UTF-8 falls back to
@@ -96,7 +96,7 @@ fn joined(names: &[&str]) -> String {
 ///
 /// Every variant prints on one line as `error: <Display>`, except
 /// [`MkslidesError::NoWebviewRuntime`], whose second line is the platform guidance `hint: …`.
-/// Paths render through [`escaped_path`] and free text through [`escaped`], so a path that is not
+/// Paths render through `escaped_path` and free text through `escaped`, so a path that is not
 /// valid UTF-8 is printed lossily instead of failing the diagnostic, and no value the user
 /// supplied can add a line of its own.
 #[derive(Debug, Error)]

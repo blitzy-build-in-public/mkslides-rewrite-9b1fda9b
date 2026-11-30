@@ -289,7 +289,7 @@ pub fn index_context(
 
 /// Renders the index page from the configured index template (`FR-9`).
 ///
-/// The context is turned into a `minijinja` value by [`template_value`] and rendered through
+/// The context is turned into a `minijinja` value by `template_value` and rendered through
 /// [`render::render`] with the template `templates` resolved — the
 /// embedded `templates/index.html.j2` unless `index.template` names another file — so a parse,
 /// render or undefined-variable fault is the `D-12` diagnostic `render` already produces, naming the

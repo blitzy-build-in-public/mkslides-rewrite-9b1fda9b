@@ -32,6 +32,15 @@
 //!   several batches. Firing on the last of them is what the callback waits for (`FR-12`): ten
 //!   edits a second apart from each other become one rebuild, ten spread over ten seconds stay ten.
 //!
+//! The tracked set is not frozen at arming. `serve` re-reads its configuration on every rebuild
+//! (`FR-12`), so a build can name a custom template or a local asset that the build which armed the
+//! watcher never read; a filter fixed at arming time would drop every edit to such a file and the
+//! served page would keep stale output. [`WatchHandle::tracked_set`] hands out a cloneable route to
+//! the running filter, and `src/preview/window.rs` retargets it with the paths each successful build
+//! reports, so the watcher watches what the configuration in use actually names. Only the tracked set
+//! moves: the deck source root and the site dir are the rules the filter learned at arming, and they
+//! are kept exactly as they are.
+//!
 //! The callback runs at most once per quiet window (`FR-12`), over the `debounce` the caller
 //! supplies so that `src/preview/mod.rs` owns the fixed 200 ms and this module hard-codes nothing.
 //! Coalescing a rebuild that is still in flight belongs to the window (`src/preview/window.rs`),
@@ -51,6 +60,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -87,15 +97,29 @@ pub struct WatchHandle {
 
     /// The thread that turns batches into one callback per quiet window; `None` only while dropping.
     pump: Option<JoinHandle<()>>,
+
+    /// The route to the live filter, cloned out by [`WatchHandle::tracked_set`] (`FR-12`).
+    tracked: TrackedSet,
 }
 
 impl WatchHandle {
-    /// Wraps the running debouncer and the thread that collapses its batches into one change.
-    fn new(debouncer: DebouncedWatcher, pump: JoinHandle<()>) -> Self {
+    /// Wraps the running debouncer, the thread that collapses its batches into one change, and the
+    /// route to the filter those batches are judged by.
+    fn new(debouncer: DebouncedWatcher, pump: JoinHandle<()>, tracked: TrackedSet) -> Self {
         Self {
             debouncer: Some(debouncer),
             pump: Some(pump),
+            tracked,
         }
+    }
+
+    /// A cloneable route that retargets this watcher's tracked set (`FR-12`).
+    ///
+    /// The caller keeps the handle alive — dropping it stops the watcher — and passes the route to
+    /// whatever runs the rebuilds, so the tracked set follows each successful build while the handle
+    /// itself stays in `serve`'s frame where nothing can drop it early (`src/preview/window.rs`).
+    pub fn tracked_set(&self) -> TrackedSet {
+        self.tracked.clone()
     }
 }
 
@@ -124,6 +148,48 @@ impl fmt::Debug for WatchHandle {
             .field("pumping", &self.pump.is_some())
             .finish()
     }
+}
+
+/// A cloneable route to the live tracked set of one watcher (`FR-12`).
+///
+/// It exists because the filter is consulted on the debouncer's own thread while the tracked set is
+/// updated from the thread that runs the rebuilds, so both have to reach the same one: the route
+/// shares it rather than copying it. Retargeting takes effect on the next batch — there is no queue
+/// to drain — so the set a change is judged against is always the one the last successful build
+/// reported.
+#[derive(Clone, Debug)]
+pub struct TrackedSet {
+    /// The filter [`spawn`] installed in the handler, which judges every batch with it.
+    filter: Arc<RwLock<ChangeFilter>>,
+}
+
+impl TrackedSet {
+    /// Retargets the tracked set to `tracked`, the paths a build just reported (`FR-12`).
+    ///
+    /// `tracked` is `BuildOutcome::watch_paths`: the decks, the config file, the referenced local
+    /// assets and the custom templates that build actually read. Only that set changes — the deck
+    /// source root and the site dir stay as [`spawn`] resolved them, because they are the rules that
+    /// recognise a deck no build has read yet and exclude the tree the preview writes — so the
+    /// retargeted path becomes a change while a non-deck under the source root still does not.
+    pub fn retarget(&self, tracked: &[PathBuf]) {
+        write_filter(&self.filter).retarget(tracked);
+    }
+}
+
+/// Reads the shared filter, recovering the value if a panic ever poisoned the lock.
+///
+/// A poisoned lock is not a reason to stop watching: the only code that runs while it is held is
+/// path comparison, and the filter it guards is still exactly the tracked set the last build
+/// reported.
+fn read_filter(filter: &RwLock<ChangeFilter>) -> RwLockReadGuard<'_, ChangeFilter> {
+    filter.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the shared filter for writing, recovering the value if a panic ever poisoned the lock.
+///
+/// See [`read_filter`]: the same recovery, for the one caller that replaces the tracked set.
+fn write_filter(filter: &RwLock<ChangeFilter>) -> RwLockWriteGuard<'_, ChangeFilter> {
+    filter.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Everything `serve` asks the watcher to watch (`FR-12`).
@@ -160,11 +226,16 @@ pub struct WatchSpec {
 /// registered, so a watch and the events it reports are compared in the same shape.
 ///
 /// `debounce` is the window in which a burst of writes collapses into one callback, and it is used
-/// twice for that: the debouncer ages events by it, and [`pump_changes`] waits out a full window
+/// twice for that: the debouncer ages events by it, and `pump_changes` waits out a full window
 /// with no further change before calling back. `serve` passes [`Duration::from_millis`]`(200)`
 /// (`FR-12`). `on_change` is a plain `Fn` and is called from a thread this module owns, so it must
 /// not block on the event loop: `src/preview/window.rs` hands it a non-blocking
 /// `EventLoopProxy` send.
+///
+/// The returned [`WatchHandle`] keeps the watcher alive and, through
+/// [`WatchHandle::tracked_set`], retargets what counts as a change: `serve` hands that route to the
+/// thread that runs its rebuilds, so the tracked set follows the paths each successful build reports
+/// rather than staying at the set the initial build produced (`FR-12`).
 ///
 /// # Errors
 ///
@@ -178,7 +249,9 @@ pub fn spawn(
     debounce: Duration,
     on_change: impl Fn() + Send + 'static,
 ) -> Result<WatchHandle> {
-    let filter = ChangeFilter::new(spec);
+    // One filter, shared: the handler judges every batch by it on the debouncer's thread, and
+    // `WatchHandle::tracked_set` retargets it from the thread that runs the rebuilds (`FR-12`).
+    let filter = Arc::new(RwLock::new(ChangeFilter::new(spec)));
     let plan = watch_plan(spec);
     let (sender, receiver) = mpsc::channel();
 
@@ -186,15 +259,18 @@ pub fn spawn(
     // is not a change sends nothing, and one that is sends a single unit down the channel. One unit
     // per batch is all the pump needs; how many batches one save burst produces is the debouncer's
     // business, not the callback's.
-    let handler = move |result: DebounceEventResult| {
-        // A watcher-level error (a kernel queue overrun, a watch the OS dropped) says nothing about
-        // the sources; it is not a change, and this module has no diagnostic to print. The next
-        // real event still arrives, so the batch is dropped rather than treated as an edit.
-        if let Ok(events) = result {
-            if batch_reports_change(&events, &filter) {
-                // The send fails only once the pump has gone, which is when the handle is being
-                // dropped; there is nobody left to tell then.
-                let _ = sender.send(());
+    let handler = {
+        let filter = Arc::clone(&filter);
+        move |result: DebounceEventResult| {
+            // A watcher-level error (a kernel queue overrun, a watch the OS dropped) says nothing
+            // about the sources; it is not a change, and this module has no diagnostic to print. The
+            // next real event still arrives, so the batch is dropped rather than treated as an edit.
+            if let Ok(events) = result {
+                if batch_reports_change(&events, &read_filter(&filter)) {
+                    // The send fails only once the pump has gone, which is when the handle is being
+                    // dropped; there is nobody left to tell then.
+                    let _ = sender.send(());
+                }
             }
         }
     };
@@ -215,7 +291,7 @@ pub fn spawn(
         .spawn(move || pump_changes(&receiver, debounce, on_change))
         .context("could not start the rebuild debounce thread")?;
 
-    Ok(WatchHandle::new(debouncer, pump))
+    Ok(WatchHandle::new(debouncer, pump, TrackedSet { filter }))
 }
 
 /// Calls `on_change` once after `quiet` passes with no further change (`FR-12`).
@@ -336,9 +412,12 @@ fn batch_reports_change(events: &[DebouncedEvent], filter: &ChangeFilter) -> boo
 
 /// What makes one filesystem event a change `serve` has to rebuild for (`FR-12`).
 ///
-/// Built once from the [`WatchSpec`], because each rule needs a piece of it: the tracked set for the
+/// Built from the [`WatchSpec`], because each rule needs a piece of it: the tracked set for the
 /// paths the last build read, the source root for the decks it has not read yet, and the site dir
-/// for the one tree the preview writes itself.
+/// for the one tree the preview writes itself. Only the tracked set moves after that — a rebuild
+/// re-reads the configuration, so it can read a custom template or an asset the build that armed
+/// this filter never named — while the other two stay exactly as arming resolved them.
+#[derive(Debug)]
 struct ChangeFilter {
     /// The tracked paths in every spelling an event can arrive in (see [`tracked_paths`]).
     tracked: BTreeSet<PathBuf>,
@@ -358,6 +437,16 @@ impl ChangeFilter {
             source: source_root(&spec.source),
             site_dir: spec.site_dir.as_deref().map(lexical_absolute),
         }
+    }
+
+    /// Replaces the tracked set with the paths a build just reported (`FR-12`).
+    ///
+    /// Deliberately nothing else: the source root and the site dir are resolved from the filesystem
+    /// at arming, and resolving them again here would make a rule depend on a stat that can fail
+    /// while the preview runs. The set is resolved by [`tracked_paths`], so a retargeted path is
+    /// matched in every spelling an event arrives in, exactly as an armed one is.
+    fn retarget(&mut self, tracked: &[PathBuf]) {
+        self.tracked = tracked_paths(tracked);
     }
 
     /// Whether one event path reports a change, cheapest and most decisive rule first.
@@ -817,6 +906,67 @@ mod tests {
             ),
             "a sibling of a tracked file is not tracked"
         );
+    }
+
+    /// A retargeted path becomes a change, and a non-deck under the source root still does not
+    /// (`FR-12`).
+    ///
+    /// This is the case `serve` hits whenever its configuration renames a custom template: the
+    /// rebuild that read the new configuration happens after the watcher was armed, so no filter
+    /// built at arming time knows the template is a source. Its directory is watched — it sits beside
+    /// a deck — and its writes do reach the handler, which is what makes the retarget the whole fix.
+    #[test]
+    fn a_retargeted_path_becomes_a_change_and_a_non_deck_still_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let deck = dir.path().join("a.md");
+        let template = dir.path().join("custom_index.html.j2");
+        let notes = dir.path().join("notes.txt");
+        write_fixture(&deck, "# a\n");
+        write_fixture(&template, "<!DOCTYPE html>\n");
+        write_fixture(&notes, "not a deck\n");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::channel();
+        let counter = Arc::clone(&calls);
+        let handle = spawn(
+            &spec(std::slice::from_ref(&deck), &deck),
+            DEBOUNCE,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = sender.send(());
+            },
+        )
+        .expect("the deck's directory is watchable");
+        let tracked = handle.tracked_set();
+
+        // The state the startup build leaves behind: the template's directory is watched because the
+        // deck is in it, and its write reaches the handler, but no build has reported it as a source.
+        write_fixture(&template, "<!DOCTYPE html>\n<!-- before the retarget -->\n");
+        assert!(
+            receiver.recv_timeout(DEBOUNCE * 10).is_err(),
+            "a write to a path no build has reported must not trigger a rebuild"
+        );
+
+        // The next build named it, so the tracked set follows that build.
+        tracked.retarget(&[deck.clone(), template.clone()]);
+        write_fixture(&template, "<!DOCTYPE html>\n<!-- after the retarget -->\n");
+        wait_for_call(&receiver);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A file discovery would never read is still not a change: the retarget replaced the tracked
+        // set and left the source-root rule exactly as it was armed.
+        std::thread::sleep(DEBOUNCE * 2);
+        receiver.try_iter().for_each(drop);
+        let before = calls.load(Ordering::SeqCst);
+        write_fixture(&notes, "still not a deck\n");
+        std::thread::sleep(DEBOUNCE * 5);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "a non-deck must not trigger a rebuild"
+        );
+
+        drop(handle);
     }
 
     /// A change stream inside one 200 ms window is one rebuild (`FR-12`).

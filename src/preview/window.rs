@@ -13,13 +13,23 @@
 //! The filesystem watcher lives in `src/watcher.rs` and is armed by `src/preview/mod.rs`; it sends
 //! [`CustomEvent::Changed`] through an `EventLoopProxy`, and this loop answers by rebuilding the site
 //! on a worker thread and then scripting the page. A successful rebuild calls
-//! `window.__mkslidesClear()` and then `location.reload()`, and because the URL hash survives a
-//! reload the current slide is preserved. A failed rebuild keeps the last good page in place, prints
-//! the diagnostic on `stderr` and paints it into the in-window overlay, which the next successful
-//! rebuild clears. Neither the watcher thread nor the rebuild worker ever touches the WebView: the
-//! watcher sends a user event, and the worker puts its result on the channel this loop owns and then
-//! wakes the loop with [`CustomEvent::Rebuilt`], because a `tao` loop with nothing queued does not
-//! resume on a deadline.
+//! `window.__mkslidesClear()` and then [`reload_script`]'s payload: `location.reload()` while the
+//! page the window is showing survived the rebuild — the URL hash survives a reload, so the current
+//! slide is preserved — and the index page when the rebuild deleted the deck being viewed (AAP
+//! 0.4.9). A failed rebuild keeps the last good page in place, prints the diagnostic on `stderr` and
+//! paints it into the in-window overlay, which the next successful rebuild clears. Neither the
+//! watcher thread nor the rebuild worker ever touches the WebView: the watcher sends a user event,
+//! and the worker puts its result on the channel this loop owns and then wakes the loop with
+//! [`CustomEvent::Rebuilt`], because a `tao` loop with nothing queued does not resume on a deadline.
+//!
+//! A rebuild is a whole build, configuration included (AAP 0.3.2): the config file is in the watched
+//! set because editing it must rebuild the served site, and `rebuild_options` loads it again for
+//! every run, so an edit to `slides.theme`, `index.title`, `plugins` or `revealjs` takes effect in
+//! the preview, and an edit that stops parsing is reported on the rebuild that reads it rather than
+//! on the next restart (`FR-12`, AAP 0.4.9). That re-read is also why the watched set cannot be fixed
+//! when the watcher is armed: a configuration that names a custom template or a local asset the
+//! startup build never read would have every edit to it filtered out, so each successful rebuild
+//! retargets the watcher's tracked set with the paths that build read (`FR-12`).
 //!
 //! # One rebuild at a time
 //!
@@ -29,38 +39,50 @@
 //!
 //! # Where `serve` must check for a WebView runtime
 //!
-//! `tao`'s `EventLoop` is built by `src/preview/mod.rs`, before this module is entered, and that
-//! construction initialises the display backend: on a machine with no windowing system it aborts
-//! with `Failed to initialize gtk backend!` instead of returning an error. So `serve` must call
-//! [`ensure_webview_available`] *before* it builds the loop, otherwise `D-16` is unreachable on
-//! exactly the machines it exists for. [`run`] calls it again as its first step, which covers the
-//! case where the loop was built successfully and the WebView runtime is missing.
+//! `tao`'s `EventLoop` is built by `src/preview/mod.rs` through [`build_event_loop`], before this
+//! module is entered, and that construction initialises the display backend: on a machine with no
+//! windowing system it aborts with `Failed to initialize gtk backend!` instead of returning an
+//! error. Two things answer for it, so that `D-16` stays reachable on exactly the machines it
+//! exists for: `serve` calls [`ensure_webview_available`] *before* it builds the loop, which
+//! refuses a host with no windowing system at all, and [`build_event_loop`] wraps the construction
+//! itself, which turns an abort — a `DISPLAY` no server answers, or any other display-backend
+//! failure — into the same diagnostic. [`run`] calls [`ensure_webview_available`] again as its
+//! first step, which covers the case where the loop was built successfully and the WebView runtime
+//! is missing.
 //!
-//! # Two departures from the plan's prose, recorded rather than faked
+//! # One departure from the plan's prose, recorded rather than faked
 //!
 //! * AAP 0.9.4 says the window title follows the page's `<title>`. `wry` 0.53.5 exposes no
 //!   page-title-changed hook, so the OS window title is the static `"mkslides"`; the page's own
 //!   `<title>` still drives `document.title`, which is what the preview's tests assert.
-//! * AAP 0.3.3 and 0.6.1 mention `WebViewBuilderExtUnix::build_gtk` for Wayland. That entry point
-//!   takes a `gtk` widget and the `gtk` crate is not in the AAP 0.7 dependency list, so the generic
-//!   `build(&window)` path is used on every platform; a `gtk`-based Wayland path would require
-//!   adding that dependency. `README.md` owns the per-platform runtime note (AAP 0.6.1).
 
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
+// Linux packs the WebView into the window's own GTK box, which is the construction `wry` documents
+// for Wayland as well as X11 (AAP 0.3.3, 0.6.1). Both traits exist on Unix only, so both imports
+// are gated exactly as their use is.
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
 use tao::window::{Window, WindowBuilder};
 use tempfile::TempDir;
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 use wry::{WebView, WebViewBuilder};
 
+use crate::builder::index::encode_path;
 use crate::builder::{build_site, BuildOptions, BuildOutcome};
-use crate::config::schema::Config;
+use crate::config::{load, report_unknown_keys};
 use crate::error::{Diagnostics, MkslidesError, Warning};
 use crate::preview::protocol;
+use crate::watcher::TrackedSet;
 
 /// The OS window title.
 ///
@@ -100,6 +122,31 @@ const NO_WEBVIEW_ENV: &str = "MKSLIDES_NO_WEBVIEW";
 /// Debug-build switch that closes the window after the given number of milliseconds.
 #[cfg(debug_assertions)]
 const CLOSE_AFTER_ENV: &str = "MKSLIDES_CLOSE_AFTER_MS";
+
+/// The two environment variables a Linux display server is named by.
+///
+/// GTK — and therefore `tao`'s loop construction — needs one of them to point at a running server.
+#[cfg(target_os = "linux")]
+const DISPLAY_ENV: &str = "DISPLAY";
+
+/// The Wayland half of [`DISPLAY_ENV`]: a Wayland session may set this and no `DISPLAY` at all.
+#[cfg(target_os = "linux")]
+const WAYLAND_DISPLAY_ENV: &str = "WAYLAND_DISPLAY";
+
+/// `D-16` detail for a Linux host with no windowing system configured (`NFR-8`).
+///
+/// It names the two variables the user has to set or to fix, which is what NFR-8 asks of every
+/// diagnostic; it says nothing about the libraries, because those are what the guidance line
+/// covers.
+#[cfg(target_os = "linux")]
+const NO_DISPLAY_DETAIL: &str = "no display server: neither DISPLAY nor WAYLAND_DISPLAY is set";
+
+/// `D-16` detail for a display backend that aborts while the loop is built (`NFR-8`).
+///
+/// A fixed sentence rather than the caught panic's payload: `tao`'s message carries cargo-registry
+/// paths and a `BoolError` debug dump, none of which names anything the user can change, and NFR-8
+/// requires the opposite.
+const DISPLAY_BACKEND_DETAIL: &str = "the display backend could not be initialised";
 
 /// Platform guidance line for `D-16` on Linux (AAP 0.6.1).
 #[cfg(target_os = "linux")]
@@ -155,7 +202,10 @@ pub enum CustomEvent {
 /// `src/preview/mod.rs` builds the event loop, because the watcher must be armed with a proxy that
 /// only exists once the loop has been built, while the loop itself cannot start until the site and
 /// the watcher are ready. It builds the initial site, creates the temporary directory and passes
-/// both here.
+/// both here, along with the four inputs every rebuild reuses and the route to the armed watcher's
+/// tracked set. The configuration is not among them: `rebuild_options` re-reads the config file on
+/// every rebuild, so what travels here is the `-f` argument that selects it, not the values read from
+/// it (`FR-12`).
 #[derive(Debug)]
 pub struct WindowConfig {
     /// The typed loop, already built so an `EventLoopProxy` could be handed to the watcher.
@@ -168,23 +218,36 @@ pub struct WindowConfig {
     /// no destructor would otherwise run.
     pub temp_dir: TempDir,
 
-    /// The deck source `PATH`, reused by every rebuild (`FR-12`).
+    /// The deck source `PATH`, read by every rebuild (`FR-12`).
     pub input: PathBuf,
 
-    /// The config as loaded at startup. A rebuild re-reads sources, not configuration.
-    pub config: Config,
-
-    /// The config file that was loaded, when one was.
+    /// The `-f/--config-file` value **as the user gave it**, and `None` when the run used the
+    /// default; every rebuild re-resolves it (`FR-12`).
+    ///
+    /// The provenance is the diagnostic, which is why the resolved path is not what travels here: a
+    /// `-f` target that has gone is `D-2` — `-f` names a file that does not exist — while an absent
+    /// default `mkslides.yml` is explicitly not that case and leaves the rebuild on the built-in
+    /// defaults, silently (AAP 0.4.7 `D-2`, AAP 0.4.9).
+    ///
+    /// One consequence for the user: a default `mkslides.yml` *created* while the preview runs is
+    /// picked up by the next rebuild, because `None` is re-resolved then — its creation alone
+    /// triggers no rebuild, since a file that was absent at startup is in no watch set.
     pub config_file: Option<PathBuf>,
-
-    /// The directory relative template and favicon paths resolve against.
-    pub config_dir: Option<PathBuf>,
 
     /// `--strict`, applied to every rebuild as well as to the initial build (`FR-13`).
     pub strict: bool,
 
     /// Whether rebuilds emit the live client (`FR-10`); false under `--no-reload`.
     pub live: bool,
+
+    /// The route to the running watcher's tracked set, `None` when no watcher runs (`FR-12`).
+    ///
+    /// `None` covers the two ways a preview runs without hot reload: `--no-reload`, which arms no
+    /// watcher, and `D-17`, where the watcher could not start and the window still opens. When it is
+    /// `Some`, each successful rebuild retargets the watcher with the paths that build reported, so a
+    /// custom template or a referenced local asset the configuration names only after startup is
+    /// watched from the rebuild that reads it instead of never (`FR-12`).
+    pub tracked: Option<TrackedSet>,
 }
 
 /// Owns the preview window until the user closes it (`FR-2`).
@@ -199,6 +262,10 @@ pub struct WindowConfig {
 /// runtime is unavailable, and — in a debug build only — when the `MKSLIDES_NO_WEBVIEW` test hook
 /// asks for that failure. Once the loop starts there is no error path left: a failed rebuild is a
 /// diagnostic on `stderr` plus an overlay in the page, never an exit (`FR-12`).
+///
+/// The typed error stands to AAP 0.9.1's key item `fn run(cfg: WindowConfig) -> Result<()>` exactly
+/// as [`crate::preview::serve`]'s does to its own — the column elides the error type on every row —
+/// so the reason and the `?`-lifted equivalence stated there apply unchanged.
 pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
     // D-16 first, before anything touches the display: this is the hook that makes the "no WebView
     // runtime" row reachable on a machine that has a runtime, and it keeps a headless run from
@@ -210,11 +277,10 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
         site_dir,
         temp_dir,
         input,
-        config,
         config_file,
-        config_dir,
         strict,
         live,
+        tracked,
     } = cfg;
 
     // The window must outlive the WebView, and both may only be touched from this thread. Neither
@@ -240,14 +306,12 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
         site_dir,
         temp_dir: Some(temp_dir),
         input,
-        config,
         config_file,
-        config_dir,
         strict,
         live,
+        tracked,
         building: false,
         pending: false,
-        finished: false,
     };
 
     // `EventLoop::run` returns `!`, which is what satisfies this function's `Result`: the process
@@ -278,18 +342,26 @@ pub fn run(cfg: WindowConfig) -> Result<(), MkslidesError> {
 
 /// Reports whether a WebView can be opened here (`D-16`), without opening one.
 ///
-/// `src/preview/mod.rs` should call this before it builds the `tao` event loop, because that
-/// construction is itself a display-backend initialisation: on a machine with no windowing system
-/// it fails before [`run`] is reached. Calling it there keeps the `D-16` diagnostic reachable
-/// wherever the failure happens.
+/// `src/preview/mod.rs` calls this before it builds the `tao` event loop, because that construction
+/// is itself a display-backend initialisation: on a machine with no windowing system it fails
+/// before [`run`] is reached. Calling it there keeps the `D-16` diagnostic reachable wherever the
+/// failure happens.
 ///
-/// In a release build this is a no-op that always reports success: the switch it answers to is
-/// compiled in only when `debug_assertions` is on, so no shipped binary carries a way to skip the
-/// window (AAP 0.9.1).
+/// Two probes make up the answer, and neither weakens the other:
+///
+/// * In a debug build only, `MKSLIDES_NO_WEBVIEW` reports the diagnostic on a machine that *does*
+///   have a runtime. That switch is compiled in only when `debug_assertions` is on, so no shipped
+///   binary carries a way to skip the window (AAP 0.9.1).
+/// * In every build, on Linux, a host with no display server is refused: when neither `DISPLAY` nor
+///   `WAYLAND_DISPLAY` names one, `tao` would abort with `Failed to initialize gtk backend!` inside
+///   the loop construction, which ends the process with a panic at exit `101` and a backtrace
+///   naming cargo-registry paths instead of this diagnostic at exit `1` (NFR-8, AAP 0.4.7). A
+///   display that is set but unreachable passes this probe and is caught by [`build_event_loop`].
 ///
 /// # Errors
 ///
-/// Returns [`MkslidesError::NoWebviewRuntime`] in a debug build when `MKSLIDES_NO_WEBVIEW` is set.
+/// Returns [`MkslidesError::NoWebviewRuntime`] in a debug build when `MKSLIDES_NO_WEBVIEW` is set,
+/// and in every build on Linux when no display server is configured.
 pub fn ensure_webview_available() -> Result<(), MkslidesError> {
     #[cfg(debug_assertions)]
     if std::env::var_os(NO_WEBVIEW_ENV).is_some() {
@@ -297,7 +369,71 @@ pub fn ensure_webview_available() -> Result<(), MkslidesError> {
             "{NO_WEBVIEW_ENV} is set, so the preview window was not opened"
         )));
     }
+
+    #[cfg(target_os = "linux")]
+    if display_is_missing(
+        std::env::var_os(DISPLAY_ENV).as_deref(),
+        std::env::var_os(WAYLAND_DISPLAY_ENV).as_deref(),
+    ) {
+        return Err(no_webview_runtime(NO_DISPLAY_DETAIL));
+    }
+
     Ok(())
+}
+
+/// Whether neither `DISPLAY` nor `WAYLAND_DISPLAY` names a display server (`D-16`).
+///
+/// A pure function of the two values so the decision is testable on a host that has a display,
+/// without any test mutating the process environment. A variable that is set but empty counts as
+/// unset, which is what GTK itself concludes: it fails to open a display named by an empty string.
+#[cfg(target_os = "linux")]
+fn display_is_missing(
+    display: Option<&std::ffi::OsStr>,
+    wayland: Option<&std::ffi::OsStr>,
+) -> bool {
+    let absent = |value: Option<&std::ffi::OsStr>| value.is_none_or(std::ffi::OsStr::is_empty);
+
+    absent(display) && absent(wayland)
+}
+
+/// Builds the `tao` event loop, reporting a display-backend abort as `D-16` (`FR-2`).
+///
+/// `src/preview/mod.rs` needs the loop before it can create the `EventLoopProxy` the watcher sends
+/// through, and building it initialises the display backend. `tao` 0.34 cannot report that failure:
+/// its constructor ends in `.expect("Failed to initialize gtk backend!")`, so a `DISPLAY` that no
+/// server answers — or any other reason GTK cannot start — would panic the process at exit `101`
+/// with a backtrace naming cargo-registry paths, which `NFR-8` forbids and which `D-16` exists to
+/// replace. This is `D-16`'s second reach: the abort is caught and reported as
+/// [`MkslidesError::NoWebviewRuntime`] at exit `1`, with the platform guidance line appended.
+///
+/// The panic hook is silenced for exactly the duration of that one call and restored on both
+/// outcomes, so the failure reaches the terminal as one diagnostic instead of as a panic, and no
+/// later panic is muted. Nothing else runs on another thread at this point — `serve` builds the
+/// loop before it starts the watcher or any rebuild worker — so silencing the hook here cannot hide
+/// a panic raised anywhere but here.
+///
+/// # Errors
+///
+/// Returns [`MkslidesError::NoWebviewRuntime`] when the display backend cannot be initialised.
+pub fn build_event_loop() -> Result<EventLoop<CustomEvent>, MkslidesError> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        EventLoopBuilder::<CustomEvent>::with_user_event().build()
+    }));
+    std::panic::set_hook(hook);
+
+    event_loop_or_d16(built)
+}
+
+/// Turns the outcome of the wrapped loop construction into `D-16` (`FR-2`).
+///
+/// The `Err` half is the one a display-less host takes: whatever `tao` panicked with is replaced by
+/// [`DISPLAY_BACKEND_DETAIL`] and the platform guidance line, so the user reads a component to fix
+/// rather than a backtrace (`NFR-8`). Generic over the constructed value so the conversion can be
+/// asserted without a display, by handing it the `Err` half of a caught panic.
+fn event_loop_or_d16<T>(built: std::thread::Result<T>) -> Result<T, MkslidesError> {
+    built.map_err(|_| no_webview_runtime(DISPLAY_BACKEND_DETAIL))
 }
 
 /// Builds the one diagnostic this module raises (`D-16`).
@@ -331,16 +467,30 @@ fn build_window(event_loop: &EventLoop<CustomEvent>) -> Result<Window, MkslidesE
 /// else. The entry URL is passed as a string because `wry` 0.53.5 re-exports no URL type, and
 /// because the handler reads only the request path, Windows' rewrite of that URL to
 /// `http://mkslides.localhost/…` needs no second code path (AAP 0.9.3, `NFR-4`).
+///
+/// On Linux the WebView is created inside the window's own GTK box instead of through the generic
+/// `build(&window)`, which `wry` documents as X11-only; going through the box is what makes Wayland
+/// and X11 both work (AAP 0.3.3, 0.6.1). `tao` adds that box to every window it builds, so the
+/// fallback to the window itself is reached only if that default were ever turned off.
 fn build_webview(window: &Window, site_dir: &Path) -> Result<WebView, MkslidesError> {
     let root = site_dir.to_path_buf();
 
-    WebViewBuilder::new()
+    let builder = WebViewBuilder::new()
         .with_custom_protocol(PROTOCOL_SCHEME.to_owned(), move |_webview_id, request| {
             protocol::handle(root.as_path(), request)
         })
-        .with_url(ENTRY_URL)
-        .build(window)
-        .map_err(|error| no_webview_runtime(error.to_string()))
+        .with_url(ENTRY_URL);
+
+    // One builder, two platform tails: only the container the WebView is packed into differs.
+    #[cfg(target_os = "linux")]
+    let built = match window.default_vbox() {
+        Some(container) => builder.build_gtk(container),
+        None => builder.build_gtk(window.gtk_window()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let built = builder.build(window);
+
+    built.map_err(|error| no_webview_runtime(error.to_string()))
 }
 
 /// Builds the `evaluate_script` payload that paints `message` into the in-window overlay.
@@ -354,6 +504,165 @@ fn overlay_script(message: &str) -> Option<String> {
     Some(format!("window.__mkslidesError({literal})"))
 }
 
+/// Builds the `evaluate_script` payload a successful rebuild sends (`FR-12`, AAP 0.4.9, 0.9.3).
+///
+/// A rebuild can delete the page the window is showing. Reloading that URL afterwards asks the
+/// custom protocol for a file the rebuilt site no longer has, and the window would then display the
+/// protocol's `404 Not Found` body instead of the index page AAP 0.4.9 requires when the current
+/// deck is gone. So the payload asks the page which pages the rebuild produced and acts on the
+/// answer:
+///
+/// * the page the window is on is one of them — `location.reload()`, exactly, because the URL hash
+///   survives a reload and with it the current slide (`FR-12`, AAP 0.9.3);
+/// * anything else — `location.href = "/"`, the site's `index.html` (AAP 0.9.3), so a deleted deck
+///   lands the reader on the listing rather than on a 404 body.
+///
+/// The list is the site tree's `*.html` files as they are *now*: `html_page_urls` walks `site_dir`
+/// on every call, so it describes the site the rebuild just wrote rather than the one the window
+/// opened on. Each file becomes the site-root-absolute URL path the browser reports in
+/// `location.pathname` — `/a.html`, `/sub/c.html` — with every segment percent-encoded by
+/// [`encode_path`], the encoder the index hrefs use, so a deck named `deck one.md` matches the
+/// browser's `/deck%20one.html`. `index.html` is in the list because every build writes it, and a
+/// path ending in `/` is normalised to it inside the payload, so the index page itself still reloads
+/// in place instead of navigating.
+///
+/// The list reaches the page as a `serde_json` array literal, so no part of a file name is ever
+/// interpolated as JavaScript (AAP 0.9.3's argument-encoding rule).
+///
+/// A walk that cannot read the tree falls back to `RELOAD_SCRIPT`, the plain reload this module
+/// sent before the page list existed: a walk that failed knows nothing about which pages the rebuild
+/// produced, and a payload that navigated every page to the index on that evidence would break the
+/// case that works.
+pub fn reload_script(site_dir: &Path) -> String {
+    let Ok(pages) = html_page_urls(site_dir) else {
+        return RELOAD_SCRIPT.to_owned();
+    };
+    let Ok(list) = serde_json::to_string(&pages) else {
+        return RELOAD_SCRIPT.to_owned();
+    };
+
+    // The reload and the navigation, as one statement sequence: the page being shown is the current
+    // path, with a path ending in `/` standing for the `index.html` the protocol maps it to.
+    format!(
+        "(() => {{ \
+         var p = location.pathname; \
+         if (p.charAt(p.length - 1) === \"/\") {{ p += \"index.html\"; }} \
+         if ({list}.indexOf(p) >= 0) {{ {RELOAD_SCRIPT}; }} else {{ location.href = \"/\"; }} \
+         }})()"
+    )
+}
+
+/// The site-root-absolute URL path of every page in `site_dir`, sorted, or the walk's failure.
+///
+/// One recursive `std::fs` walk that never follows a symlink — a directory entry is judged by its own
+/// file type, so a linked directory is neither entered nor mistaken for a page — and a name that is
+/// not valid UTF-8 is skipped, because no URL spelling of it could match `location.pathname`.
+fn html_page_urls(site_dir: &Path) -> io::Result<Vec<String>> {
+    let mut urls = Vec::new();
+    collect_page_urls(site_dir, &mut Vec::new(), &mut urls)?;
+    urls.sort();
+    Ok(urls)
+}
+
+/// Collects `html_page_urls`'s entries, carrying the directory `prefix` down the recursion.
+fn collect_page_urls(
+    dir: &Path,
+    prefix: &mut Vec<String>,
+    urls: &mut Vec<String>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+
+        if file_type.is_dir() {
+            prefix.push(name.to_owned());
+            let collected = collect_page_urls(&entry.path(), prefix, urls);
+            // The prefix is this directory's own bookkeeping, so it is unwound before the failure of
+            // the walk inside it travels on.
+            prefix.pop();
+            collected?;
+        } else if file_type.is_file() && is_html(name) {
+            let mut relative = prefix.join("/");
+            if !relative.is_empty() {
+                relative.push('/');
+            }
+            relative.push_str(name);
+            urls.push(format!("/{}", encode_path(&relative)));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether `name` carries an `html` extension, compared case-insensitively.
+///
+/// Case-insensitive for the reason deck discovery is: a page written as `DECK.HTML` is a page the
+/// window can be showing, and leaving it out of the list would navigate a surviving page to the
+/// index.
+fn is_html(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
+}
+
+/// The build options one rebuild runs with, the configuration re-read from disk (`FR-12`).
+///
+/// A rebuild is a build of the same command, and a build reads its sources **and its config** from
+/// disk (AAP 0.3.2), so the config file is loaded again rather than the startup values being reused:
+/// an edit to `slides.theme`, `index.title`, `plugins` or `revealjs` then takes effect in the
+/// preview, and an edit that no longer loads fails the rebuild the way a broken deck does — the last
+/// good site stays on screen and the diagnostic is reported (AAP 0.4.9).
+///
+/// `config_file` is the `-f` argument **as the user gave it**, and `None` when the run used the
+/// default: the load re-resolves it, which is what keeps the two cases apart. A `-f` target that has
+/// gone is `D-2` — `-f` names a file that does not exist — while an absent default `mkslides.yml` is
+/// explicitly not that case: the load resolves the default itself and the built-in defaults apply,
+/// silently (AAP 0.4.7 `D-2`, AAP 0.4.9). Passing the path the startup load *resolved* instead would
+/// turn every rebuild of a default-configured site into `D-2` the moment the user deletes
+/// `mkslides.yml`.
+///
+/// Everything the load produces belongs to the build: the typed [`crate::config::Config`], the
+/// directory its relative template and favicon paths resolve against, and the keys the document sets
+/// that the contract does not define, which are reported here through [`report_unknown_keys`] so
+/// `D-5` is raised afresh on every rebuild that carries one (`FR-3`). Both of those name the file
+/// that was actually read rather than the argument that selected it, so `D-5` names a document the
+/// user has and the next build's watch set lists that same document (`FR-12`, AAP 0.4.7 `D-5`).
+///
+/// # Errors
+///
+/// Returns the reload's diagnostic: `D-2` when an `-f` target has gone, `D-3` when the file it
+/// resolved no longer parses or holds a key of the wrong type, `D-7` for a plugin outside the
+/// allowlist, and [`MkslidesError::EscalatedWarning`] when `--strict` turns one of its unknown keys
+/// into an error (`D-5`, AAP 0.4.8).
+fn rebuild_options(
+    config_file: Option<&Path>,
+    input: &Path,
+    site_dir: &Path,
+    live: bool,
+    diagnostics: &mut Diagnostics,
+) -> Result<BuildOptions, MkslidesError> {
+    let (config, config_dir) = load(config_file)?;
+
+    // The file the load read, not the argument that selected it: with the default provenance there
+    // is no argument at all, and neither `D-5` nor a watch set can name a file it did not read.
+    let source_file = config.source_file().map(Path::to_path_buf);
+    report_unknown_keys(diagnostics, &config, source_file.as_deref())?;
+
+    Ok(BuildOptions {
+        input: input.to_path_buf(),
+        site_dir: site_dir.to_path_buf(),
+        config,
+        config_file: source_file,
+        config_dir,
+        live,
+    })
+}
+
 /// The outcome of one rebuild: `build_site`'s `Result` with the error flattened to its user-facing
 /// text, so it can travel from the worker thread to the loop without moving the typed error.
 type RebuildResult = Result<BuildOutcome, String>;
@@ -362,7 +671,16 @@ type RebuildResult = Result<BuildOutcome, String>;
 ///
 /// One instance lives for the whole loop, owned by the closure [`run`] hands to `tao`. The WebView
 /// and the temporary site directory sit in `Option`s so the teardown path can take them and drop
-/// them in the order the platform requires.
+/// them in the order the platform requires. Those two `Option`s are also the whole of the loop's
+/// teardown state: the `TempDir` is `Some` from construction until the teardown takes it, so its
+/// absence is what makes a second close event a no-op, and `building`/`pending` are the only flags
+/// kept beside it (AAP 0.9.2).
+///
+/// What a rebuild reads is fixed for the life of the loop — the input, the `-f` argument that
+/// selects the config file, `--strict` and `live` — while everything else it needs, the
+/// configuration itself included, is read from disk again by `rebuild_options` on every run
+/// (`FR-12`). The watcher's tracked set moves the other way: every successful rebuild reports the
+/// paths it read back to it, so the watcher follows what the configuration in use names (`FR-12`).
 struct Shell {
     /// The only handle that may script the page, and the first thing the teardown path drops.
     webview: Option<WebView>,
@@ -382,22 +700,27 @@ struct Shell {
     temp_dir: Option<TempDir>,
     /// The deck source `PATH` every rebuild reads.
     input: PathBuf,
-    /// The config as loaded at startup, cloned into each rebuild's options.
-    config: Config,
-    /// The config file that was loaded, when one was.
+    /// The `-f/--config-file` value every rebuild re-resolves, `None` when this run used the
+    /// default; the provenance is what makes a vanished `-f` target `D-2` and a vanished default
+    /// `mkslides.yml` silent (AAP 0.4.7 `D-2`, AAP 0.4.9).
     config_file: Option<PathBuf>,
-    /// The directory relative template and favicon paths resolve against.
-    config_dir: Option<PathBuf>,
     /// `--strict`, applied to every rebuild.
     strict: bool,
     /// Whether rebuilds emit the live client (`FR-10`).
     live: bool,
+    /// The route to the armed watcher's tracked set, `None` when no watcher runs (`FR-12`).
+    ///
+    /// Each successful rebuild retargets the watcher with the paths that build reported, because a
+    /// rebuild re-reads the configuration: the custom template or the local asset the new
+    /// configuration names may be one the build that armed the watcher never read, and without the
+    /// retarget an edit to it would be filtered out and the served page would keep stale output.
+    /// `None` is the two no-hot-reload cases — `--no-reload` and `D-17` — where there is nothing to
+    /// retarget.
+    tracked: Option<TrackedSet>,
     /// A rebuild is in flight.
     building: bool,
     /// A change arrived while a rebuild was in flight, so exactly one more run is owed.
     pending: bool,
-    /// The teardown has run, which is what makes it idempotent.
-    finished: bool,
 }
 
 impl Shell {
@@ -426,25 +749,28 @@ impl Shell {
         }
     }
 
-    /// Starts one rebuild on a worker thread.
+    /// Starts one rebuild on a worker thread (`FR-12`).
     ///
-    /// The thread owns its copy of the build options and its own [`Diagnostics`] and reports on the
-    /// channel, so the loop thread never blocks. Reporting takes two steps, in this order: the result
-    /// goes on the channel, and the thread then wakes the loop with [`CustomEvent::Rebuilt`], because
-    /// a loop with nothing else to do would otherwise not look at the channel again (`FR-12`). The
-    /// site directory is not touched here or anywhere before the build succeeds: `build_site` renders
-    /// every page in memory and commits afterwards (AAP 0.9.1, `PF-2`), which is what keeps the last
-    /// good site on screen when the edit that triggered this rebuild does not render. Do not
-    /// "optimise" that by emptying the site first.
+    /// The thread owns the four inputs every rebuild reuses, its own [`Diagnostics`] and the
+    /// configuration load that opens it, and reports on the channel, so the loop thread never
+    /// blocks — not even to read and parse the config file. `rebuild_options` re-reads that file
+    /// first, so a config edit takes effect here, and a load that fails is this rebuild's failure:
+    /// it travels back on the same channel as a build failure, which leaves the last good site on
+    /// screen, prints one `error: ` line and paints the overlay (AAP 0.4.9).
+    ///
+    /// Reporting takes two steps, in this order: the result goes on the channel, and the thread then
+    /// wakes the loop with [`CustomEvent::Rebuilt`], because a loop with nothing else to do would
+    /// otherwise not look at the channel again (`FR-12`).
+    ///
+    /// The site directory is not touched here or anywhere before the build succeeds: `build_site`
+    /// renders every page in memory and commits afterwards (AAP 0.9.1, `PF-2`), which is what keeps
+    /// the last good site on screen when the edit that triggered this rebuild does not render. Do
+    /// not "optimise" that by emptying the site first.
     fn start_rebuild(&mut self) {
-        let options = BuildOptions {
-            input: self.input.clone(),
-            site_dir: self.site_dir.clone(),
-            config: self.config.clone(),
-            config_file: self.config_file.clone(),
-            config_dir: self.config_dir.clone(),
-            live: self.live,
-        };
+        let input = self.input.clone();
+        let site_dir = self.site_dir.clone();
+        let config_file = self.config_file.clone();
+        let live = self.live;
         let strict = self.strict;
         let sender = self.results_tx.clone();
         // A clone, because the worker outlives this call: the handle that wakes the loop has to live
@@ -456,8 +782,15 @@ impl Shell {
             .name("mkslides-rebuild".to_owned())
             .spawn(move || {
                 let mut diagnostics = Diagnostics::new(strict);
-                let result =
-                    build_site(&options, &mut diagnostics).map_err(|error| error.to_string());
+                let result = rebuild_options(
+                    config_file.as_deref(),
+                    &input,
+                    &site_dir,
+                    live,
+                    &mut diagnostics,
+                )
+                .and_then(|options| build_site(&options, &mut diagnostics))
+                .map_err(|error| error.to_string());
                 // The receiver is gone only once the loop has ended, in which case the process is
                 // already exiting and there is nothing left to report the result to.
                 let _ = sender.send(result);
@@ -477,20 +810,32 @@ impl Shell {
 
     /// Applies a finished rebuild to the page: the only place anything scripts the WebView.
     ///
-    /// Success clears the overlay and reloads, and the reload keeps the URL hash and therefore the
-    /// current slide (`FR-12`, `FR-10`). Failure prints the diagnostic on `stderr` — the same text
-    /// the terminal shows for a `build` — and paints it into the overlay over the intact page.
+    /// Success clears the overlay and sends [`reload_script`]'s payload: the page the window is on is
+    /// reloaded while the rebuild kept it — the URL hash keeps the current slide (`FR-12`, `FR-10`) —
+    /// and the index page is loaded when the rebuild deleted that deck (AAP 0.4.9). Before the page is
+    /// scripted, the paths that build read become the watcher's tracked set, so the custom template or
+    /// the referenced asset the configuration names only now is watched from here on (`FR-12`).
+    /// Failure prints the diagnostic on `stderr` — the same text the terminal shows for a `build` —
+    /// and paints it into the overlay over the intact page, and it retargets nothing: the last good
+    /// site, and the watch set that produced it, both stay.
     fn apply(&mut self, result: RebuildResult) {
         let Some(webview) = self.webview.as_ref() else {
             return;
         };
 
         match result {
-            Ok(_) => {
+            Ok(outcome) => {
+                // Only a build that succeeded describes the site being served, so only it retargets
+                // the watcher (`FR-12`).
+                if let Some(tracked) = &self.tracked {
+                    tracked.retarget(&outcome.watch_paths);
+                }
                 // Silence on success: a rebuild happens on every save, and the reload is the
-                // feedback. Warnings the rebuild emitted have already printed themselves.
+                // feedback. Warnings the rebuild emitted have already printed themselves. The
+                // payload is built here, from the tree the rebuild just wrote, and only when there is
+                // a WebView to send it to.
                 let _ = webview.evaluate_script(CLEAR_SCRIPT);
-                let _ = webview.evaluate_script(RELOAD_SCRIPT);
+                let _ = webview.evaluate_script(&reload_script(&self.site_dir));
             }
             Err(message) => {
                 eprintln!("error: {message}");
@@ -505,28 +850,28 @@ impl Shell {
     ///
     /// Called from both close paths — the window's own `CloseRequested` and the debug-build
     /// auto-close event — and idempotent, because a second close event can arrive before the loop
-    /// ends. The WebView is dropped first, since the platform libraries require the web view to go
-    /// before the window it renders into. Neither would be dropped otherwise: `run` ends the process
-    /// rather than returning, so no destructor of the enclosing frame ever runs (AAP 0.3.2, 0.9.1).
+    /// ends: both resources sit in `Option`s this path takes, so the drop and the removal each
+    /// happen at most once however many close events arrive, and no flag is kept to gate them
+    /// (AAP 0.9.2). The WebView is dropped first, since the platform libraries require the web view
+    /// to go before the window it renders into. Neither would be dropped otherwise: `run` ends the
+    /// process rather than returning, so no destructor of the enclosing frame ever runs (AAP 0.3.2,
+    /// 0.9.1).
     fn teardown(&mut self, control_flow: &mut ControlFlow) {
-        if !self.finished {
-            self.finished = true;
-            drop(self.webview.take());
+        drop(self.webview.take());
 
-            // A rebuild may still be writing into the directory as this runs; the process exits
-            // immediately afterwards, so a removal that loses that race is reported and not retried.
-            if let Some(temp_dir) = self.temp_dir.take() {
-                let dir = temp_dir.path().to_path_buf();
-                if let Err(error) = temp_dir.close() {
-                    // The process is exiting, so this cannot change an exit code and must not
-                    // escalate under `--strict`: it is reported through a lenient `Diagnostics` so
-                    // the reader still learns which directory was left behind.
-                    let mut diagnostics = Diagnostics::new(false);
-                    let _ = diagnostics.warn(Warning::TempDirCleanup {
-                        dir,
-                        detail: error.to_string(),
-                    });
-                }
+        // A rebuild may still be writing into the directory as this runs; the process exits
+        // immediately afterwards, so a removal that loses that race is reported and not retried.
+        if let Some(temp_dir) = self.temp_dir.take() {
+            let dir = temp_dir.path().to_path_buf();
+            if let Err(error) = temp_dir.close() {
+                // The process is exiting, so this cannot change an exit code and must not
+                // escalate under `--strict`: it is reported through a lenient `Diagnostics` so
+                // the reader still learns which directory was left behind.
+                let mut diagnostics = Diagnostics::new(false);
+                let _ = diagnostics.warn(Warning::TempDirCleanup {
+                    dir,
+                    detail: error.to_string(),
+                });
             }
         }
 
@@ -535,15 +880,24 @@ impl Shell {
 
     /// Sets the loop's flow control for the next iteration (`NFR-2`).
     ///
-    /// While a rebuild is in flight the loop asks to wake every [`SETTLE_INTERVAL`] to look at the
-    /// result channel again, but that deadline is a backstop and not what delivers a rebuild: the
-    /// pinned `tao` Linux backend blocks when nothing is queued and never resumes on the deadline, so
-    /// a finished build is announced with [`CustomEvent::Rebuilt`] rather than waited for. A user
-    /// event is the only wake another thread can give this loop, and reusing [`CustomEvent::Changed`]
-    /// to mean "a build finished" would make each build start the next one. With nothing in flight
-    /// the loop blocks outright, which is what keeps an idle `serve` well inside its 1% CPU budget.
+    /// The teardown's record of having run is the `TempDir`: it is `Some` for the whole life of the
+    /// loop and only the teardown path takes it, so its absence is the closed state, which is why
+    /// no flag is kept for it (AAP 0.9.2). A close event therefore leaves `ControlFlow::Exit` in
+    /// place here, however many times it arrives.
+    ///
+    /// With nothing in flight the loop waits with `ControlFlow::Wait`, not a timer: that is the
+    /// state the AAP 0.2 performance rule describes when it says the loop waits instead of polling,
+    /// and the one an idle `serve`'s 1% CPU budget is measured in (`NFR-2`). While a rebuild is in
+    /// flight the loop also asks to wake every [`SETTLE_INTERVAL`] to look at the result channel
+    /// again, but that deadline is a backstop and not what delivers a rebuild: the pinned `tao`
+    /// Linux backend blocks when nothing is queued and does not resume on the deadline, so a
+    /// finished build is announced with [`CustomEvent::Rebuilt`] rather than waited for. A user
+    /// event is the only wake another thread can give this loop, and reusing
+    /// [`CustomEvent::Changed`] to mean "a build finished" would make each build start the next one.
     fn settle(&self, control_flow: &mut ControlFlow) {
-        *control_flow = if self.finished {
+        let closed = self.temp_dir.is_none();
+
+        *control_flow = if closed {
             ControlFlow::Exit
         } else if self.building {
             ControlFlow::WaitUntil(Instant::now() + SETTLE_INTERVAL)
@@ -582,9 +936,10 @@ fn spawn_auto_close(event_loop: &EventLoop<CustomEvent>) {
 
 #[cfg(test)]
 mod tests {
-    // These cover the pure parts: the script payload the overlay is built from and the constants
-    // that pin the live-client contract. Everything else here needs a window, a display and a
-    // process that ends itself, which is `tests/webview_smoke.rs`'s job.
+    // These cover the pure parts: the two script payloads this module builds — the overlay's, and the
+    // reload's page list — the display probe, the configuration reload every rebuild starts with, and
+    // the constants that pin the live-client contract. Everything else here needs a window, a display
+    // and a process that ends itself, which is `tests/webview_smoke.rs`'s job.
 
     use super::*;
 
@@ -624,6 +979,82 @@ mod tests {
         }
     }
 
+    /// The page list a payload carries: the `serde_json` array literal it embeds, parsed back.
+    fn listed_pages(script: &str) -> Vec<String> {
+        let start = script
+            .find('[')
+            .expect("the payload carries a JSON array literal");
+        let rest = &script[start..];
+        let end = rest.find(']').expect("the JSON array literal is closed");
+        serde_json::from_str(&rest[..=end]).expect("the array is a JSON literal of the page URLs")
+    }
+
+    #[test]
+    fn reload_script_lists_the_pages_the_rebuilt_site_serves() {
+        let site = tempfile::TempDir::new().expect("a temporary site dir");
+        for page in [
+            "index.html",
+            "a.html",
+            "sub/c.html",
+            "deck one.html",
+            "SLIDES.HTML",
+        ] {
+            let path = site.path().join(page);
+            let parent = path.parent().expect("a page path has a parent directory");
+            fs::create_dir_all(parent).expect("the page's directory is creatable");
+            fs::write(&path, "<!DOCTYPE html>").expect("the page is writable");
+        }
+        // Neither file is a page the window could be showing, so neither may enter the list.
+        fs::write(site.path().join("notes.txt"), "not a page").expect("the file is writable");
+        fs::write(site.path().join("sub/image.png"), "not a page").expect("the file is writable");
+
+        let script = reload_script(site.path());
+
+        assert_eq!(
+            listed_pages(&script),
+            vec![
+                "/SLIDES.HTML".to_owned(),
+                "/a.html".to_owned(),
+                "/deck%20one.html".to_owned(),
+                "/index.html".to_owned(),
+                "/sub/c.html".to_owned(),
+            ],
+            "every html page, encoded one segment at a time, in sorted order and nothing else"
+        );
+        assert_eq!(
+            script.matches("location.reload()").count(),
+            1,
+            "a page the rebuild kept is reloaded exactly once: {script}"
+        );
+        assert_eq!(
+            script.matches("location.href = \"/\"").count(),
+            1,
+            "a page the rebuild deleted is replaced by the index exactly once: {script}"
+        );
+        assert_eq!(
+            script.matches("p += \"index.html\"").count(),
+            1,
+            "a path ending in / must stand for its index page: {script}"
+        );
+    }
+
+    #[test]
+    fn reload_script_falls_back_to_a_plain_reload_when_the_site_cannot_be_walked() {
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let missing = workspace.path().join("never-built");
+        let file = workspace.path().join("not-a-directory");
+        fs::write(&file, "not a site tree").expect("the file is writable");
+
+        for site in [missing, file] {
+            assert_eq!(
+                reload_script(&site),
+                RELOAD_SCRIPT,
+                "{} cannot be walked, so the payload must stay the plain reload",
+                site.display()
+            );
+        }
+    }
+
     #[test]
     fn scripts_match_the_live_client_contract() {
         assert_eq!(CLEAR_SCRIPT, "window.__mkslidesClear()");
@@ -653,5 +1084,257 @@ mod tests {
             format!("no WebView runtime: cannot open display\nhint: {PLATFORM_GUIDANCE}")
         );
         assert_eq!(error.exit_code(), 1);
+    }
+
+    /// The probe `ensure_webview_available` runs on Linux: a display server counts only when one of
+    /// the two variables names it, and an empty value names nothing (AAP 0.4.7 `D-16`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn display_is_missing_only_when_neither_variable_names_a_server() {
+        use std::ffi::OsStr;
+
+        let x11 = Some(OsStr::new(":0"));
+        let wayland = Some(OsStr::new("wayland-0"));
+        let empty = Some(OsStr::new(""));
+
+        for (display, wayland_display, missing) in [
+            (None, None, true),
+            (x11, None, false),
+            (None, wayland, false),
+            (empty, empty, true),
+            (empty, None, true),
+            (None, empty, true),
+            (x11, empty, false),
+        ] {
+            assert_eq!(
+                display_is_missing(display, wayland_display),
+                missing,
+                "DISPLAY={display:?} WAYLAND_DISPLAY={wayland_display:?}"
+            );
+        }
+    }
+
+    /// A display backend that aborts while the loop is built is the same diagnostic as any other
+    /// `D-16` (`FR-2`): the caught panic becomes a fixed detail plus the platform guidance line, so
+    /// no cargo-registry path from the panic reaches the user (`NFR-8`).
+    #[test]
+    fn a_caught_display_backend_abort_is_d16_with_the_platform_hint() {
+        let caught: std::thread::Result<()> = Err(Box::new(
+            "Failed to initialize gtk backend!: BoolError { message: \"Failed to initialize GTK\" }",
+        ));
+
+        let error = event_loop_or_d16(caught).expect_err("a caught abort is D-16");
+        assert!(matches!(error, MkslidesError::NoWebviewRuntime { .. }));
+
+        let message = error.to_string();
+        let mut lines = message.lines();
+        let first = lines.next().unwrap_or_default();
+        assert!(first.starts_with("no WebView runtime: "), "{first}");
+        assert!(!first.contains("cargo/registry"), "{first}");
+        let expected_hint = format!("hint: {PLATFORM_GUIDANCE}");
+        assert_eq!(lines.next(), Some(expected_hint.as_str()));
+        assert_eq!(lines.next(), None, "{message}");
+        assert_eq!(error.exit_code(), 1);
+
+        // The other half is passed through untouched: a loop that built is not a diagnostic.
+        assert!(event_loop_or_d16::<()>(Ok(())).is_ok());
+    }
+
+    /// Writes `text` to `mkslides.yml` in `dir` and returns the path a rebuild is given.
+    fn config_in(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("mkslides.yml");
+        fs::write(&path, text).expect("the config file is writable");
+        path
+    }
+
+    /// `FR-12`: every rebuild reads the config file again, so an edit made while the preview runs is
+    /// what the next build sees. The second half of the test is the finding this pins — the startup
+    /// values are not what a rebuild uses.
+    #[test]
+    fn rebuild_options_reloads_the_config_file_on_every_call() {
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let site = workspace.path().join("site");
+        let input = workspace.path().join("deck.md");
+        let config_file = config_in(
+            workspace.path(),
+            "index:\n  title: First\nslides:\n  theme: sky\n",
+        );
+
+        let mut diagnostics = Diagnostics::new(false);
+        let first = rebuild_options(Some(&config_file), &input, &site, true, &mut diagnostics)
+            .expect("a valid config builds options");
+
+        assert_eq!(first.config.index.title, "First");
+        assert_eq!(first.config.slides.theme, "sky");
+        assert_eq!(first.config_file, Some(config_file.clone()));
+        assert_eq!(first.config_dir, Some(workspace.path().to_path_buf()));
+        assert_eq!(first.input, input);
+        assert_eq!(first.site_dir, site);
+        assert!(
+            first.live,
+            "a rebuild keeps the live client of the initial build"
+        );
+
+        // The same call again, after the edit a reader makes while the preview is open.
+        config_in(workspace.path(), "index:\n  title: Edited\n");
+        let second = rebuild_options(Some(&config_file), &input, &site, true, &mut diagnostics)
+            .expect("the edited config builds options");
+
+        assert_eq!(second.config.index.title, "Edited");
+        assert_eq!(
+            second.config.slides.theme, "black",
+            "a key the edit dropped falls back to its built-in default"
+        );
+        assert_eq!(
+            diagnostics.warnings_emitted(),
+            0,
+            "a document the contract defines warns about nothing"
+        );
+    }
+
+    /// `D-5` is raised on the rebuild that reads the unknown key, and `--strict` escalates it there
+    /// rather than only at startup (`FR-3`, AAP 0.4.8).
+    #[test]
+    fn rebuild_options_reports_an_unknown_key_as_d5_even_under_strict() {
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let site = workspace.path().join("site");
+        let input = workspace.path().join("deck.md");
+        let config_file = config_in(workspace.path(), "bogus: 1\n");
+
+        let mut lenient = Diagnostics::new(false);
+        let options = rebuild_options(Some(&config_file), &input, &site, false, &mut lenient)
+            .expect("an unknown key is a warning, not a failure");
+        assert_eq!(options.config.unknown_keys, vec!["bogus".to_owned()]);
+        assert_eq!(
+            lenient.warnings_emitted(),
+            1,
+            "one D-5 line per unknown key"
+        );
+
+        let mut strict = Diagnostics::new(true);
+        let error = rebuild_options(Some(&config_file), &input, &site, false, &mut strict)
+            .expect_err("--strict turns the unknown key into the rebuild's failure");
+        assert!(
+            matches!(error, MkslidesError::EscalatedWarning(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("unknown config key 'bogus' in {}", config_file.display()),
+            "the escalated text is D-5's, unchanged (AAP 0.4.8)"
+        );
+        assert_eq!(
+            strict.warnings_emitted(),
+            1,
+            "strict stops at the first key"
+        );
+    }
+
+    /// A config file that stops parsing fails the rebuild with `D-3`, naming the file and a line:
+    /// the row AAP 0.4.9 fixes for a rebuild that fails while serving.
+    #[test]
+    fn rebuild_options_reports_an_unparsable_document_as_d3_naming_the_file() {
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let site = workspace.path().join("site");
+        let input = workspace.path().join("deck.md");
+        let config_file = config_in(workspace.path(), "index:\n  title: [broken\n");
+
+        let mut diagnostics = Diagnostics::new(false);
+        let error = rebuild_options(Some(&config_file), &input, &site, true, &mut diagnostics)
+            .expect_err("a document that does not parse fails the rebuild");
+
+        match &error {
+            MkslidesError::InvalidConfigYaml { file, line, .. } => {
+                assert_eq!(file, &config_file, "D-3 names the file it read");
+                assert!(*line >= 1, "D-3 carries the line: {line}");
+            }
+            other => panic!("expected D-3, got {other:?}"),
+        }
+        assert!(
+            error.to_string().starts_with(&format!(
+                "invalid YAML in {} at line ",
+                config_file.display()
+            )),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), 1);
+    }
+
+    /// A `-f` target that has gone keeps `D-2` on the rebuild that reads it: `-f names a file that
+    /// does not exist` (AAP 0.4.7), exit 1, and the last good site stays because the build never
+    /// runs (AAP 0.4.9).
+    #[test]
+    fn rebuild_options_keeps_d2_for_an_explicit_config_file_that_was_deleted() {
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let site = workspace.path().join("site");
+        let input = workspace.path().join("deck.md");
+        let config_file = config_in(workspace.path(), "index:\n  title: First\n");
+        fs::remove_file(&config_file).expect("the config file is removable");
+
+        let mut diagnostics = Diagnostics::new(false);
+        let error = rebuild_options(Some(&config_file), &input, &site, true, &mut diagnostics)
+            .expect_err("a -f target that is gone is D-2");
+
+        match &error {
+            MkslidesError::ConfigFileNotFound { file } => {
+                assert_eq!(file, &config_file, "D-2 names the file the user named")
+            }
+            other => panic!("expected D-2, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            format!("config file not found: {}", config_file.display())
+        );
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(
+            diagnostics.warnings_emitted(),
+            0,
+            "a missing -f target is an error, not a warning"
+        );
+    }
+
+    /// The other provenance: `None` is "no `-f` was given", which is the case AAP 0.4.7 `D-2`
+    /// carves out — "a missing default `mkslides.yml` is not this case" — and whose outcome 0.4.9
+    /// fixes: "ignored silently; defaults apply", exit 0.
+    ///
+    /// `None` reaches [`load`], which resolves the default against the current working directory
+    /// (`PF-4`) and yields the built-in defaults when it is absent. The crate root holds no
+    /// `mkslides.yml` — the assertion below pins that, so a stray file cannot make this test pass
+    /// for the wrong reason — so the rebuild sees the defaults and emits nothing, `--strict`
+    /// included.
+    #[test]
+    fn rebuild_options_treats_a_default_config_file_that_is_gone_as_the_built_in_defaults() {
+        assert!(
+            !Path::new(crate::config::DEFAULT_CONFIG_FILE).is_file(),
+            "the crate root holds no {}, so the default resolution finds nothing",
+            crate::config::DEFAULT_CONFIG_FILE
+        );
+
+        let workspace = tempfile::TempDir::new().expect("a temporary directory");
+        let site = workspace.path().join("site");
+        let input = workspace.path().join("deck.md");
+
+        let mut diagnostics = Diagnostics::new(true);
+        let options = rebuild_options(None, &input, &site, true, &mut diagnostics)
+            .expect("an absent default config file is not D-2 and does not fail a strict run");
+
+        assert_eq!(
+            options.config,
+            crate::config::Config::default(),
+            "the built-in defaults apply"
+        );
+        assert_eq!(
+            options.config_file, None,
+            "no file was read, so no file is named to the build or the next watch set"
+        );
+        assert_eq!(
+            options.config_dir, None,
+            "no file, no directory to resolve against"
+        );
+        assert_eq!(
+            diagnostics.warnings_emitted(),
+            0,
+            "the absence is silent, under --strict too (AAP 0.4.9)"
+        );
     }
 }

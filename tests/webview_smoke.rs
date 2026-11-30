@@ -1,12 +1,13 @@
 //! Layer 3 of the acceptance suite: the preview window, its protocol and its hot reload (`AAP` 0.12.3).
 //!
-//! The seven cases here prove **SC-3** — the window opens on the index page, follows a link into a
+//! The eight cases here prove **SC-3** — the window opens on the index page, follows a link into a
 //! deck, navigates, opens no listening socket, and the process exits `0` with its temporary site
 //! directory removed when the window closes — and **SC-4** — an edit reloads the visible slide
 //! within 2 s at p95 without losing the current slide, a real `serve` picks an edit up in its served
 //! site within the same budget, invalid front matter shows the in-window overlay and the fix clears
-//! it, and `--no-reload` starts no watcher. `AAP` 0.12.4 states each case; 0.12.8 runs this file on
-//! the Ubuntu job only:
+//! it, and `--no-reload` starts no watcher — plus `AAP` 0.4.9's row for a deck deleted while
+//! serving, whose window must end up on the index page. `AAP` 0.12.4 states each case; 0.12.8 runs
+//! this file on the Ubuntu job only:
 //! `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 //!
 //! # Two mechanisms, because a window cannot be scripted from outside
@@ -33,12 +34,13 @@
 //!   thread.
 //!
 //! Mechanism B reproduces `preview::window`'s only choreography — rebuild, then
-//! `window.__mkslidesClear()`, then `location.reload()`, or the overlay call on failure — so the
-//! reload and overlay cases assert the same script sequence the shipped window sends. What it does
-//! not reproduce is the loop around that choreography: the `EventLoopProxy` hop, the worker thread a
-//! rebuild runs on, and the single-in-flight coalescing of a change that arrives mid-rebuild
-//! (`pending` in `preview::window`). No scripted assertion here isolates any of the three. A real
-//! child runs the hop and the worker inside the latency
+//! `window.__mkslidesClear()`, then the payload `window::reload_script` builds for the rebuilt site
+//! (`location.reload()` for a page the rebuild kept, the index page for a deck it deleted), or the
+//! overlay call on failure — so the reload and overlay cases assert the same script sequence the
+//! shipped window sends. What it does not reproduce is the loop around that choreography: the
+//! `EventLoopProxy` hop, the worker thread a rebuild runs on, and the single-in-flight coalescing of
+//! a change that arrives mid-rebuild (`pending` in `preview::window`). No scripted assertion here
+//! isolates any of the three. A real child runs the hop and the worker inside the latency
 //! [`sc4_edit_reaches_the_served_site_end_to_end`] measures; the coalescing needs a second change
 //! inside one rebuild, and no case here produces one.
 //!
@@ -76,8 +78,16 @@ use tao::event_loop::{
 // whose backend has one, which is why the import is gated exactly as its use below is.
 #[cfg(target_os = "linux")]
 use tao::platform::unix::EventLoopBuilderExtUnix;
+// The Linux window/WebView extension pair. The shipped window packs its WebView into the window's
+// GTK box, and this suite drives the same construction so a case cannot pass on a path the product
+// does not take; both traits exist on Unix platforms only, so both imports are gated as their use
+// is (AAP 0.3.3, 0.6.1).
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
 use tao::window::{Window, WindowBuilder};
 use tempfile::TempDir;
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 use wry::{PageLoadEvent, WebView, WebViewBuilder};
 
 use mkslides::builder::{build_site, BuildOptions, BuildOutcome};
@@ -717,6 +727,10 @@ enum HostCommand {
     },
     /// Reload the open page the way `preview::window` does, and report when the new document loads.
     Reload {
+        /// The payload `preview::window` sends: `location.reload()`, or the page-list test
+        /// `mkslides::preview::window::reload_script` builds, which navigates to the index instead
+        /// when the rebuild deleted the page the window is on.
+        script: String,
         /// Signalled once the reloaded document has finished loading.
         loaded: Sender<()>,
         /// Where the host reports a reload it could not start.
@@ -890,8 +904,12 @@ impl Shell {
             HostCommand::Load { url, loaded, reply } => {
                 let _ = reply.send(self.load(&url, loaded));
             }
-            HostCommand::Reload { loaded, reply } => {
-                let _ = reply.send(self.reload(loaded));
+            HostCommand::Reload {
+                script,
+                loaded,
+                reply,
+            } => {
+                let _ = reply.send(self.reload(&script, loaded));
             }
             HostCommand::Eval { script, reply } => self.eval(&script, reply),
             HostCommand::Run { script } => {
@@ -969,12 +987,13 @@ impl Shell {
             .map_err(|error| format!("loading {url} failed: {error}"))
     }
 
-    /// Reloads the page and registers `loaded` for the finished event of that load.
+    /// Evaluates `script` — the payload `preview::window` sends — and registers `loaded` for the
+    /// finished event of the document it produces.
     ///
-    /// The registration happens before the reload starts and on this thread, so the answer belongs to
+    /// The registration happens before the payload runs and on this thread, so the answer belongs to
     /// this reload. A fire-and-forget reload would leave a navigation in flight past the end of the
     /// case that started it, and that navigation would then land on the next case's page.
-    fn reload(&self, loaded: Sender<()>) -> Result<(), String> {
+    fn reload(&self, script: &str, loaded: Sender<()>) -> Result<(), String> {
         let Some(page) = self.page.as_ref() else {
             return Err("no page is open".to_owned());
         };
@@ -983,8 +1002,8 @@ impl Shell {
             .unwrap_or_else(PoisonError::into_inner)
             .push(loaded);
         page.webview
-            .evaluate_script(RELOAD_SCRIPT)
-            .map_err(|error| format!("{RELOAD_SCRIPT} could not be evaluated: {error}"))
+            .evaluate_script(script)
+            .map_err(|error| format!("{script} could not be evaluated: {error}"))
     }
 
     /// Creates the one window and WebView, serving [`Shell::root`] through the production handler.
@@ -1004,7 +1023,7 @@ impl Shell {
         // page can serve a different site for the next case without being destroyed.
         let root = Arc::clone(&self.root);
         let loads = Arc::clone(&self.loads);
-        let webview = WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             .with_custom_protocol(PROTOCOL.to_owned(), move |_id, request| {
                 let root = root.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 protocol::handle(root.as_path(), request)
@@ -1023,9 +1042,22 @@ impl Shell {
                         let _ = sender.send(());
                     }
                 }
-            })
-            .build(&window)
-            .map_err(|error| format!("the WebView could not be created: {error}"))?;
+            });
+
+        // The shipped construction, so the cases exercise the path the product takes: on Linux the
+        // WebView is packed into the window's own GTK box (the one `tao` adds to every window it
+        // builds), which is what lets the preview run under Wayland as well as X11; on the other
+        // targets the generic `build` is the documented one (AAP 0.3.3, 0.6.1).
+        #[cfg(target_os = "linux")]
+        let built = match window.default_vbox() {
+            Some(container) => builder.build_gtk(container),
+            None => builder.build_gtk(window.gtk_window()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let built = builder.build(&window);
+
+        let webview =
+            built.map_err(|error| format!("the WebView could not be created: {error}"))?;
 
         self.page = Some(Page {
             webview,
@@ -1127,20 +1159,30 @@ impl Harness {
 
     /// Reloads the page and waits until the reloaded document has loaded.
     fn reload(&self) {
+        self.reload_with(RELOAD_SCRIPT);
+    }
+
+    /// Sends `script` — `preview::window`'s payload — and waits for the document it produces.
+    ///
+    /// [`mkslides::preview::window::reload_script`] reloads the current page or, when the rebuild
+    /// deleted it, navigates to the index, so a case has to wait for whichever document the payload
+    /// produced rather than for a reload: both end in a finished load of the page the window ends on.
+    fn reload_with(&self, script: &str) {
         let (loaded_tx, loaded_rx) = mpsc::channel();
         let (reply, answer) = mpsc::channel();
         self.owner.send(HostCommand::Reload {
+            script: script.to_owned(),
             loaded: loaded_tx,
             reply,
         });
         match answer.recv_timeout(ANSWER_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(detail)) => panic!("{detail}"),
-            Err(error) => panic!("{RELOAD_SCRIPT} was never acknowledged: {error}"),
+            Err(error) => panic!("{script} was never acknowledged: {error}"),
         }
         match loaded_rx.recv_timeout(ANSWER_TIMEOUT) {
             Ok(()) => {}
-            Err(error) => panic!("the reloaded page never finished loading: {error}"),
+            Err(error) => panic!("the page {script} produced never finished loading: {error}"),
         }
     }
 
@@ -1451,6 +1493,116 @@ fn sc4_reload_latency_p95_and_hash_preserved() {
         "the p95 reload latency must stay within {RELOAD_BUDGET:?} (SC-4), but the {rank}th of {} \
          samples took {p95:?}; all samples, sorted: {samples:?}",
         samples.len()
+    );
+}
+
+/// `AAP` 0.4.9, "Markdown file deleted while serving": the window reloads to the index page.
+///
+/// The failure this case exists for is that a bare `location.reload()` on the deck being viewed asks
+/// the custom protocol for a page the rebuilt site no longer has, so the window shows the protocol's
+/// `404 Not Found` body instead of the index page the row requires. The case builds the reference
+/// fixture, opens `a.html` and parks on its fourth slide, then performs the two rebuilds the
+/// production loop performs and sends the payload `preview::window::reload_script` builds for the
+/// rebuilt site, reading the resulting `location.pathname` back through the harness (Mechanism B).
+///
+/// Both halves of the row are asserted. A rebuild that keeps the deck being viewed leaves the window
+/// on the same page, with the same URL hash and the same slide (`FR-12`, `AAP` 0.9.3), and a rebuild
+/// that deletes it leaves the window on the index page — the page `/` maps to (`AAP` 0.9.3, `FR-9`).
+///
+/// Needs a display and a WebView runtime, and on Linux a display server: run it with
+/// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
+#[test]
+#[ignore]
+fn sc4_deleted_deck_reloads_to_the_index() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = workspace();
+    let site = site_dir(&workspace);
+    build(&input, &site, true).unwrap_or_else(|error| {
+        panic!("the reference site must build before it is previewed: {error}")
+    });
+
+    let page = Harness::open(&site);
+    page.load(ENTRY_DECK);
+    page.ready();
+    // Park on the fourth slide: the surviving half then proves the URL hash — and with it the current
+    // slide — survives the payload's reload (`FR-12`, DR-21).
+    page.run(&format!("Reveal.slide({RELOAD_SLIDE}, 0)"));
+    let parked = format!("{RELOAD_SLIDE}:0");
+    page.wait_until("the parked slide", INDICES, READY_TIMEOUT, |value| {
+        value == parked
+    });
+    let hash = page.text("location.hash");
+    assert!(
+        !hash.is_empty(),
+        "reveal.js must record the current slide in the URL hash before the reload is asserted"
+    );
+
+    // First half: a rebuild that keeps the deck being viewed. `b.md` is another deck of the fixture,
+    // so `a.html` is still in the rebuilt site and the payload has to reload it in place.
+    fs::remove_file(input.join("b.md")).expect("the fixture's second deck is removable");
+    build(&input, &site, true).unwrap_or_else(|error| panic!("the rebuild must succeed: {error}"));
+    assert!(
+        !site.join("b.html").exists(),
+        "the rebuild must drop the page of the deck that was deleted"
+    );
+
+    page.reload_with(&mkslides::preview::window::reload_script(&site));
+
+    let kept_path = page.text("location.pathname");
+    assert_eq!(
+        kept_path, "/a.html",
+        "a page the rebuild kept must be reloaded in place, not replaced by the index"
+    );
+    page.ready();
+    assert_eq!(
+        page.text("document.title"),
+        DECK_TITLE,
+        "the window must still be showing the deck it was showing"
+    );
+    let kept_hash = page.text("location.hash");
+    assert_eq!(
+        kept_hash, hash,
+        "the reload must keep the URL hash, and with it the current slide"
+    );
+    page.wait_until(
+        "the slide the reload must keep",
+        INDICES,
+        RELOAD_TIMEOUT,
+        |value| value == parked,
+    );
+    eprintln!(
+        "deleted-deck reload: the surviving deck stayed on {kept_path} at {kept_hash} on slide \
+         {parked}"
+    );
+
+    // Second half: the deck being viewed is deleted, so its URL no longer resolves and the payload
+    // has to move the window to the index page instead of reloading a page the site no longer has.
+    fs::remove_file(input.join("a.md")).expect("the fixture's first deck is removable");
+    build(&input, &site, true).unwrap_or_else(|error| panic!("the rebuild must succeed: {error}"));
+    assert!(
+        !site.join("a.html").exists(),
+        "the rebuild must drop the page of the deck that was being viewed"
+    );
+
+    page.reload_with(&mkslides::preview::window::reload_script(&site));
+
+    page.wait_until("the index page", "document.title", READY_TIMEOUT, |value| {
+        value == INDEX_TITLE
+    });
+    let deleted_path = page.text("location.pathname");
+    assert_eq!(
+        deleted_path, "/",
+        "a deleted deck must leave the window on the index page, not on the protocol's 404 body"
+    );
+    assert_eq!(
+        page.text("document.querySelectorAll('ul a').length"),
+        "1",
+        "the index must list exactly the one deck that survived both rebuilds"
+    );
+    eprintln!(
+        "deleted-deck reload: the deleted deck left the window on {deleted_path} showing \
+         {INDEX_TITLE:?}"
     );
 }
 

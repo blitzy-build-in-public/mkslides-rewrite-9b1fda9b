@@ -86,8 +86,9 @@ const INDEX_PAGE: &str = "index.html";
 /// Everything one build needs.
 ///
 /// `src/cli.rs` and `src/preview` construct it, so these six field names and types are a cross-file
-/// contract. It is `Clone` because a preview rebuild is the same options applied again, and the
-/// config is not reloaded between them: only the sources change.
+/// contract. It is `Clone` because a build step may need the same options twice; a preview rebuild
+/// does not clone them — `preview::window::rebuild_options` builds them again and re-reads the config
+/// file first, so a config edit takes effect in the preview (`FR-12`).
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
     /// The input `PATH`: a directory of decks or a single `.md` file.

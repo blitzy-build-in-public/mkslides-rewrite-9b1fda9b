@@ -286,6 +286,11 @@ the dynamic loader before `main` runs and cannot print that guidance line. Insta
   unchanged. The exception is the file watcher: if it cannot start, `serve` warns
   `file watching unavailable: …; continuing without hot reload` and opens the window anyway, even under
   `--strict`, because a preview without hot reload is still useful and one that refuses to open is not.
+- **Closing the window cleans up; ending the process by signal does not.** `serve` removes its temporary
+  `mkslides-*` site directory when the window closes, and exits 0. Interrupting it instead — Ctrl-C, or a
+  `SIGTERM` from `kill <pid>` — stops it at once without that cleanup, so the `mkslides-*` directory it built
+  into stays in the system temp directory and can be deleted by hand; catching either signal would need a
+  dependency this tool does not ship.
 
 ## Tests and development commands
 

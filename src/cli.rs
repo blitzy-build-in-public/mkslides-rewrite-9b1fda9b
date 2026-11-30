@@ -50,8 +50,8 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::builder::discover::lexical_absolute;
 use crate::builder::{build_site, BuildOptions};
-use crate::config::{load, resolve_config_file, Config};
-use crate::error::{Diagnostics, MkslidesError, Warning};
+use crate::config::{load, report_unknown_keys, resolve_config_file};
+use crate::error::{Diagnostics, MkslidesError};
 use crate::preview::{serve, ServeOptions};
 
 /// The parsed command line: exactly one of [`Command`]'s two sub-commands (AAP 0.4.1).
@@ -277,6 +277,11 @@ fn run_serve(args: &ServeArgs) -> Result<(), MkslidesError> {
         input: args.path.clone(),
         config,
         config_file,
+        // The `-f` value before resolution: the checks above have already refused a target that
+        // does not exist, and every rebuild re-resolves this one so that a default `mkslides.yml`
+        // deleted while serving falls back to the built-in defaults instead of being reported as
+        // the `D-2` its absence is explicitly not (AAP 0.4.7, 0.4.9).
+        config_file_argument: args.config_file.clone(),
         config_dir,
         strict: args.strict,
         no_reload: args.no_reload,
@@ -300,35 +305,6 @@ fn checked_input(path: &Path) -> Result<(), MkslidesError> {
         return Err(MkslidesError::PathNotFound {
             path: path.to_path_buf(),
         });
-    }
-    Ok(())
-}
-
-/// Reports every key the config file sets that the contract does not define (`D-5`).
-///
-/// [`load`] collects those keys instead of printing them, because it takes no [`Diagnostics`]; the
-/// command line is where the two halves meet, since it is the only place that knows which file was
-/// read. Under `--strict` the first key aborts the run through [`Diagnostics::warn`]'s `Err` with
-/// its text unchanged (AAP 0.4.8), before any output exists to be half-written.
-///
-/// # Errors
-///
-/// Returns [`MkslidesError::EscalatedWarning`] for the first unknown key when the run is strict.
-fn report_unknown_keys(
-    diagnostics: &mut Diagnostics,
-    config: &Config,
-    config_file: Option<&Path>,
-) -> Result<(), MkslidesError> {
-    // The keys are only ever non-empty for a document that was read, so the file is present
-    // whenever there is a key to report; with no file there is nothing a diagnostic could name.
-    let Some(file) = config_file else {
-        return Ok(());
-    };
-    for key in &config.unknown_keys {
-        diagnostics.warn(Warning::UnknownConfigKey {
-            key: key.clone(),
-            file: file.to_path_buf(),
-        })?;
     }
     Ok(())
 }
@@ -370,6 +346,8 @@ fn is_inside(input: &Path, site_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    use crate::config::Config;
 
     /// The sub-command `name` as `clap` sees it, so the assertions read the surface the binary
     /// exposes rather than the struct definitions behind it.
