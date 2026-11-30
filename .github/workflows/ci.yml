@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # A job id cannot contain a dot, so the real runner label lives in `name` and
+  # `runs-on`. ubuntu-22.04 rather than ubuntu-latest: it is the oldest supported
+  # floor, and its WebKitGTK 4.1 packages are the ones users on 22.04 install.
+  ubuntu-22-04:
+    name: ubuntu-22.04
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Upstream mkslides 2.0.24 requires CPython >= 3.13 while ubuntu-22.04 ships
+      # 3.10, and the parity harness builds its venv from PARITY_PYTHON.
+      - name: Install CPython 3.13 for the parity harness
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # The WebView stack wry and tao link against, plus the virtual display the
+      # window suites run under. Installed before the first step that compiles them.
+      - name: Install WebKitGTK, GTK and the virtual display
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev pkg-config xvfb
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release
+
+      - name: Run the default test suite
+        run: cargo test --all
+
+      # The three ignored suites need a display and, for parity, CPython 3.13, so
+      # they run on Linux only. The window suite is single-threaded because each of
+      # its tests opens a real window and edits the same reference fixture.
+      - name: Run the window smoke suite
+        run: xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1
+
+      - name: Run the parity comparison against upstream mkslides
+        run: PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity -- --ignored
+
+      - name: Run the performance suite
+        run: xvfb-run -a cargo test --test perf -- --ignored
+
+  macos-latest:
+    name: macos-latest
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release
+
+      - name: Run the default test suite
+        run: cargo test --all
+
+  windows-latest:
+    name: windows-latest
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build the release binary
+        run: cargo build --release
+
+      - name: Run the default test suite
+        run: cargo test --all
