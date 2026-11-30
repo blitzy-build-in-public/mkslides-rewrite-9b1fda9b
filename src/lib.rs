@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
 pub mod builder;
 pub mod config;
 pub mod error;
