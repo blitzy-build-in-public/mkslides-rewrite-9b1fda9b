@@ -1,13 +1,26 @@
 //! Binary entry point: parse, dispatch, and map the outcome to an exit code (`FR-13`).
 //!
-//! The sub-command parser is not in the tree yet, so this entry point reports the one fact that
-//! holds for every invocation it currently receives — no usable command line — and exits `2`, the
-//! argument-error code `FR-13` fixes for `clap`. The dispatch to the `build` and `serve` commands
-//! replaces this message and this exit path when the parser lands.
+//! This file holds no logic of its own. `clap` parses the command line, which is where `--help` and
+//! `--version` print to `stdout` and exit `0`, and where an unknown sub-command, an unknown option, a
+//! missing option value or an unexpected extra positional prints to `stderr` and exits `2`
+//! (AAP 0.4.2). Everything that gets past the parser is [`mkslides::cli::run`], whose success is
+//! exit `0` with `stdout` empty, and whose failure is one `error: …` line on `stderr` and exit `1`.
 
 use std::process::ExitCode;
 
+use clap::Parser;
+
+use mkslides::cli::{run, Cli};
+
 fn main() -> ExitCode {
-    eprintln!("error: a subcommand is required: build or serve");
-    ExitCode::from(2)
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            // Every row of AAP 0.4.7 exits `1`; the tool's other code, `2`, belongs to `clap`'s
+            // argument errors and never reaches this arm.
+            ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1))
+        }
+    }
 }
