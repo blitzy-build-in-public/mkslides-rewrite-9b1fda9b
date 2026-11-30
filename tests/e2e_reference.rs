@@ -1,9 +1,11 @@
 //! Layer 1 of the acceptance suite: SC-1 and SC-2 through the compiled binary (`AAP` 0.12.1).
 //!
-//! This is the executable form of the primary criterion. It copies the committed reference fixture
+//! This is the executable form of the primary criterion. The binary is driven through `assert_cmd`
+//! and `predicates`, the Layer-1 harness `AAP` 0.12.3 names for this file, the same way
+//! `tests/cli.rs` drives it. This file copies the committed reference fixture
 //! (`tests/fixtures/reference/`, fixed by `AAP` 0.12.5) into a [`TempDir`], runs the compiled
-//! `mkslides` binary over it, and asserts the site's structure from the outside: one page per deck at
-//! the path `AAP` 0.4.6 fixes, the index listing them in discovery order, the front-matter theme
+//! `mkslides` binary over it, and asserts the site's structure from the outside: one page per deck
+//! at the path `AAP` 0.4.6 fixes, the index listing them in discovery order, the front-matter theme
 //! reaching its page, the copied image resolving from the page that references it, and the Markdown
 //! arriving inside `<textarea data-template>` at column zero. It then breaks one image reference and
 //! asserts the `--strict` / lenient split of `SC-2`: a warning with exit `0`, or the escalated error
@@ -32,6 +34,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
+use assert_cmd::prelude::*;
+use predicates::prelude::*;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
@@ -109,21 +113,19 @@ fn mkslides() -> Command {
     Command::new(env!("CARGO_BIN_EXE_mkslides"))
 }
 
-/// Runs `mkslides build` in `workspace` with the default `PATH`, site dir and config file.
+/// The `mkslides build` invocation for `workspace`: the default `PATH`, site dir and config file.
 ///
 /// The arguments are deliberately absent: the defaults are part of the contract (`AAP` 0.4.1), so
 /// the reference build proves them rather than sidestepping them. The site therefore lands in
 /// `workspace/site`, and the fixture's `mkslides.yml` is picked up from the working directory
 /// (`PF-4`), which is what `SC-1`'s `index.title` assertion depends on.
-fn build_in(workspace: &Path, extra: &[&str]) -> Output {
+///
+/// Returned unrun, so every case spawns it through `assert_cmd` (`AAP` 0.12.3): the assertion owns
+/// the run, and a failed one prints the exit status and both streams it saw.
+fn build_in(workspace: &Path, extra: &[&str]) -> Command {
     let mut command = mkslides();
     command.current_dir(workspace).arg("build").args(extra);
-    command.output().unwrap_or_else(|error| {
-        panic!(
-            "cannot run the binary under test, {}: {error}",
-            env!("CARGO_BIN_EXE_mkslides")
-        )
-    })
+    command
 }
 
 /// Reads a file as UTF-8 text.
@@ -453,27 +455,20 @@ fn fold(path: &Path) -> PathBuf {
 fn sc1_reference_build() {
     let workspace = fixture_copy();
     let site = workspace.path().join(SITE_DIR);
-    let output = build_in(workspace.path(), &[]);
 
-    // 1. Exit 0 with an empty stdout (AAP 0.4.2), and no diagnostic at all on this clean input.
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "`mkslides build` must exit 0 on the reference fixture (AAP 0.4.2):\n{}",
-        output_summary(&output)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "a successful build must leave stdout empty so the tool composes in scripts (AAP 0.4.2); got {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "the reference fixture raises no diagnostic, so the build must print nothing (AAP 0.12.5):\n{}",
-        output_summary(&output)
-    );
+    // 1. Exit 0 with an empty stdout (AAP 0.4.2), and no diagnostic at all on this clean input:
+    //    `assert_cmd` prints the whole run — status and both streams — if any of the three fails.
+    let assert = build_in(workspace.path(), &[])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+    let output = assert.get_output();
 
-    // 2. Every artefact AAP 0.4.6 places in the site tree is there.
+    // 2. Every artefact AAP 0.4.6 places in the site tree is there, and so are the three files of
+    //    the offline math payload PF-3 names: the payload is written whole whether or not a deck
+    //    selects `math`, so both KaTeX files and the plugin bundle exist in every build
+    //    (AAP 0.6.4, 0.11.3).
     for artefact in [
         "index.html",
         FIXTURE_PAGES[0],
@@ -481,13 +476,16 @@ fn sc1_reference_build() {
         FIXTURE_PAGES[2],
         IMAGE,
         "revealjs/dist/reveal.js",
+        "revealjs/katex/katex.min.css",
+        "revealjs/katex/katex.min.js",
+        "revealjs/plugin/math/math.js",
     ] {
         let path = site.join(artefact);
         assert!(
             path.is_file(),
-            "the build must write {artefact} (AAP 0.4.6), but {} is missing or is not a file:\n{}",
+            "the build must write {artefact} (AAP 0.4.6, 0.11.3), but {} is missing or is not a file:\n{}",
             path.display(),
-            output_summary(&output)
+            output_summary(output)
         );
     }
 
@@ -602,13 +600,10 @@ fn sc1_reference_build() {
 fn sc1_pages_use_only_relative_urls() {
     let workspace = fixture_copy();
     let site = workspace.path().join(SITE_DIR);
-    let output = build_in(workspace.path(), &[]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "`mkslides build` must exit 0 on the reference fixture (AAP 0.4.2):\n{}",
-        output_summary(&output)
-    );
+    build_in(workspace.path(), &[])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty());
 
     let pages = generated_pages(&site);
     let names: Vec<String> = pages
@@ -677,20 +672,11 @@ fn sc2_lenient_missing_asset_warns() {
         )
     });
     let site = workspace.path().join(SITE_DIR);
-    let output = build_in(workspace.path(), &[]);
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "a missing asset is a warning, not a failure, without `--strict` (D-10, AAP 0.4.7):\n{}",
-        output_summary(&output)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "the diagnostic belongs on stderr, so stdout must stay empty (AAP 0.4.2); got {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let assert = build_in(workspace.path(), &[])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty());
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
     let warning = missing_asset_line(&stderr, "warning: ").unwrap_or_else(|| {
         panic!("the build must warn that the deck's image reference is missing (D-10):\n{stderr}")
     });
@@ -734,20 +720,11 @@ fn sc2_strict_missing_asset() {
             image.display()
         )
     });
-    let output = build_in(workspace.path(), &["--strict"]);
-
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "`--strict` turns a warning into the run's failure (AAP 0.4.8, FR-13):\n{}",
-        output_summary(&output)
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "the escalated diagnostic belongs on stderr, so stdout must stay empty (AAP 0.4.2); got {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let assert = build_in(workspace.path(), &["--strict"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty());
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
     let escalated = missing_asset_line(&stderr, "error: ").unwrap_or_else(|| {
         panic!(
             "`--strict` must report the missing image reference as the run's error, naming the broken reference and its deck (SC-2, D-10):\n{stderr}"
