@@ -36,9 +36,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 use assert_cmd::prelude::*;
+use mkslides::preview::protocol::{handle, resolve, Resolution};
 use predicates::prelude::*;
 use tempfile::TempDir;
 use walkdir::WalkDir;
+use wry::http::{Request, StatusCode};
 
 /// The committed reference fixture every case is built from (`AAP` 0.12.5).
 const FIXTURE: &str = "tests/fixtures/reference";
@@ -656,6 +658,113 @@ fn sc1_pages_use_only_relative_urls() {
             );
         }
     }
+}
+
+/// `SC-1`'s two-sided half: a deck name carrying a space and non-ASCII characters keeps its
+/// identity from the index href back through the protocol handler.
+///
+/// Each half of that round trip is proved alone: the encoder by the unit tests in
+/// `src/builder/index.rs`, the decoder by `tests/protocol.rs`, whose input href that file builds
+/// with a helper of its own. A divergence between the two would pass both, so this case is the
+/// two-sided proof `AAP` 0.1.1's "spaces and non-ASCII names need two-sided handling" asks for. It
+/// builds a deck named `spaced name/naïve café.md`, takes the href the index wrote for it (`FR-9`),
+/// and follows it back through `resolve` and `handle` (`FR-11`, `AAP` 0.9.3) to the very file the
+/// build wrote — whose place in the listing is byte order of its relative path (`NFR-7`).
+#[test]
+fn sc1_space_and_non_ascii_deck_name_round_trips_through_the_protocol() {
+    let workspace = fixture_copy();
+    let site = workspace.path().join(SITE_DIR);
+
+    // 1. The fixture copy gains one deck whose name carries a space and non-ASCII characters, and
+    //    the build runs on the default `PATH`, site dir and config file (AAP 0.4.1, 0.12.5).
+    let deck = workspace.path().join("spaced name").join("naïve café.md");
+    let directory = deck.parent().expect("the deck has a parent directory");
+    fs::create_dir_all(directory)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", directory.display()));
+    fs::write(&deck, "# Deck in a spaced, non-ASCII name\n\nBody text.\n")
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", deck.display()));
+    build_in(workspace.path(), &[])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty());
+
+    // 2. The index lists it under its percent-encoded page path, still in byte order of the
+    //    relative path, so the href's spelling and the deck's position are both pinned (FR-9,
+    //    NFR-7).
+    let index = read(&site.join("index.html"));
+    let links: Vec<String> = hrefs_and_srcs(&index)
+        .iter()
+        .map(|value| unescape_html(value))
+        .filter(|value| value.ends_with(".html"))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "a.html",
+            "b.html",
+            "spaced%20name/na%C3%AFve%20caf%C3%A9.html",
+            "sub/c.html",
+        ],
+        "index.html must list the four decks under their percent-encoded page paths, in the byte order of their relative path (FR-9, NFR-7, AAP 0.4.6); it links {links:?}:\n{index}"
+    );
+
+    // 3. The href the index wrote — the exact spelling assertion 2 pinned as the encoder's output —
+    //    maps back to the page the build wrote, so the decoder is checked against what the encoder
+    //    really produces rather than against a spelling invented here (FR-11, AAP 0.9.3).
+    let page = site.join("spaced name").join("naïve café.html");
+    let expected = Resolution::File {
+        path: page.clone(),
+        mime: "text/html",
+    };
+    assert_eq!(
+        resolve(&site, "/spaced%20name/na%C3%AFve%20caf%C3%A9.html"),
+        expected,
+        "the href index.html wrote for `spaced name/naïve café.md` must percent-decode to that deck's page, {} (FR-11, AAP 0.9.3):\n{index}",
+        page.display()
+    );
+
+    // 4. That file is the deck's own page, not merely some other `.html` the handler happened to
+    //    name: it embeds the deck's first body line inside `<textarea data-template>` (FR-6,
+    //    AAP 0.9.3).
+    assert!(
+        page.is_file(),
+        "the build must write the deck at {}, the file its index href decodes to (FR-9, AAP 0.4.6)",
+        page.display()
+    );
+    let html = read(&page);
+    let body = textarea_body(&html).unwrap_or_else(|| {
+        panic!(
+            "{} must embed its Markdown in a `<textarea data-template>` (FR-6, AAP 0.9.3)",
+            page.display()
+        )
+    });
+    assert_eq!(
+        first_body_line(body),
+        "# Deck in a spaced, non-ASCII name",
+        "{}'s embedded Markdown must open with the deck's own first body line, with its front matter removed (FR-4)",
+        page.display()
+    );
+
+    // 5. The served response is that page: the same request the index href causes reaches the file
+    //    read above, byte for byte (FR-11, AAP 0.9.3).
+    let request = Request::builder()
+        .uri("/spaced%20name/na%C3%AFve%20caf%C3%A9.html")
+        .body(Vec::new())
+        .expect("the request path is a valid URI");
+    let response = handle(&site, request);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the preview must serve the deck's page for the href index.html wrote (FR-11, AAP 0.9.3):\n{index}"
+    );
+    let written =
+        fs::read(&page).unwrap_or_else(|error| panic!("cannot read {}: {error}", page.display()));
+    assert_eq!(
+        response.body().as_ref(),
+        written.as_slice(),
+        "the response body must be the bytes of {}, the page the build wrote (FR-11, AAP 0.9.3)",
+        page.display()
+    );
 }
 
 /// `SC-2`, lenient half: a broken image reference warns, names the deck, and the build still runs.
