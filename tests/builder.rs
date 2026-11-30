@@ -1,0 +1,671 @@
+//! Layer 2 of the acceptance suite: the build pipeline called as a library (`AAP` 0.12.3).
+//!
+//! These cases drive `mkslides::builder::build_site` directly — no window, no display, no compiled
+//! binary, no `#[ignore]` — because two properties of the pipeline cannot be reached from any other
+//! suite. The first is *plan, then commit*: a rebuild that fails must leave the last good site
+//! exactly as it was (`FR-12`, `PF-2`), which `serve` depends on to keep showing a working page
+//! under its error overlay. The second is discovery and output-path arithmetic (`FR-5`, `AAP`
+//! 0.4.6): which files become decks, which are skipped, what each page is called, and the byte
+//! order the index inherits (`NFR-7`).
+//!
+//! The one case that also touches the payload is [`math_deck_links_katex_before_plugin_bundle`]: it
+//! asserts the plugin support-asset order of `AAP` 0.9.3 and `DR-22`, and the `RevealMath.KaTeX`
+//! registration `PF-3` names, because a bare `RevealMath` would hand `Reveal.initialize` the plugin
+//! factory instead of a plugin.
+//!
+//! Two conventions hold throughout. Every input deck and every site tree lives inside a
+//! [`tempfile::TempDir`], so no case writes into the repository. And every site-relative link is
+//! compared after [`page`] decodes `minijinja`'s `&#x2f;` escape, so no assertion depends on the
+//! platform's path separator or on the renderer's escaping.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use walkdir::WalkDir;
+
+use mkslides::builder::{build_site, BuildOptions, BuildOutcome};
+use mkslides::config::{self, Config};
+use mkslides::error::{Diagnostics, MkslidesError};
+
+/// The committed reference fixture every SC-1, SC-2 and SC-7 case is built from (`AAP` 0.12.5).
+const FIXTURE: &str = "tests/fixtures/reference";
+
+/// A line no deck of the fixture contains, so a page holding it can only have come from an edit.
+const SENTINEL: &str = "mkslides-builder-sentinel";
+
+/// The three deck sources of the reference fixture, in discovery order.
+const FIXTURE_DECKS: [&str; 3] = ["a.md", "b.md", "sub/c.md"];
+
+/// A copy of the reference fixture, in a [`TempDir`] of its own.
+///
+/// The copy is binary-safe, because `img/pic.png` is a real PNG and the asset-copy step is under
+/// test: a text-only copy would turn the image into mojibake and the build would still pass.
+fn fixture_copy() -> TempDir {
+    let workspace = TempDir::new().expect("a temporary directory for the fixture copy");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+    copy_tree(&source, workspace.path());
+    workspace
+}
+
+/// Copies `from` into `to` recursively, leaving the sources untouched.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", to.display()));
+    let entries = fs::read_dir(from)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("cannot read {}: {error}", from.display()));
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if entry
+            .file_type()
+            .unwrap_or_else(|error| panic!("cannot stat {}: {error}", source.display()))
+            .is_dir()
+        {
+            copy_tree(&source, &destination);
+        } else {
+            fs::copy(&source, &destination).unwrap_or_else(|error| {
+                panic!(
+                    "cannot copy {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            });
+        }
+    }
+}
+
+/// The [`BuildOptions`] a run over `input` into `site_dir` uses.
+///
+/// `src/cli.rs` resolves the config file against the working directory and passes the pair on; a
+/// test has no working directory of its own, so the config file is resolved against `input` — or,
+/// for a single-file `PATH`, against the directory that holds it. When no `mkslides.yml` is there
+/// the built-in defaults apply, exactly as they do for a run that never wrote one (`AAP` 0.4.3) —
+/// built here rather than through `config::load(None)`, which would look for `mkslides.yml` in the
+/// process's working directory and so make the case depend on where `cargo test` was started.
+fn options_for(input: &Path, site_dir: &Path) -> Result<BuildOptions, MkslidesError> {
+    let config_root = if input.is_file() {
+        input
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    } else {
+        input.to_path_buf()
+    };
+    let candidate = config_root.join(config::DEFAULT_CONFIG_FILE);
+    let config_file = if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    };
+    let (config, config_dir) = match &config_file {
+        Some(path) => config::load(Some(path.as_path()))?,
+        None => (Config::default(), None),
+    };
+    Ok(BuildOptions {
+        input: input.to_path_buf(),
+        site_dir: site_dir.to_path_buf(),
+        config,
+        config_file,
+        config_dir,
+        live: false,
+    })
+}
+
+/// Builds `input` into `site_dir`, returning the outcome or the typed diagnostic unchanged.
+///
+/// The `Result` is handed back rather than unwrapped so a case can assert a *failed* rebuild: a
+/// helper that panicked on failure could not tell the last-good-site assertion from a typo in the
+/// test itself.
+fn build(input: &Path, site_dir: &Path, strict: bool) -> Result<BuildOutcome, MkslidesError> {
+    let options = options_for(input, site_dir)?;
+    let mut diagnostics = Diagnostics::new(strict);
+    build_site(&options, &mut diagnostics)
+}
+
+/// Reads `path` as UTF-8 text, naming the file when it cannot be read.
+fn read(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// Reads a page with `minijinja`'s `&#x2f;` escape decoded.
+///
+/// The default escape writes a `/` inside an attribute value as `&#x2f;`, which an HTML parser
+/// decodes before the URL is used: the file reads escaped and the browser follows the plain path.
+/// Decoding here keeps every link assertion independent of that escaping and of the platform's path
+/// separator, which is what `AAP` 0.3.2 requires of a site-relative URL.
+fn page(path: &Path) -> String {
+    read(path).replace("&#x2f;", "/")
+}
+
+/// Whether `path` exists.
+fn exists(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Writes `body` to `path`, creating the directories above it.
+fn write(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("cannot create {}: {error}", parent.display()));
+    }
+    fs::write(path, body)
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+}
+
+/// The byte offset of each needle in `haystack`, in the order the needles are given.
+///
+/// A missing needle is a failure that names it, because "not found" and "found later than the
+/// other one" are different faults and only the second is about ordering.
+fn positions(haystack: &str, needles: &[&str]) -> Vec<usize> {
+    needles
+        .iter()
+        .map(|needle| {
+            haystack
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} is absent from the page"))
+        })
+        .collect()
+}
+
+/// Asserts `needles` all appear in `haystack` and in exactly that order.
+fn assert_in_order(haystack: &str, needles: &[&str]) {
+    let found = positions(haystack, needles);
+    assert!(
+        found.windows(2).all(|pair| pair[0] < pair[1]),
+        "{needles:?} must appear in this order, found at {found:?}"
+    );
+}
+
+/// Every page under `site` except the index and the embedded payload, `/`-joined and byte-sorted.
+///
+/// The result is the deck set a build produced, derived from the tree rather than from directory
+/// iteration order, so a page written where nothing should be is visible (NFR-7).
+fn built_pages(site: &Path) -> Vec<String> {
+    let mut pages: Vec<String> = WalkDir::new(site)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let relative = entry
+                .path()
+                .strip_prefix(site)
+                .unwrap_or_else(|_| panic!("{} is inside the site", entry.path().display()));
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<String>>()
+                .join("/")
+        })
+        .filter(|relative| relative.ends_with(".html"))
+        .filter(|relative| relative != "index.html" && !relative.starts_with("revealjs/"))
+        .collect();
+    pages.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    pages
+}
+
+#[test]
+fn rebuild_after_edit_updates_the_page() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    let outcome = build(&input, &site, false).expect("the first build succeeds");
+    assert_eq!(
+        outcome.deck_count,
+        FIXTURE_DECKS.len(),
+        "the fixture holds a.md, b.md and sub/c.md"
+    );
+    let before = page(&site.join("a.html"));
+    assert!(
+        !before.contains(SENTINEL),
+        "the sentinel cannot be in the page before the edit: {before}"
+    );
+
+    // The watcher's contract, and the contract `serve` arms itself from (`AAP` 0.9.2): the decks,
+    // the config file and the referenced asset are all paths a rebuild must notice.
+    for expected in [
+        input.join("a.md"),
+        input.join("b.md"),
+        input.join("sub/c.md"),
+        input.join("mkslides.yml"),
+        input.join("img/pic.png"),
+    ] {
+        assert!(
+            outcome.watch_paths.contains(&expected),
+            "{} must be watched: {:?}",
+            expected.display(),
+            outcome.watch_paths
+        );
+    }
+    assert!(
+        !outcome
+            .watch_paths
+            .iter()
+            .any(|path| path.starts_with(&site)),
+        "the site dir is never watched, or a rebuild loops: {:?}",
+        outcome.watch_paths
+    );
+
+    let edited = format!(
+        "{}\n\n---\n\n## Sentinel slide\n\n{SENTINEL}\n",
+        read(&input.join("a.md"))
+    );
+    write(&input.join("a.md"), &edited);
+
+    // The second build into the same site dir is the model `serve` uses for every rebuild, so an
+    // existing site dir — and the payload inside it — must not be an obstacle (`FR-12`).
+    let outcome = build(&input, &site, false).expect("a rebuild into the same site dir succeeds");
+    assert_eq!(outcome.deck_count, FIXTURE_DECKS.len());
+
+    let after = page(&site.join("a.html"));
+    assert!(
+        after.contains(SENTINEL),
+        "the rebuilt page carries the edit: {after}"
+    );
+    assert!(
+        page(&site.join("index.html")).contains("href=\"sub/c.html\""),
+        "the index still lists every deck after a rebuild"
+    );
+}
+
+#[test]
+fn rebuild_after_delete_removes_page_and_index_entry() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    build(&input, &site, false).expect("the first build succeeds");
+    assert!(exists(&site.join("sub/c.html")), "the nested page exists");
+    assert!(
+        page(&site.join("index.html")).contains("href=\"sub/c.html\""),
+        "the index links the nested deck"
+    );
+
+    fs::remove_file(input.join("sub/c.md")).expect("delete the nested deck");
+
+    let outcome = build(&input, &site, false).expect("the rebuild after a delete succeeds");
+    assert_eq!(
+        outcome.deck_count,
+        FIXTURE_DECKS.len() - 1,
+        "the deleted deck is no longer discovered"
+    );
+    assert!(
+        !exists(&site.join("sub/c.html")),
+        "the page of a deleted deck is not left behind"
+    );
+    let index = page(&site.join("index.html"));
+    assert!(
+        !index.contains("sub/c.html"),
+        "the index drops the deleted deck: {index}"
+    );
+    assert!(index.contains("href=\"a.html\""), "{index}");
+    assert!(index.contains("href=\"b.html\""), "{index}");
+    assert_eq!(
+        built_pages(&site),
+        ["a.html".to_string(), "b.html".to_string()],
+        "the site holds exactly the two surviving pages"
+    );
+}
+
+#[test]
+fn invalid_rebuild_keeps_last_good_site_then_converges() {
+    let fixture = fixture_copy();
+    let input = fixture.path().to_path_buf();
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    build(&input, &site, false).expect("the first build succeeds");
+    let page_before = fs::read(site.join("b.html")).expect("read the last good page");
+    let index_before = fs::read(site.join("index.html")).expect("read the last good index");
+
+    // An unterminated quoted scalar: the block is present, so it must parse, and it cannot (D-4).
+    let b_deck = input.join("b.md");
+    write(
+        &b_deck,
+        "---\ntheme: \"unterminated\n---\n\n# Reference Deck B\n\nbroken\n",
+    );
+
+    let error = build(&input, &site, false).expect_err("invalid front matter fails the rebuild");
+    let text = error.to_string();
+    assert!(
+        matches!(error, MkslidesError::InvalidFrontMatterYaml { .. }),
+        "the deck's front matter is the fault: {text}"
+    );
+    assert!(
+        text.starts_with("invalid YAML in "),
+        "D-4 names the file it could not parse: {text}"
+    );
+    assert!(
+        text.contains(&format!("{} at line 2", b_deck.display())),
+        "D-4 names the deck and the line of the fault: {text}"
+    );
+
+    // The whole point of planning in memory before touching disk: the site a reader is looking at
+    // is still the site the last successful build produced.
+    assert_eq!(
+        fs::read(site.join("b.html")).expect("read the page after the failed rebuild"),
+        page_before,
+        "a failed rebuild must not touch the last good deck page"
+    );
+    assert_eq!(
+        fs::read(site.join("index.html")).expect("read the index after the failed rebuild"),
+        index_before,
+        "a failed rebuild must not touch the last good index page"
+    );
+    assert!(
+        site.join("revealjs/dist/reveal.js").is_file(),
+        "the payload a failed rebuild never got to write is still in place"
+    );
+
+    // The repair converges: the same site dir, the same options, a valid deck again.
+    write(
+        &b_deck,
+        "---\ntheme: dracula\n---\n\n# Reference Deck B\n\nmk-sentinel-repaired\n\n\
+         ![Picture](img/pic.png)\n",
+    );
+    let outcome = build(&input, &site, false).expect("the repaired build succeeds");
+    assert_eq!(outcome.deck_count, FIXTURE_DECKS.len());
+    let repaired = page(&site.join("b.html"));
+    assert!(
+        repaired.contains("mk-sentinel-repaired"),
+        "the repaired page reflects the source: {repaired}"
+    );
+    assert!(
+        repaired.contains("revealjs/dist/theme/dracula.css"),
+        "the front matter theme is applied again: {repaired}"
+    );
+
+    // A warning is not an error: the build still commits (`--strict` is what escalates it, and the
+    // escalation is asserted below rather than assumed here).
+    write(
+        &input.join("a.md"),
+        "---\nheadline: a key this contract does not define\n---\n\n# Reference Deck A\n\n\
+         mk-sentinel-warned\n",
+    );
+    let outcome = build(&input, &site, false).expect("a warning does not block the build");
+    assert_eq!(
+        outcome.warnings_emitted, 1,
+        "the unknown front matter key is the build's one warning"
+    );
+    let warned = page(&site.join("a.html"));
+    assert!(
+        warned.contains("mk-sentinel-warned"),
+        "the page was committed despite the warning: {warned}"
+    );
+
+    // The same input under `--strict` stops at that warning and commits nothing, so the site keeps
+    // the pages the lenient build wrote (AAP 0.4.8).
+    let escalated = build(&input, &site, true).expect_err("--strict escalates the warning");
+    let text = escalated.to_string();
+    assert!(
+        matches!(escalated, MkslidesError::EscalatedWarning(_)),
+        "the escalation keeps the warning's text: {text}"
+    );
+    assert!(
+        text.contains("unknown front matter key 'headline'"),
+        "the escalated warning names the offending key: {text}"
+    );
+    assert!(
+        page(&site.join("a.html")).contains("mk-sentinel-warned"),
+        "a strict run that stops at a warning leaves the last good page in place"
+    );
+}
+
+#[test]
+fn discovery_skips_hidden_entries_and_the_site_dir() {
+    let workspace = TempDir::new().expect("a temporary directory for the tree");
+    let input = workspace.path().join("docs");
+    // The site dir lives inside the input, which is the documented layout: discovery must prune it,
+    // and the commit step empties it, so an earlier build's pages can never become decks.
+    let site = input.join("site");
+
+    for deck in ["visible.md", "sub/also-visible.md", "third.md"] {
+        write(&input.join(deck), "# A deck\n");
+    }
+    write(&input.join(".hidden/deck.md"), "# Hidden deck\n");
+    write(&input.join("sub/.draft.md"), "# Draft deck\n");
+    write(&site.join("ghost.md"), "# Ghost deck\n");
+
+    let outcome = build(&input, &site, false).expect("the build succeeds");
+    assert_eq!(
+        outcome.deck_count, 3,
+        "only the three visible decks are discovered"
+    );
+
+    for absent in [
+        "site/ghost.html",
+        ".hidden/deck.html",
+        "sub/.draft.html",
+        "ghost.html",
+        "deck.html",
+        "draft.html",
+    ] {
+        assert!(
+            !exists(&site.join(absent)),
+            "{absent} must not be built from a hidden entry or from the site dir"
+        );
+    }
+    let index = page(&site.join("index.html"));
+    for absent in [
+        "ghost",
+        "Ghost deck",
+        "Hidden deck",
+        "Draft deck",
+        ".hidden",
+        "draft",
+    ] {
+        assert!(
+            !index.contains(absent),
+            "the index lists nothing from a skipped entry: {index}"
+        );
+    }
+    for present in [
+        "href=\"visible.html\"",
+        "href=\"third.html\"",
+        "href=\"sub/also-visible.html\"",
+    ] {
+        assert!(index.contains(present), "{present} is listed: {index}");
+    }
+
+    // The reverse guard: an input that *is* the site dir, or lies inside it, would be deleted by
+    // the emptying step, so it is refused with D-14. `src/builder/mod.rs` owns this check and
+    // `src/cli.rs` repeats it for the command line; the pipeline is the one under test here.
+    let same = build(&site, &site, false).expect_err("an input that is the site dir is refused");
+    assert!(
+        matches!(same, MkslidesError::InputInsideSiteDir { .. }),
+        "{same}"
+    );
+    assert_eq!(
+        same.to_string(),
+        format!(
+            "input path {} is inside the site dir {}",
+            site.display(),
+            site.display()
+        )
+    );
+    let nested = build(&site.join("nested"), &site, false)
+        .expect_err("an input inside the site dir is refused");
+    assert!(
+        matches!(nested, MkslidesError::InputInsideSiteDir { .. }),
+        "{nested}"
+    );
+    assert!(
+        input.join("visible.md").is_file(),
+        "the sources survive every refusal"
+    );
+}
+
+#[test]
+fn discovery_sorts_by_bytes_of_the_relative_path() {
+    let workspace = TempDir::new().expect("a temporary directory for the tree");
+    let input = workspace.path().join("decks");
+    let site = workspace.path().join("site");
+
+    // The mixed case is the point: byte order puts every ASCII upper-case name before every
+    // lower-case one, which a case-insensitive or locale-aware sort would get wrong (NFR-7).
+    for deck in ["b.md", "a.md", "B.md", "Z.md", "c/d.md", "c/a.md"] {
+        write(&input.join(deck), &format!("# Deck {deck}\n"));
+    }
+
+    let outcome = build(&input, &site, false).expect("the build succeeds");
+    assert_eq!(outcome.deck_count, 6);
+
+    let index = page(&site.join("index.html"));
+    assert_in_order(
+        &index,
+        &[
+            "href=\"B.html\"",
+            "href=\"Z.html\"",
+            "href=\"a.html\"",
+            "href=\"b.html\"",
+            "href=\"c/a.html\"",
+            "href=\"c/d.html\"",
+        ],
+    );
+
+    // The deck set itself, from the tree rather than from directory iteration order.
+    let expected: Vec<String> = [
+        "B.html", "Z.html", "a.html", "b.html", "c/a.html", "c/d.html",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    assert_eq!(built_pages(&site), expected);
+}
+
+#[test]
+fn single_file_path_maps_to_name_html() {
+    let fixture = fixture_copy();
+    let deck = fixture.path().join("a.md");
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    let outcome = build(&deck, &site, false).expect("a single-file build succeeds");
+    assert_eq!(outcome.deck_count, 1, "the file is the only deck");
+
+    // DR-8: the page is named after the file, and the index page is still an index — a single-file
+    // build no longer overwrites it.
+    assert!(
+        exists(&site.join("a.html")),
+        "a file PATH maps to <name>.html at the site root"
+    );
+    assert_eq!(
+        built_pages(&site),
+        ["a.html".to_string()],
+        "one deck, one page, and no nested page anywhere"
+    );
+
+    let index = page(&site.join("index.html"));
+    assert!(
+        index.contains("href=\"a.html\""),
+        "the index links the one deck: {index}"
+    );
+    assert_eq!(
+        index.matches("<li>").count(),
+        1,
+        "the index lists exactly one deck: {index}"
+    );
+    assert!(
+        index.contains("<title>Reference</title>"),
+        "the index page kept its own title from the fixture config: {index}"
+    );
+    assert!(
+        !index.contains("data-markdown") && !index.contains("revealjs/dist/reveal.js"),
+        "the index page is the listing, not the deck page: {index}"
+    );
+}
+
+#[test]
+fn math_deck_links_katex_before_plugin_bundle() {
+    // `plugins` is a site-wide config key with no front matter counterpart (AAP 0.4.4, 0.4.5), so
+    // the math selection goes in the config file. A deck that carried it in its front matter would
+    // produce D-6 instead of a math deck.
+    let fixture = fixture_copy();
+    write(
+        &fixture.path().join(config::DEFAULT_CONFIG_FILE),
+        "index:\n  title: Reference\nplugins:\n  - markdown\n  - highlight\n  - notes\n  - math\n",
+    );
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    let outcome = build(fixture.path(), &site, false).expect("a math build succeeds");
+    assert_eq!(outcome.deck_count, FIXTURE_DECKS.len());
+
+    let deck = page(&site.join("a.html"));
+
+    // 1. The typesetter is loaded before the plugin that delegates to it (AAP 0.9.3, DR-22).
+    assert_in_order(
+        &deck,
+        &[
+            "revealjs/katex/katex.min.css",
+            "revealjs/katex/katex.min.js",
+            "revealjs/plugin/math/math.js",
+        ],
+    );
+
+    // 2. The plugin array registers the KaTeX typesetter, never the bare `RevealMath` factory — so
+    //    every occurrence of the global in the page is the `.KaTeX` one (PF-3).
+    let mut remainder = deck.as_str();
+    let mut occurrences = 0_usize;
+    while let Some(offset) = remainder.find("RevealMath") {
+        let after = &remainder[offset + "RevealMath".len()..];
+        assert!(
+            after.starts_with(".KaTeX"),
+            "every RevealMath in the page must be RevealMath.KaTeX: {deck}"
+        );
+        occurrences += 1;
+        remainder = after;
+    }
+    assert!(occurrences > 0, "the math plugin is registered: {deck}");
+    assert!(
+        deck.contains("plugins: [RevealMarkdown, RevealHighlight, RevealNotes, RevealMath.KaTeX]"),
+        "the initialize call names every configured plugin's global, in config order: {deck}"
+    );
+
+    // 3. The offline payload the page links actually exists under the site dir (PF-3): a link to a
+    //    file the build never wrote would leave the typesetter to fetch from a CDN.
+    for path in [
+        "revealjs/katex/katex.min.css",
+        "revealjs/katex/katex.min.js",
+        "revealjs/plugin/math/math.js",
+    ] {
+        assert!(
+            site.join(path).is_file(),
+            "{path} must be written into the site"
+        );
+    }
+
+    // 4. A build of the untouched fixture — default plugins, no math — links none of the three.
+    let plain = fixture_copy();
+    let plain_workspace = TempDir::new().expect("a temporary directory for the plain site");
+    let plain_site = plain_workspace.path().join("site");
+    build(plain.path(), &plain_site, false).expect("the default build succeeds");
+    let plain_deck = page(&plain_site.join("a.html"));
+    for absent in [
+        "revealjs/katex/katex.min.css",
+        "revealjs/katex/katex.min.js",
+        "revealjs/plugin/math/math.js",
+    ] {
+        assert!(
+            !plain_deck.contains(absent),
+            "a deck whose plugins exclude math links no {absent}: {plain_deck}"
+        );
+    }
+    assert!(
+        !plain_deck.contains("RevealMath"),
+        "the math global is absent when the plugin is not configured: {plain_deck}"
+    );
+
+    // Recorded cross-folder finding, deliberately not worked around here: reveal.js 5.2.1's KaTeX
+    // typesetter computes `baseUrl = options.local || 'https://cdn.jsdelivr.net/npm/katex'` and
+    // injects its own katex.min.css, katex.min.js and contrib/auto-render.min.js, so pre-linking
+    // the vendored files does not by itself prevent a CDN request; only a `katex.local` the plugin
+    // resolves does. The assertions above are exactly what AAP 0.9.3, DR-22 and PF-3 prescribe, so
+    // they are written as prescribed. Whether the emitted page supplies that `katex.local` is a
+    // `src`/`templates` concern, and weakening or skipping this case would hide it rather than fix
+    // it.
+}
