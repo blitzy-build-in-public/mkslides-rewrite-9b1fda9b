@@ -10,12 +10,31 @@
     `theme` and `highlight_theme` are the other two: the default template structure of AAP 0.9.3 gives both
     templates the same stylesheet sequence — reset, reveal, the theme, the highlight theme — so this page loads
     it too, from the site-level slides.theme and slides.highlight_theme, because front matter belongs to one
-    deck. The rest of that structure stops here: this page has no presentation root and the index variable table
-    defines no `plugins` or `revealjs_config`, so no reveal.js bundle, no plugin script and no
-    Reveal.initialize call is emitted on the listing.
+    deck. This page is a presentation root, because that is what makes the theme it links apply at all: `body`
+    carries `reveal-viewport` and the listing sits inside one `div class="reveal"`, the two structural hooks
+    the reveal.js runtime itself puts on a document and the two every rule of reveal.css and of the theme
+    stylesheet is scoped to. Without them reset.css's zero padding is the entire appearance — list markers
+    laid out off-screen and clipped, text flush to the viewport corner, and the theme's link colour and hover
+    rule unable to match. With them the theme supplies this page's typography, colours, background, list
+    indentation, paragraph spacing and link hover state, so the listing belongs to the same visual system as
+    the deck pages sharing its four stylesheets. The declarations this crate writes are two, and each earns
+    its place. `.reveal a { overflow-wrap: anywhere; }` wraps a title that has no break opportunity: the
+    reveal.js set breaks words only inside `.reveal pre` and `.reveal h1`..`.reveal h6`, so nothing in it
+    breaks such a title inside a listing link, and those stylesheets stay byte-identically vendored (NFR-3);
+    `anywhere` rather than `break-word` is deliberate, because the theme makes `.reveal ul` an inline-block and
+    only `anywhere` also shrinks its min-content width so the list box fits the viewport.
+    `.reveal ul { padding: var(--r-block-margin) 0; }` gives the list the block margin the theme already gives
+    a paragraph: the theme's `line-height: 1` makes each link's inline box taller than its line box, so without
+    it the first row sits six pixels above the viewport and its focus ring loses its top stroke, while the last
+    row's descenders run past the end of the scroll range — the definitions of "a rendered element outside the
+    viewport" this page exists to avoid. Neither declaration writes a colour, spacing, radius, shadow or
+    typography value of its own (AAP 0.8): the second takes its amount from the theme's own `--r-block-margin`
+    token, the same value the theme applies to `.reveal p`, so both listings share one spacing scale. The rest
+    of that structure still stops here: the index variable table defines no `plugins` or `revealjs_config`, so
+    no reveal.js bundle, no plugin script and no Reveal.initialize call is emitted on the listing.
     Compiled into the binary by src/assets.rs, rendered by src/builder/index.rs under minijinja with those
-    strict-undefined lookups and .html.j2 auto-escaping, and replaced wholesale by the user template named in
-    index.template. The path values the build composes — `base` and each entry's `url` — arrive from
+    strict-undefined lookups and the environment's auto-escaping, and replaced wholesale by the user template
+    named in index.template. The path values the build composes — `base` and each entry's `url` — arrive from
     src/builder/index.rs as safe strings, so every href carries the spelled path with no `&#x2f;` to decode,
     while `title`, `favicon`, `theme`, `highlight_theme` and each entry's `title` stay ordinary values and keep
     their auto-escaping, which is what stops a theme name from injecting into the attribute that names it. -#}
@@ -29,12 +48,15 @@
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
     <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
     <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
+    <style>.reveal a { overflow-wrap: anywhere; } .reveal ul { padding: var(--r-block-margin) 0; }</style>
 </head>
-<body>{% if slideshows %}
-    <ul>{% for s in slideshows %}
-        <li><a href="{{ base }}{{ s.url }}">{{ s.title }}</a></li>{% endfor %}
-    </ul>{% else %}
-    <p>No slideshows found. Add a Markdown file to the source directory and rebuild.</p>{% endif %}{% if live %}
+<body class="reveal-viewport">
+    <div class="reveal">{% if slideshows %}
+        <ul>{% for s in slideshows %}
+            <li><a href="{{ base }}{{ s.url }}">{{ s.title }}</a></li>{% endfor %}
+        </ul>{% else %}
+        <p>No slideshows found. Add a Markdown file to the source directory and rebuild.</p>{% endif %}
+    </div>{% if live %}
     <script src="{{ base }}__mkslides/live.js"></script>{% endif %}
 </body>
 </html>

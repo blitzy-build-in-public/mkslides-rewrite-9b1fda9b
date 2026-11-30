@@ -33,13 +33,17 @@
 //!
 //! # The stylesheets, and where the structure stops
 //!
-//! The page loads the same four stylesheets a deck page does — `reset.css`, `reveal.css`, the theme
-//! and the highlight theme, in that order — because AAP 0.9.3's default template structure gives
-//! both templates that sequence. The two names are the site-level `slides.theme` and
-//! `slides.highlight_theme`, since front matter belongs to one deck (AAP 0.4.5). The rest of that
-//! structure does not reach this page: the listing has no presentation root, and the index variable
-//! table defines no `plugins` or `revealjs_config`, so `reveal.js`, the plugin bundles and
-//! `Reveal.initialize` stay on deck pages.
+//! The page loads the four stylesheets AAP 0.9.3's default template structure fixes — `reset.css`,
+//! `reveal.css`, the theme and the highlight theme, in that order; a deck page carries those same
+//! four plus the face sheet DR-25 adds, and this listing links no sheet the sequence does not name,
+//! because it has no heading for that face to paint. The two names are the site-level
+//! `slides.theme` and `slides.highlight_theme`, since front matter belongs to one deck (AAP 0.4.5).
+//! The rest of that structure does not reach this page: the index variable table defines no
+//! `plugins` or `revealjs_config`, so `reveal.js`, the plugin bundles and `Reveal.initialize` stay
+//! on deck pages. The presentation root those stylesheets need is another matter, and the template
+//! supplies it: `body` carries `reveal-viewport` and the listing sits inside one `div class="reveal"`,
+//! which is what makes the theme's typography, background, list indentation and link states apply
+//! here instead of reset.css's zero padding alone.
 //!
 //! Nothing here touches the filesystem: the page is a `String` handed back to the caller, which
 //! writes it into the site tree. A rendering fault is the template diagnostic `D-12`, produced by
@@ -216,11 +220,13 @@ pub fn entry(title: &str, rel_source: &str, output_rel: &Path) -> SlideshowEntry
 /// `reveal.css`, the theme, then the highlight theme — so the listing emits it as well. They are the
 /// *site-level* `slides.theme` and `slides.highlight_theme` (AAP 0.4.4), never a deck's override:
 /// front matter belongs to one deck, and this page lists decks whose themes may each differ
-/// (AAP 0.4.5). The rest of that structure stops here, because this page has no presentation root
-/// and the index variable table defines no `plugins` or `revealjs_config`, so no `reveal.js`, no
-/// plugin bundle and no `Reveal.initialize` is emitted on it. Read literally, the "both templates"
-/// sentence would give the listing all of that; this is the reading that settles it, and the header
-/// of `templates/index.html.j2` states it in the template too.
+/// (AAP 0.4.5). The rest of that structure stops here, because the index variable table defines no
+/// `plugins` or `revealjs_config`, so no `reveal.js`, no plugin bundle and no `Reveal.initialize` is
+/// emitted on it. Read literally, the "both templates" sentence would give the listing all of that;
+/// this is the reading that settles it, and the header of `templates/index.html.j2` states it in the
+/// template too. The presentation root is a separate matter from the bundle: the template gives the
+/// page `body class="reveal-viewport"` and a `div class="reveal"` wrapper so the theme it links
+/// styles the listing, which needs no `reveal.js` at all.
 ///
 /// No deck-only markup input — `plugins`, `revealjs_config`, `markdown`, the three separators —
 /// appears here, so a template that asks for one fails with `D-12` instead of mistaking a site-wide
@@ -317,7 +323,7 @@ pub fn render_index(
 /// `&#x2f;`, and the page would no longer carry the spelled path the site was written at. `title`,
 /// `favicon`, `theme`, `highlight_theme`, each entry's `title` and `path`, and `live` carry author
 /// text — the two theme names are attribute values the author chose — so they stay ordinary values
-/// and the template's `.html.j2` auto-escaping still applies to them.
+/// and the environment's auto-escaping still applies to them.
 fn template_value(ctx: &IndexContext) -> Value {
     let mut context: BTreeMap<&'static str, Value> = BTreeMap::new();
     context.insert("title", Value::from(ctx.title.clone()));
@@ -701,7 +707,7 @@ mod tests {
     /// The listing carries the stylesheet sequence AAP 0.9.3's default template structure fixes —
     /// reset, reveal, the theme, the highlight theme — in that order, page-relative, with the names
     /// the config supplies, and it stops there: no `reveal.js` and no plugin bundle, because the
-    /// index has no presentation root.
+    /// index variable set defines no `plugins`.
     #[test]
     fn the_stylesheets_follow_the_default_template_structure() {
         let mut config = Config::default();
@@ -728,7 +734,7 @@ mod tests {
         }
         assert!(
             !page.contains("revealjs/dist/reveal.js"),
-            "the listing has no presentation root, so it loads no reveal.js: {page}"
+            "the listing loads no reveal.js bundle, whose plugins its variable set does not define: {page}"
         );
     }
 

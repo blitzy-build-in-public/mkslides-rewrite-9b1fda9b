@@ -515,11 +515,16 @@ fn numeric_reference(name: &str) -> Option<char> {
 /// The path is not compared, only the name: this build writes `revealjs/dist/theme/<name>.css` and
 /// upstream writes `mkslides-assets/reveal-js/dist/theme/<name>.css`, which is DR-13's difference.
 /// Exactly one such stylesheet must be linked, so a page that lost its theme link fails here rather
-/// than comparing absent against absent.
+/// than comparing absent against absent. A sheet under `theme/fonts/` is not a theme: this build
+/// links the vendored League Gothic face declaration beside the theme (DR-25), and counting it as a
+/// second theme would fail the comparison on a page that carries exactly one.
 fn theme_stem(page: &str, html: &str) -> String {
     let found: Vec<String> = hrefs(html)
         .into_iter()
-        .filter(|href| is_stylesheet(href) && href.to_ascii_lowercase().contains("/theme/"))
+        .filter(|href| {
+            let lowered = href.to_ascii_lowercase();
+            is_stylesheet(href) && lowered.contains("/theme/") && !lowered.contains("/theme/fonts/")
+        })
         .map(|href| stem(&href))
         .collect();
     exactly_one(page, "reveal.js theme", found)

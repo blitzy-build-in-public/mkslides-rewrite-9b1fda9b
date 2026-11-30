@@ -20,12 +20,20 @@
 //! (AAP 0.4.5) is `crate::config::frontmatter`'s, so a [`DeckSettings`] arrives at [`slide_context`]
 //! already resolved, `base` included.
 //!
-//! # Why the shipped templates are named `.html.j2`
+//! # Escaping follows the page role, not the template's name
 //!
-//! No custom auto-escape callback is installed: `minijinja`'s default escapes a template whose name
-//! ends in `.html`, `.htm` or `.xml` once a trailing `.j2`, `.jinja` or `.jinja2` is ignored, and it
-//! escapes nothing else (AAP 0.9.3, 0.10.2). The shipped names are therefore `slide.html.j2` and
-//! `index.html.j2`, so every ordinary value is HTML-escaped.
+//! [`environment`] installs an auto-escape callback that answers [`AutoEscape::Html`] for every
+//! template registered in it, so both pages this crate renders are HTML-escaped whatever their files
+//! are called (AAP 0.9.3, 0.10.2). `minijinja`'s own default would decide from the name alone: it
+//! strips a trailing `.j2`, `.jinja` or `.jinja2` and then escapes only `.html`, `.htm` and `.xml`.
+//! For a template the author named through `slides.template` or `index.template`, that would tie the
+//! escaping of author text to a file name the author chose, so `slides.template: deck.tmpl` would
+//! reach the page with a deck title — taken from the first `# ` line of third-party Markdown —
+//! rendered raw. Installing the callback removes the dependency: a user template gets the same
+//! guarantee as the shipped `slide.html.j2` and `index.html.j2` whatever it is named.
+//!
+//! Safe strings bypass escaping altogether, so the values this crate composed keep reaching the page
+//! as they were spelled (below), and a template that genuinely wants raw output keeps `|safe`.
 //!
 //! The two halves of every context are split by what produced a value, not by what it contains. A
 //! value the author supplied — `title`, `theme`, `highlight_theme`, `favicon`, the three separators
@@ -51,7 +59,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use minijinja::{Environment, Error as MinijinjaError, UndefinedBehavior, Value};
+use minijinja::{AutoEscape, Environment, Error as MinijinjaError, UndefinedBehavior, Value};
 
 use crate::assets;
 use crate::config::frontmatter::DeckSettings;
@@ -61,12 +69,12 @@ use crate::error::MkslidesError;
 /// Name the embedded deck template is registered under, and the name D-12 prints for it (AAP 0.9.3).
 ///
 /// The `templates/` prefix matches the path the file has in the repository, so the diagnostic shows
-/// a path a reader can open; the `.html.j2` suffix is what makes `minijinja`'s default auto-escape
-/// apply (module documentation).
+/// a path a reader can open. Escaping does not depend on the `.html.j2` suffix: [`environment`]
+/// escapes every template it registers (module documentation).
 pub const SLIDE_TEMPLATE_NAME: &str = "templates/slide.html.j2";
 
 /// Name the embedded index template is registered under, and the name D-12 prints for it
-/// (AAP 0.9.3). Escaped for the same `.html.j2` reason as [`SLIDE_TEMPLATE_NAME`].
+/// (AAP 0.9.3). Escaped by the environment like [`SLIDE_TEMPLATE_NAME`], not by its suffix.
 pub const INDEX_TEMPLATE_NAME: &str = "templates/index.html.j2";
 
 /// The `revealjs` key the template must not see inside its `revealjs_config` (AAP 0.9.3).
@@ -263,6 +271,11 @@ pub fn configured_template_paths(config: &Config, config_dir: Option<&Path>) -> 
 
 /// Builds the `minijinja` environment with both templates registered (AAP 0.9.3).
 ///
+/// Auto-escaping is installed here rather than left to `minijinja`'s default, which keys on the
+/// template's name: every page this crate renders is HTML, and a user template is named by the
+/// author, so the callback answers [`AutoEscape::Html`] for all of them (module documentation).
+/// Safe strings bypass escaping, so the values this crate composed still reach the page as spelled.
+///
 /// Undefined variables are fatal: [`UndefinedBehavior::Strict`] makes a template that reads a
 /// variable the context does not carry the D-12 error the contract requires, rather than silently
 /// rendering an empty string.
@@ -277,6 +290,8 @@ pub fn configured_template_paths(config: &Config, config_dir: Option<&Path>) -> 
 /// not parse.
 pub fn environment(templates: &Templates) -> Result<Environment<'_>, MkslidesError> {
     let mut env = Environment::new();
+    // Escaping is a property of the page, not of the name the author gave the template.
+    env.set_auto_escape_callback(|_| AutoEscape::Html);
     env.set_undefined_behavior(UndefinedBehavior::Strict);
 
     for kind in [TemplateKind::Slide, TemplateKind::Index] {
@@ -447,9 +462,10 @@ pub fn revealjs_config_json(map: &RevealjsMap) -> Result<String, MkslidesError> 
 /// `markdown`, `revealjs_config` and each plugin's `script` and support paths — is a safe string, so
 /// the page carries it spelled as the payload was written: an escaped path would write every `/` as
 /// `&#x2f;`. Everything the author supplied — `title`, `theme`, `highlight_theme`, `favicon` and the
-/// three separators — stays an ordinary value and is escaped by the template's `.html.j2`
-/// auto-escaping, which is what a template therefore needs no `|safe` filter of its own to get, and
-/// what keeps an unbundled theme name from injecting into the attribute that names it.
+/// three separators — stays an ordinary value and is escaped by the environment's auto-escaping
+/// (see [`environment`]), whatever the template is named, which is what a template therefore needs
+/// no `|safe` filter of its own to get, and what keeps an unbundled theme name from injecting into
+/// the attribute that names it.
 ///
 /// `body` is embedded exactly as given — the template owns the `<textarea>` and its column zero —
 /// because indentation added here would become part of the author's Markdown.
@@ -581,6 +597,26 @@ mod tests {
         let templates = Templates::resolve(config, None).expect("the embedded templates resolve");
         let env = environment(&templates).expect("the embedded templates parse");
         let ctx = slide_context(settings, config, favicon, body, live).expect("the context builds");
+        render_deck(&env, &templates, &ctx).expect("the deck page renders")
+    }
+
+    /// Renders a user-owned deck template called `name` with the deck context built from `body`.
+    ///
+    /// The template prints the two author-supplied values a deck page carries and nothing else, so
+    /// every `<`, `&`, `"` or `'` in the output came from a value the template escaped.
+    fn render_user_slide(dir: &TempDir, name: &str, config: &Config, body: &str) -> String {
+        let template = dir.path().join(name);
+        fs::write(
+            &template,
+            r#"<title>{{ title }}</title><body data-theme="{{ theme }}">"#,
+        )
+        .expect("the template is written");
+        let mut config = config.clone();
+        config.slides.template = Some(template.clone());
+        let settings = settings_for(&config, body);
+        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        let env = environment(&templates).expect("the user template parses");
+        let ctx = slide_context(&settings, &config, None, body, false).expect("the context builds");
         render_deck(&env, &templates, &ctx).expect("the deck page renders")
     }
 
@@ -807,6 +843,58 @@ mod tests {
         .expect("the template renders");
 
         assert_eq!(rendered, "<p>&lt;script&gt;</p><pre><section></pre>");
+    }
+
+    #[test]
+    fn a_user_template_escapes_the_author_supplied_values_whatever_its_name() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut config = Config::default();
+        config.slides.theme = "a\"b'c&d".to_owned();
+        // The deck title is the text of the first `# ` line, so third-party Markdown chooses it.
+        let body = "# <script>alert(1)</script>\n";
+        let escaped = "<title>&lt;script&gt;alert(1)&lt;&#x2f;script&gt;</title>\
+                       <body data-theme=\"a&quot;b&#x27;c&amp;d\">";
+
+        // `deck.tmpl` is the name the defect is reported through: not html-ish, so `minijinja`'s
+        // default callback would escape nothing and the title would reach the page raw. The other
+        // names prove the guarantee holds for any name the author picks, `deck` with none included.
+        for name in [
+            "deck.tmpl",
+            "deck.j2",
+            "deck.jinja2",
+            "deck.html.j2",
+            "deck",
+        ] {
+            let page = render_user_slide(&dir, name, &config, body);
+
+            assert_eq!(page, escaped, "`{name}` did not escape the author's values");
+            assert!(
+                !page.contains("<script"),
+                "an author value reached the page of `{name}` raw: {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escaped_author_value_leaves_the_crate_composed_paths_unescaped() {
+        let config = Config::default();
+        let body = "# a<b>c & d\"e'f\n";
+        let settings = settings_for(&config, body);
+
+        let page = render_embedded_slide(&config, &settings, None, body, false);
+
+        assert!(
+            page.contains("<title>a&lt;b&gt;c &amp; d&quot;e&#x27;f</title>"),
+            "the deck title must be escaped: {page}"
+        );
+        assert!(
+            page.contains(r#"<script src="revealjs/plugin/markdown/markdown.js"></script>"#),
+            "a crate-composed path must stay spelled with plain `/`: {page}"
+        );
+        assert!(
+            !page.contains("&#x2f;"),
+            "a safe value was escaped along with the author's: {page}"
+        );
     }
 
     #[test]

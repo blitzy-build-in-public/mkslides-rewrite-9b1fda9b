@@ -85,7 +85,10 @@ overlay in the window, and the next successful rebuild clears both.
 
 stdout is deliberately empty on a successful run, so the tool composes in scripts. Every diagnostic goes to
 stderr, one line each, prefixed `warning: ` or `error: `, and names the file, path, template or plugin you have
-to change.
+to change. A wrapper script should match those two prefixes rather than treating any non-empty stderr as a
+failure, because a successful `serve` can also carry unprefixed text from the graphics stack: on a host that has
+no DRI3 it writes the `libEGL` lines described under Platform requirements. `build` never initialises GTK, so it
+never prints them.
 
 ### Not provided
 
@@ -225,6 +228,73 @@ outside `PATH` is a warning and is not copied, because its destination would fal
 Every link a generated page carries is relative to the page itself, so a built site works from `file://`, from
 the preview window and from any static host, with no configuration.
 
+## Slide size and clipped content
+
+reveal.js lays a deck out on a fixed logical canvas and scales that whole canvas to the window, and the tool
+changes neither half of that. The default canvas is 960 × 700 CSS px with a 4% margin around the slide, and the
+canvas is scaled as one unit, never below 20% of its size. Only the canvas is scaled: text wraps to the canvas
+width and nothing reflows to the window, so the window decides how large a deck is drawn, never how much it can
+hold. At a 1440 × 900 window the default canvas was drawn at 1.234 times its logical size.
+
+A slide that needs more room than the canvas has loses the rest of it, and nothing scrolls. `html`,
+`.reveal-viewport` and `.reveal` all set `overflow: hidden` in the vendored stylesheet, so a deck page has no
+scrollbar, and the one programmatic scroll reveal.js clamps is reset again about a second later. Two
+measurements, both taken at that window on decks built out of ordinary Markdown:
+
+- A slide whose content measured 2356 px tall inside the canvas was drawn 2908 px tall, so the fenced code block
+  that followed began 1495 px below the fold and not one of its 44 lines could be seen.
+- A six-column table laid itself out 1097 px wide, and 41.75 px of it — about a fifth of its sixth column — was
+  cut off the right edge, out of reach.
+
+What to do about a slide that does not fit is the author's decision, and nothing in the tool warns about one. The
+levers are the `revealjs` map in the configuration or in a deck's front matter, and the slide separator.
+
+- **Enlarge the canvas.** `revealjs: {width: N, height: M}`, in `mkslides.yml` under the top-level `revealjs` key
+  or in a deck's front matter, sets the logical canvas before it is scaled. Raising only `width` to 1280 brought
+  that table fully inside the window, with about 29 px of clearance at each side and none of its 60 cells clipped,
+  while the vertical overflow was left as it was. That width together with `height: 1200` left the same table
+  259 px clear of each window edge and removed every clip on a long-heading deck, where a 76-character heading had
+  pushed the paragraph's tail 55 px and both bullets 215 px past the bottom edge at the default canvas and all of
+  it then sat inside, with 268 px of clearance below the paragraph. The trade is that a larger canvas is scaled
+  down further, so everything on the deck is drawn smaller.
+- **`height` on its own adds room, up to the height it names.** It sets the logical canvas taller before it is
+  scaled — 700 px to 1200 px, say — so content that fits inside the taller canvas no longer overflows it, and
+  `width` can stay at its 960 default. `revealjs: {height: 1200}` alone scaled the canvas to 0.72 where the default
+  canvas was scaled to 1.234, and put a long-heading deck's paragraph tail and both bullets inside the window where
+  the default canvas had left them past the bottom edge. Content taller than the height it names still overflows:
+  the 2356 px table-and-fence slide above was drawn 1696 px tall at `height: 1200`, still taller than the window,
+  with not one of its 44 fence lines visible. The whole canvas is scaled to the window, so the taller one is drawn
+  smaller and the deck with it.
+- **Split the slide, or trim it.** Content that does not fit belongs on a slide of its own: put a long fenced
+  code block after a `---` separator, break a wide table in two, or shorten the text. A fence moved onto a slide
+  of its own is then wholly inside the window instead of clipped away, but the theme stylesheets cap a code
+  block at 400 px and give it a scroll area of its own, so a fence longer than the block can show is read by
+  scrolling inside the code block — 14 lines at a time at the default canvas.
+
+## The deck's navigation controls
+
+The arrows in the corner of a deck are reveal.js's own `<button>` elements, drawn by the stylesheet this tool
+ships unchanged. The crate writes no styling for them and every vendored stylesheet is mirrored byte-identically
+to the reveal.js release, so how the controls look and how they report state is upstream's presentation rather
+than a choice made here. The deck's only keyboard-focusable control is one of them, and four things about it are
+worth knowing:
+
+- **Focus paints nothing.** A control that holds keyboard focus matches `:focus-visible`, and its computed outline
+  is still `none` with `outline-width: 0px`, there is no box-shadow, the background stays transparent, and a
+  focused frame is pixel-identical to an unfocused one. WCAG 2.4.7 (Focus Visible) is not met on a deck page.
+- **A press is nearly invisible.** Hovering a control opens its chevron from 45° to 40°, and holding the button
+  down closes it to 36° — a 4° change — with no change to colour, background or opacity.
+- **An unavailable direction disappears.** When a direction cannot be taken — forward on the last slide, for
+  example — reveal.js marks the control `disabled` and draws it at `opacity: 0` and `visibility: hidden`. It
+  vanishes rather than showing a disabled state: there is no dimmed control to see, the button carries no
+  `aria-disabled`, and it leaves the accessibility tree, so nothing tells a screen reader that the direction is
+  unavailable.
+- **Navigation itself is unaffected.** The keyboard drives the whole deck: the arrow keys and Space move between
+  slides, Home and End jump to the first and last, `Esc` opens and closes the slide overview, `f` goes fullscreen
+  and `s` opens the speaker view. reveal.js's own `?showNotes=true` URL adds the in-page speaker-notes panel to a
+  deck that carries notes, and leaves it hidden on a deck with none; `?print-pdf` gives the print pagination, every
+  slide wrapped in a `.pdf-page`.
+
 ## Offline payload and network behaviour
 
 A built site is self-contained: every file `mkslides` writes lands inside the site directory, and
@@ -236,7 +306,7 @@ themes asks the reader's browser for a network resource.
 
 The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` and the vendored KaTeX
 0.16.47 tree written to `<site>/revealjs/katex/`, each mirrored exactly as it is committed under
-`vendor/`. Two consequences matter for a deck whose `plugins` include `math`:
+`vendor/`. Three consequences matter for a deck whose `plugins` include `math`:
 
 - The deck page pre-links `revealjs/katex/katex.min.css` and `revealjs/katex/katex.min.js`, so those
   two files and the `fonts/` they reference also sit at the root of `<site>/revealjs/katex/`, beside
@@ -248,6 +318,11 @@ The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` a
   requests are served from `<site>/revealjs/katex/dist/…` and math typesets with no network.
   `vendor/katex/dist/contrib/auto-render.min.js` is part of the payload for exactly that reason: the
   plugin requests it unconditionally and abandons typesetting when it cannot load.
+- The vendored typesetter is KaTeX 0.16.47 alone: the payload carries no KaTeX extension module, so an
+  `extensions` entry in an author's `katex` map cannot be served offline. The deck page drops an own
+  `extensions` property from the merged katex options — the rest of the map still applies — and
+  reports it once on the console, naming `katex.extensions`, so math still typesets with the vendored
+  KaTeX alone rather than not at all.
 
 Eight of the fifteen bundled theme stylesheets — `beige`, `blood`, `league`, `moon`, `night`,
 `simple`, `sky` and `solarized` — carry eleven top-level
@@ -257,7 +332,12 @@ mirrored byte-identically into each site, so the imports cannot be rewritten wit
 identity. A deck using one of those eight themes therefore asks the reader's browser for Google
 Fonts; with no network the page still renders, and text falls back to the font stack the theme
 itself declares. The other seven bundled themes make no external request, and no other file in a
-built site requests a network location when the shipped plugins are used as configured.
+built site requests a network location when the shipped plugins are used as configured. The one face
+that is delivered from the payload instead of being left to the reader's machine is League Gothic:
+`dracula` names it in `--r-heading-font` and imports no face for it, so every deck page links the
+vendored `revealjs/dist/theme/fonts/league-gothic/league-gothic.css` beside its theme stylesheet — a
+sheet that only declares an `@font-face`, so a theme that never names the family pays one extra
+request for a file it does not use and paints nothing differently.
 
 ## Platform requirements
 
@@ -274,6 +354,18 @@ what to install, and exits 1.
 On Linux the binary links `libwebkit2gtk-4.1` and `libgtk-3` dynamically, so a machine with neither aborts in
 the dynamic loader before `main` runs and cannot print that guidance line. Install `libwebkit2gtk-4.1-0` and
 `libgtk-3-0` on Debian or Ubuntu, or `webkit2gtk4.1` and `gtk3` on Fedora, in that case.
+
+On a host with no DRI3-capable graphics device — a headless CI runner, or a container without `/dev/dri` —
+`serve`'s WebKitGTK and EGL stack writes these two lines to stderr while the window is being created, before any
+page appears:
+
+```text
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+```
+
+They come from the graphics stack rather than from `mkslides`: the run still succeeds, exits 0 with stdout empty,
+and draws the window through software rasterisation.
 
 ## Behaviour worth knowing
 

@@ -68,8 +68,11 @@
     if (!overlay) {
       overlay = document.createElement("pre");
       overlay.id = OVERLAY_ID;
+      // role="alert" alone states how this is announced: the role already carries
+      // aria-live="assertive" and aria-atomic="true", and the message below is only ever
+      // replaced as text, so setting aria-live here would restate the role with a second
+      // rule while aria-atomic stayed the property that decides the announcement.
       overlay.setAttribute("role", "alert");
-      overlay.setAttribute("aria-live", "assertive");
       if (document.body) {
         document.body.appendChild(overlay);
       }

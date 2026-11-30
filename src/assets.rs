@@ -56,12 +56,13 @@ pub const LIVE_CLIENT_PATH: &str = "__mkslides/live.js";
 
 /// Default deck template, compiled into the binary (`AAP` 0.9.3, 0.13.1).
 ///
-/// The `.html.j2` name is deliberate: it is what `minijinja`'s default auto-escape callback keys on,
-/// and it ignores the trailing `.j2` (`AAP` 0.9.3, 0.10.2).
+/// The `.html.j2` name is the path the file has in the repository (`AAP` 0.10.2); escaping does not
+/// depend on it, because `crate::builder::render::environment` escapes every template it registers,
+/// whatever the author called a user replacement.
 pub const SLIDE_TEMPLATE: &str = include_str!("../templates/slide.html.j2");
 
-/// Default index template, compiled into the binary (`AAP` 0.9.3, 0.13.1). Escaped for the same
-/// `.html.j2` reason as [`SLIDE_TEMPLATE`].
+/// Default index template, compiled into the binary (`AAP` 0.9.3, 0.13.1). Escaped by the same
+/// environment as [`SLIDE_TEMPLATE`], not by its suffix.
 pub const INDEX_TEMPLATE: &str = include_str!("../templates/index.html.j2");
 
 /// The live-reload client source, written to [`LIVE_CLIENT_PATH`] by [`write_live_client`] (`FR-10`).

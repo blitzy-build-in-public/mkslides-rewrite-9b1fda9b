@@ -6,18 +6,32 @@
    from that style-free, semantic page, and it is load-bearing: it is reveal.js's mandatory
    presentation root, without which Reveal.initialize throws rather than initialising a deck. Those
    two are the only class attributes this crate emits.
+   The page links the vendored League Gothic face sheet after the theme stylesheet because a theme
+   supplies its heading family through `--r-heading-font` and the `dracula` sheet, alone among the
+   themes that name League Gothic, imports no face for it — without the link those headings render
+   in a system fallback although the payload carries the face.
    The initialize call supplies `katex.local` because reveal.js 5.2.1's math plugin resolves its
    typesetter from that config key (falling back to cdn.jsdelivr.net) and appends `/dist/…` to it,
    never reusing a pre-linked KaTeX. That base is a default and not a replacement: an author `katex`
-   map in `revealjs` (config file or front matter) merges over it, so a map that sets another katex
-   option, `extensions` say, keeps the vendored typesetter, and an author's own `katex.local` still
-   wins over the default; a `katex` value that is not a map holds no katex options, so it takes the
-   default as well, which is also how the plugin itself reads such a value. The merge is explicit
-   because `Object.assign` is shallow, so assigning a whole `katex` key would drop the base.
+   map in `revealjs` (config file or front matter) merges over it, so an author's own `katex.local`
+   still wins over the default and every other option the map sets reaches the plugin; a `katex`
+   value that is not a map holds no katex options, so it takes the default as well, which is also
+   how the plugin itself reads such a value. The merge is explicit because `Object.assign` is
+   shallow, so assigning a whole `katex` key would drop the base. The vendored KaTeX carries the
+   typesetter and the auto-render build the plugin requests, and no extension module: an
+   `extensions` entry naming `mhchem` makes the plugin queue `/dist/contrib/mhchem.min.js` beside
+   them, which this payload cannot serve, and because the plugin awaits that queue with no `.catch`
+   the rejection leaves the deck with no math typeset at all. An own `extensions` property is
+   therefore dropped from the merged options, and reported once on the console, before the plugin
+   reads them — so the rest of the author's map still applies and the deck typesets with the
+   vendored KaTeX alone.
    `revealjs_config` is written with `<`, `>` and `&` as the JSON escapes `\u003c`, `\u003e` and
-   `\u0026` because a script body is raw text where HTML auto-escaping cannot apply, and `base` —
-   one of this template's own values, `""` or one `../` per directory level — is exempted from
-   that escaping for the same reason: an entity-encoded slash would corrupt it.
+   `\u0026` because a script body is raw text where HTML auto-escaping cannot apply. That
+   transformation of `revealjs_config` is the whole of this script's raw-text protection: `base`
+   needs none of it, because it arrives from src/builder/render.rs as a safe string, so the
+   auto-escaping leaves it untouched and the value is emitted plainly — a `{% autoescape false %}`
+   region over it would add a second, weaker escaping rule beside the page's own and suppress the
+   only escaping that value would otherwise get.
    The path values the build composes — `base`, each plugin's `script`, its `support_styles` and its
    `support_scripts` — arrive from src/builder/render.rs as safe strings, so every attribute carries
    the path the payload was written at, spelled with plain `/` and with no entity reference left for
@@ -33,6 +47,12 @@
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reset.css">
     <link rel="stylesheet" href="{{ base }}revealjs/dist/reveal.css">
     <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/{{ theme }}.css">
+    {# The theme sheet names a heading family through `--r-heading-font`, and it need not import the
+       face: `dracula` declares `League Gothic, Impact, sans-serif` and imports nothing, where beige,
+       league, moon and solarized import this very sheet. The payload ships and mirrors it, so the
+       page links it here for every theme — a sheet that only declares an `@font-face` costs a theme
+       that never names the family one 200 request and changes nothing it paints. -#}
+    <link rel="stylesheet" href="{{ base }}revealjs/dist/theme/fonts/league-gothic/league-gothic.css">
     <link rel="stylesheet" href="{{ base }}revealjs/plugin/highlight/{{ highlight_theme }}.css">
 </head>
 <body>
@@ -46,12 +66,18 @@
     <script src="{{ base }}{{ script }}"></script>{% endfor %}
     <script src="{{ base }}{{ plugin.script }}"></script>{% endfor %}
     <script>
-      var mkslidesKatexLocal = "{% autoescape false %}{{ base }}{% endautoescape %}revealjs/katex";
+      var mkslidesKatexLocal = "{{ base }}revealjs/katex";
       var mkslidesConfig = {{ revealjs_config|replace("<", "\\u003c")|replace(">", "\\u003e")|replace("&", "\\u0026") }};
       var mkslidesAuthorKatex = mkslidesConfig.katex;
       var mkslidesKatex = mkslidesAuthorKatex && typeof mkslidesAuthorKatex === "object" && !Array.isArray(mkslidesAuthorKatex)
         ? Object.assign({ local: mkslidesKatexLocal }, mkslidesAuthorKatex)
         : { local: mkslidesKatexLocal };
+      if (Object.prototype.hasOwnProperty.call(mkslidesKatex, "extensions")) {
+        delete mkslidesKatex.extensions;
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn("mkslides: dropped katex.extensions, the vendored KaTeX ships no extension module");
+        }
+      }
       Reveal.initialize(Object.assign({}, mkslidesConfig, { katex: mkslidesKatex, plugins: [{% for plugin in plugins %}{{ plugin.name }}{% if not loop.last %}, {% endif %}{% endfor %}] }));
     </script>{% if live %}
     <script src="{{ base }}__mkslides/live.js"></script>{% endif %}

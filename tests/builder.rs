@@ -8,10 +8,15 @@
 //! 0.4.6): which files become decks, which are skipped, what each page is called, and the byte
 //! order the index inherits (`NFR-7`).
 //!
-//! The one case that also touches the payload is [`math_deck_links_katex_before_plugin_bundle`]: it
-//! asserts the plugin support-asset order of `AAP` 0.9.3 and `DR-22`, and the `RevealMath.KaTeX`
-//! registration `PF-3` names, because a bare `RevealMath` would hand `Reveal.initialize` the plugin
-//! factory instead of a plugin.
+//! Four cases also touch the payload. [`math_deck_links_katex_before_plugin_bundle`] asserts the
+//! plugin support-asset order of `AAP` 0.9.3 and `DR-22`, and the `RevealMath.KaTeX` registration
+//! `PF-3` names, because a bare `RevealMath` would hand `Reveal.initialize` the plugin factory
+//! instead of a plugin. [`every_deck_page_links_the_league_gothic_face_sheet`] covers the face sheet
+//! `DR-25` links beside the theme stylesheet,
+//! [`math_deck_spells_the_katex_local_base_plainly_at_each_depth`] covers the page-relative
+//! `katex.local` the math plugin resolves its typesetter from, and
+//! [`an_author_katex_extensions_list_is_dropped_in_the_page_and_reported`] covers the one author
+//! katex option this payload cannot honour.
 //!
 //! Two cases pin the reserved destinations of `DR-24` end to end:
 //! [`a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives`] and
@@ -781,4 +786,288 @@ fn math_deck_links_katex_before_plugin_bundle() {
     // they are written as prescribed. Whether the emitted page supplies that `katex.local` is a
     // `src`/`templates` concern, and weakening or skipping this case would hide it rather than fix
     // it.
+}
+
+/// The listing page is a reveal.js presentation root, so the theme and stylesheets it links can style it.
+///
+/// The three index-page findings share this one cause, and each needs a different hook. Without
+/// `class="reveal-viewport"` on `<body>` and a `div class="reveal"` around the listing, every rule of
+/// `reveal.css` and of the theme stylesheet is scoped away and reset.css's zero padding is the whole
+/// appearance — markers laid out off-screen and clipped, text flush to the viewport corner
+/// (w039-I1-index-no-theme-hook), and no rule styles or hovers a listing link, so hover changes
+/// nothing but the cursor (w039-I2-index-no-hover-state). The declarations this crate writes are
+/// the other half. `.reveal a { overflow-wrap: anywhere; }` keeps a title with no break opportunity
+/// inside the viewport (w039-I3-unbreakable-title-overflow): the vendored stylesheets break words
+/// only in `.reveal pre` and the headings and stay byte-identical (NFR-3), so the rule cannot live
+/// there. `.reveal ul { padding: var(--r-block-margin) 0; }` gives the list the block margin the
+/// theme gives a paragraph, because the theme's `line-height: 1` makes a link's inline box taller
+/// than its line box: without it the first row sits six pixels above the viewport, its focus ring
+/// losing its top stroke, and the last row's descenders run past the end of the scroll range
+/// (w039-I1). Neither takes a value of its own — the second reads the theme's `--r-block-margin`
+/// token — and neither is a colour, radius or shadow.
+///
+/// The hooks are asserted in both states because the two are separate template branches, and the
+/// listing contract of AAP 0.9.4 — every deck link inside the wrapper, the empty-state message in
+/// place of the list — is only meaningful inside the root. The theme itself supplies the typography,
+/// colour, background, list indentation, paragraph spacing and link hover state (AAP 0.8), and the
+/// four stylesheet links stay the sequence AAP 0.9.3 fixes.
+#[test]
+fn index_page_emits_the_reveal_presentation_root_in_both_states() {
+    let workspace = TempDir::new().expect("a temporary directory for both states");
+    let site = workspace.path().join("site");
+
+    let input = workspace.path().join("decks");
+    for deck in ["a.md", "b.md", "sub/c.md"] {
+        write(&input.join(deck), &format!("# Deck {deck}\n"));
+    }
+    build(&input, &site, false).expect("the populated build succeeds");
+    let populated = page(&site.join("index.html"));
+
+    let hooks = [
+        "<body class=\"reveal-viewport\">",
+        "<div class=\"reveal\">",
+        ".reveal a { overflow-wrap: anywhere; }",
+        ".reveal ul { padding: var(--r-block-margin) 0; }",
+    ];
+    for hook in hooks {
+        assert!(
+            populated.contains(hook),
+            "the listing must carry {hook}: {populated}"
+        );
+    }
+
+    let root = populated
+        .find("<div class=\"reveal\">")
+        .expect("the presentation root is present");
+    let close = populated
+        .find("</div>")
+        .unwrap_or_else(|| panic!("the presentation root is not closed: {populated}"));
+    for href in ["href=\"a.html\"", "href=\"b.html\"", "href=\"sub/c.html\""] {
+        let found = populated
+            .find(href)
+            .unwrap_or_else(|| panic!("{href} is absent from the listing: {populated}"));
+        assert!(
+            root < found && found < close,
+            "{href} must sit inside the presentation root, found at {found} between {root} and {close}: {populated}"
+        );
+    }
+
+    // The empty state is the other branch of the same template: it carries the same root, and the
+    // message D-15 fixes takes the list's place inside it (AAP 0.9.4).
+    let empty_input = workspace.path().join("empty");
+    fs::create_dir_all(&empty_input).expect("an input directory with no decks");
+    let empty_site = workspace.path().join("empty-site");
+    build(&empty_input, &empty_site, false).expect("the empty build succeeds");
+    let empty = page(&empty_site.join("index.html"));
+
+    for hook in hooks {
+        assert!(
+            empty.contains(hook),
+            "the empty listing must carry {hook}: {empty}"
+        );
+    }
+    let root = empty
+        .find("<div class=\"reveal\">")
+        .expect("the presentation root is present");
+    let close = empty
+        .find("</div>")
+        .unwrap_or_else(|| panic!("the presentation root is not closed: {empty}"));
+    let message = "No slideshows found. Add a Markdown file to the source directory and rebuild.";
+    let found = empty
+        .find(message)
+        .unwrap_or_else(|| panic!("the empty-state message is absent: {empty}"));
+    assert!(
+        root < found && found < close,
+        "the empty-state message must sit inside the presentation root: {empty}"
+    );
+    assert!(
+        !empty.contains("<li>"),
+        "the empty state shows the message instead of a list: {empty}"
+    );
+}
+
+#[test]
+fn every_deck_page_links_the_league_gothic_face_sheet() {
+    // The vendored `dracula` theme — `b.md`'s front-matter theme — declares
+    // `--r-heading-font: League Gothic, Impact, sans-serif` and imports no face for it, where beige,
+    // league, moon and solarized import the sheet this build ships. Without a link the headings
+    // render in a system fallback although the payload carries the face, so the page links it
+    // itself (DR-25), page-relatively like every other payload file (`AAP` 0.3.2, 0.4.6).
+    const FACE_SHEET: &str = "revealjs/dist/theme/fonts/league-gothic/league-gothic.css";
+    let fixture = fixture_copy();
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    build(fixture.path(), &site, false).expect("the build succeeds");
+
+    // A root deck reaches the sheet at the site-relative path and a nested one at the same path
+    // behind its own `../`, which is the only difference the page's depth may make.
+    for (page_name, href) in [
+        ("a.html", FACE_SHEET),
+        ("b.html", FACE_SHEET),
+        (
+            "sub/c.html",
+            "../revealjs/dist/theme/fonts/league-gothic/league-gothic.css",
+        ),
+    ] {
+        let html = page(&site.join(page_name));
+        assert!(
+            html.contains(&format!("<link rel=\"stylesheet\" href=\"{href}\">")),
+            "{page_name} must link the face sheet at {href}: {html}"
+        );
+        assert!(
+            !html.contains("&#x2f;"),
+            "{page_name} spells every composed path with plain `/` ({html})"
+        );
+    }
+
+    // The link sits immediately after the theme stylesheet, so the reset, reveal and theme sequence
+    // of `AAP` 0.9.3 is unchanged and the face sheet follows the theme that names the family.
+    let root = page(&site.join("a.html"));
+    assert_in_order(
+        &root,
+        &[
+            "revealjs/dist/reset.css",
+            "revealjs/dist/reveal.css",
+            "revealjs/dist/theme/black.css",
+            FACE_SHEET,
+            "revealjs/plugin/highlight/monokai.css",
+        ],
+    );
+
+    // The link resolves offline: the sheet is mirrored into the site, with every face it names.
+    for artefact in [
+        FACE_SHEET,
+        "revealjs/dist/theme/fonts/league-gothic/league-gothic.woff",
+        "revealjs/dist/theme/fonts/league-gothic/league-gothic.ttf",
+        "revealjs/dist/theme/fonts/league-gothic/league-gothic.eot",
+    ] {
+        assert!(
+            site.join(artefact).is_file(),
+            "{artefact} must be in the built site, or the page's link is dead"
+        );
+    }
+}
+
+#[test]
+fn math_deck_spells_the_katex_local_base_plainly_at_each_depth() {
+    // The math plugin appends `/dist/katex.min.css`, `/dist/katex.min.js` and
+    // `/dist/contrib/auto-render.min.js` to `katex.local` and asks the browser to load them, so the
+    // value has to be the page-relative payload path spelled with plain `/`: an entity-encoded
+    // separator would be a literal `&#x2f;` in the path the browser resolves, and a root-absolute
+    // one would leave the site.
+    let fixture = fixture_copy();
+    write(
+        &fixture.path().join(config::DEFAULT_CONFIG_FILE),
+        "index:\n  title: Reference\nplugins:\n  - markdown\n  - highlight\n  - notes\n  - math\n",
+    );
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    build(fixture.path(), &site, false).expect("a math build succeeds");
+
+    for (page_name, literal) in [
+        ("a.html", "\"revealjs/katex\""),
+        ("b.html", "\"revealjs/katex\""),
+        ("sub/c.html", "\"../revealjs/katex\""),
+    ] {
+        let html = page(&site.join(page_name));
+        assert!(
+            html.contains(&format!("var mkslidesKatexLocal = {literal};")),
+            "{page_name} must spell the payload path {literal} plainly: {html}"
+        );
+        assert!(
+            !html.contains("&#x2f;"),
+            "{page_name} carries no entity-encoded separator anywhere: {html}"
+        );
+        assert!(
+            !html.contains("{%") && !html.contains("%}"),
+            "{page_name} carries no template directive that failed to render: {html}"
+        );
+    }
+
+    // The three requests the plugin derives from that base are files the build wrote, for both the
+    // root deck and the one whose `../` has to resolve back to the same payload.
+    for artefact in [
+        "revealjs/katex/dist/katex.min.css",
+        "revealjs/katex/dist/katex.min.js",
+        "revealjs/katex/dist/contrib/auto-render.min.js",
+    ] {
+        assert!(
+            site.join(artefact).is_file(),
+            "{artefact} is what the page's katex.local resolves the plugin to"
+        );
+    }
+}
+
+#[test]
+fn an_author_katex_extensions_list_is_dropped_in_the_page_and_reported() {
+    // The payload carries no KaTeX extension module, and reveal.js 5.2.1's math plugin turns
+    // `extensions: ["mhchem"]` into a request for `<local>/dist/contrib/mhchem.min.js` that the site
+    // cannot serve; the plugin awaits that queue with no `.catch`, so the deck would render with no
+    // math at all and say nothing. The page therefore drops the property from the merged options
+    // before the plugin reads them, and reports it once.
+    let fixture = fixture_copy();
+    write(
+        &fixture.path().join(config::DEFAULT_CONFIG_FILE),
+        r#"index:
+  title: Reference
+plugins:
+  - markdown
+  - highlight
+  - notes
+  - math
+revealjs:
+  katex:
+    extensions:
+      - mhchem
+    delimiters:
+      - left: "$$"
+        right: "$$"
+        display: true
+"#,
+    );
+    let workspace = TempDir::new().expect("a temporary directory for the site");
+    let site = workspace.path().join("site");
+
+    let outcome = build(fixture.path(), &site, false).expect("the build still succeeds");
+    assert_eq!(outcome.deck_count, FIXTURE_DECKS.len());
+
+    let deck = page(&site.join("a.html"));
+
+    // 1. The author's map reaches the page as the config merge wrote it, `extensions` and all: the
+    //    drop happens in the page's own script, not in the build.
+    assert!(
+        deck.contains("\"extensions\":[\"mhchem\"]"),
+        "the author's katex map must reach the page: {deck}"
+    );
+    assert!(
+        deck.contains("\"delimiters\""),
+        "the rest of the author's katex options must reach the page too: {deck}"
+    );
+
+    // 2. Between the merge and the initialize call the page drops the property and warns once, so
+    //    the plugin never queues the module this payload lacks.
+    assert_in_order(
+        &deck,
+        &[
+            "Object.assign({ local: mkslidesKatexLocal }, mkslidesAuthorKatex)",
+            "hasOwnProperty.call(mkslidesKatex, \"extensions\")",
+            "delete mkslidesKatex.extensions",
+            "console.warn(",
+            "Reveal.initialize(",
+        ],
+    );
+    assert!(
+        deck.contains("katex.extensions"),
+        "the warning names the option it dropped: {deck}"
+    );
+    assert!(
+        deck.contains("typeof console !== \"undefined\""),
+        "the warning is guarded for an environment without a console: {deck}"
+    );
+    assert!(
+        !deck.contains("mhchem.min.js"),
+        "the page never names the extension module the payload does not carry: {deck}"
+    );
 }
