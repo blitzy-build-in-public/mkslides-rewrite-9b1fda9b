@@ -14,24 +14,20 @@
 # It also re-checks the upstream column of COMPATIBILITY.md's deviation register against
 # the release it has just installed, so a pinned upstream that renamed a constant, moved
 # a default or changed a template fails the parity run instead of leaving the register
-# silently stale. Two rows rest on a check that is not a read of that release, and the
-# stage names them rather than pretending to settle them: DR-20 records the pin this
-# project holds for its own MSRV, which `cargo +1.85.0 build --locked` checks, and DR-24
-# records what upstream's own build does with two producers of one site-relative path,
-# which only a build of such an input shows and which the collision cases in
-# src/builder/mod.rs and tests/builder.rs check from this side. Every other row is
-# settled in the stage, whose last check reads COMPATIBILITY.md's row list back and fails
-# on a row no check settles, so the register and the executable half cannot drift apart
-# again.
+# silently stale. A row that no read of that release can settle is declared rather than
+# pretended to be settled, and every other row is settled in the stage.
 #
 # It installs nothing globally and leaves nothing behind outside target/parity/: pip's
-# download cache is disabled for the one install, and the single temporary directory the
-# default-PATH check creates is removed before that check returns. Under target/parity/
-# it holds the venv, the translated input, the upstream build, and the lock directory
-# (`target/parity/lock`) that makes a second simultaneous run fail instead of removing
-# the first run's trees. Stdout stays empty, and nothing is ever skipped: a missing or
-# too-old interpreter, a failed install and a failed upstream build are all exit 1 with a
-# diagnostic on stderr.
+# download cache is disabled for both pip calls, and the single temporary directory the
+# default-PATH check creates is removed before that check returns. The pinned release is
+# installed from a wheel whose sha256 tests/parity/UPSTREAM_SHA256 records, because
+# tests/parity/UPSTREAM_VERSION is a file a pull request can edit: on its own an edited
+# version would choose which code CI runs, while a wheel the record does not match fails
+# the run instead. Under target/parity/ it holds the venv, the translated input, the
+# upstream build, and the lock directory (`target/parity/lock`) that makes a second
+# simultaneous run fail instead of removing the first run's trees. Stdout stays empty, and
+# nothing is ever skipped: a missing or too-old interpreter, a failed download, digest
+# check or install, and a failed upstream build are all exit 1 with a diagnostic on stderr.
 #
 # Requirements: none of the three is optional, and a run that lacks one is exit 1 rather
 # than a skip.
@@ -39,7 +35,8 @@
 #     the script is kept clean under `dash -n`;
 #   - CPython 3.13 or newer — upstream 2.0.24's `requires-python` — taken from
 #     PARITY_PYTHON, or `python3` from PATH when that variable is unset;
-#   - network access for the one `pip install` of the pinned release.
+#   - network access: the pinned release is downloaded, checked against the digest
+#     recorded for it and installed from that wheel, and its dependencies come from PyPI.
 #
 # Usage: tests/parity/generate_upstream.sh      (no arguments; any are ignored)
 #
@@ -81,10 +78,12 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd) ||
 
 PARITY_DIR="$REPO_ROOT/target/parity"
 VENV="$PARITY_DIR/venv"
+ARTIFACT_DIR="$PARITY_DIR/artifact"
 INPUT_DIR="$PARITY_DIR/input"
 UPSTREAM_OUT="$PARITY_DIR/upstream"
 FIXTURE="$REPO_ROOT/tests/fixtures/reference"
 VERSION_FILE="$SCRIPT_DIR/UPSTREAM_VERSION"
+HASH_FILE="$SCRIPT_DIR/UPSTREAM_SHA256"
 
 # Every removal goes through this guard, so a mistake in the path arithmetic above can
 # never delete anything outside target/parity/.
@@ -174,9 +173,14 @@ fi
 # --- Install the pinned upstream -------------------------------------------------
 #
 # The pin lives in tests/parity/UPSTREAM_VERSION so the version has one source of
-# truth; it is never written into this script. Network access is needed here only.
+# truth; it is never written into this script. Network access is needed here only. The
+# release is downloaded into target/parity/artifact and installed from that file rather
+# than by name, so the bytes the recorded digest verifies are the bytes that reach the
+# venv; that directory is removed once the install succeeds, and left in place — named in
+# the diagnostic — when the download, the digest check or the install fails.
 
 [ -r "$VERSION_FILE" ] || fail "cannot read $VERSION_FILE"
+[ -r "$HASH_FILE" ] || fail "cannot read $HASH_FILE"
 
 # awk takes the first field of the first non-blank line and drops the CR a CRLF
 # checkout would leave behind, so trailing spaces, blank lines or a stray \r in the pin
@@ -192,21 +196,151 @@ case "$UPSTREAM_VERSION" in
         ;;
 esac
 
+guard_removal_target
+rm -rf "$ARTIFACT_DIR" || fail "could not remove $ARTIFACT_DIR"
+mkdir -p "$ARTIFACT_DIR" || fail "could not create $ARTIFACT_DIR"
+
 # pip's output is captured into a variable rather than a log file, and its download cache
-# is disabled, so a run leaves nothing under target/parity/ but venv, input, upstream and
-# the run lock, and nothing in pip's own cache directory outside it; a failure still
-# quotes the tail of what pip said, which is what makes a version or network problem
-# actionable.
+# is disabled, so nothing lands in pip's own cache directory outside target/parity/; a
+# failure still quotes the tail of what pip said, which is what makes a version or network
+# problem actionable. `--no-deps` keeps the directory to the one wheel this record pins,
+# because the dependencies are resolved by the install below from the local wheel exactly
+# as they were when the release was installed by name.
 PIP_OUTPUT=""
-if ! PIP_OUTPUT=$(PIP_DISABLE_PIP_VERSION_CHECK=1 "$VENV/bin/python" -m pip install \
-    --disable-pip-version-check --no-cache-dir --no-input --quiet \
-    "mkslides==$UPSTREAM_VERSION" 2>&1); then
+if ! PIP_OUTPUT=$(PIP_DISABLE_PIP_VERSION_CHECK=1 "$VENV/bin/python" -m pip download \
+    --disable-pip-version-check --no-cache-dir --no-input --quiet --no-deps \
+    --dest "$ARTIFACT_DIR" "mkslides==$UPSTREAM_VERSION" 2>&1); then
     if [ -n "$PIP_OUTPUT" ]; then
         printf 'generate_upstream.sh: note: pip output follows\n' >&2
         printf '%s\n' "$PIP_OUTPUT" | tail -n 40 >&2
     fi
-    fail "pip install mkslides==$UPSTREAM_VERSION failed"
+    fail "pip download of mkslides==$UPSTREAM_VERSION into $ARTIFACT_DIR failed; the directory is left in place to inspect"
 fi
+
+# One wheel, and a real file: `--no-deps` makes the first true for a release that ships a
+# wheel, and a glob that matches nothing stays literal in the shell, so the `-f` test is
+# what turns a release that ships only an sdist into a diagnostic here instead of a
+# surprise later.
+set -- "$ARTIFACT_DIR"/*.whl
+[ "$#" -eq 1 ] ||
+    fail "expected exactly one .whl in $ARTIFACT_DIR after downloading mkslides==$UPSTREAM_VERSION, found $#; the directory is kept for inspection"
+ARTIFACT=$1
+[ -f "$ARTIFACT" ] ||
+    fail "$ARTIFACT_DIR holds no .whl for mkslides==$UPSTREAM_VERSION, and tests/parity/UPSTREAM_SHA256 records the wheel pip installs; the directory is kept for inspection"
+
+# The digest is checked by the venv interpreter rather than by `sha256sum` or `shasum`:
+# neither exists on every host this script supports, and CPython 3.13 is a requirement
+# here anyway. The check prints one line of its own only when it refuses the file.
+if ! DIGEST_DETAIL=$("$VENV/bin/python" - "$HASH_FILE" "$ARTIFACT" 2>&1 <<'PY'
+"""Refuse an upstream wheel whose sha256 is not the one recorded for it.
+
+The record is `tests/parity/UPSTREAM_SHA256` in `sha256sum` form — a digest, a run of
+whitespace and a file name per row, with blank lines and `#` comments ignored — and this
+check is what keeps the verified wheel the only file the run can install.
+
+Every failure writes one line to stderr, without a terminating newline because the script
+reprints it through its own `fail`, and exits 1: a record with no row for this file, a
+row whose digest is not this file's, and a record or artifact that cannot be read or
+parsed are all refusals, never a silent pass.
+"""
+
+import hashlib
+import pathlib
+import string
+import sys
+
+RECORD_NAME = "tests/parity/UPSTREAM_SHA256"
+
+
+def refuse(detail):
+    """Write the one-line reason the artifact cannot be installed, and stop the script."""
+    sys.stderr.write(detail)
+    raise SystemExit(1)
+
+
+def recorded_digests(record):
+    """Map each file name `record` states to its lowercase sha256."""
+    digests = {}
+    for number, line in enumerate(record.splitlines(), start=1):
+        fields = line.split(None, 1)
+        if not fields or fields[0].startswith("#"):
+            continue
+        if len(fields) != 2:
+            refuse(
+                "%s line %d is neither a '#' comment nor a '<sha256> <file name>' row"
+                % (RECORD_NAME, number)
+            )
+        digest, name = fields[0].lower(), fields[1].strip()
+        if len(digest) != 64 or any(char not in string.hexdigits for char in digest):
+            refuse(
+                "%s line %d records '%s' as the digest of %s, and that is not a sha256"
+                % (RECORD_NAME, number, fields[0], name)
+            )
+        if name in digests:
+            refuse(
+                "%s records two digests for %s, so there is no telling which one is the "
+                "pinned wheel" % (RECORD_NAME, name)
+            )
+        digests[name] = digest
+    return digests
+
+
+def main(argv):
+    if len(argv) != 3:
+        refuse("the digest check expects the record and the downloaded artifact as its two arguments")
+    record_path = pathlib.Path(argv[1])
+    artifact = pathlib.Path(argv[2])
+    try:
+        record = record_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        refuse("cannot read the sha256 record %s: %s" % (record_path, exc))
+    digests = recorded_digests(record)
+    try:
+        with artifact.open("rb") as handle:
+            actual = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as exc:
+        refuse("cannot read the downloaded artifact %s: %s" % (artifact, exc))
+    name = artifact.name
+    if name not in digests:
+        refuse(
+            "%s records no sha256 for %s, so the release cannot be verified and is not "
+            "installed. A new upstream release needs its wheel's digest recorded there in "
+            "the same change that moves tests/parity/UPSTREAM_VERSION." % (RECORD_NAME, name)
+        )
+    if digests[name] != actual:
+        refuse(
+            "the downloaded %s has sha256 %s, but %s records %s, so the artifact does not "
+            "match the pinned digest and the install is refused."
+            % (name, actual, RECORD_NAME, digests[name])
+        )
+
+
+main(sys.argv)
+PY
+); then
+    fail "$DIGEST_DETAIL The downloaded file is left at $ARTIFACT_DIR to inspect."
+fi
+
+printf 'generate_upstream.sh: verified sha256 of %s against tests/parity/UPSTREAM_SHA256\n' \
+    "${ARTIFACT##*/}" >&2
+
+# The verified file is what gets installed; only a wheel whose digest the record above
+# matched can reach the venv.
+PIP_OUTPUT=""
+if ! PIP_OUTPUT=$(PIP_DISABLE_PIP_VERSION_CHECK=1 "$VENV/bin/python" -m pip install \
+    --disable-pip-version-check --no-cache-dir --no-input --quiet \
+    "$ARTIFACT" 2>&1); then
+    if [ -n "$PIP_OUTPUT" ]; then
+        printf 'generate_upstream.sh: note: pip output follows\n' >&2
+        printf '%s\n' "$PIP_OUTPUT" | tail -n 40 >&2
+    fi
+    fail "pip install of the verified ${ARTIFACT##*/} failed; the artifact is left at $ARTIFACT_DIR to inspect"
+fi
+
+# The artifact directory exists only while it is needed, so a successful run still leaves
+# target/parity/ holding nothing but the venv, the input, the upstream build and the lock.
+guard_removal_target
+rm -rf "$ARTIFACT_DIR" || fail "could not remove $ARTIFACT_DIR after installing ${ARTIFACT##*/}"
 
 [ -x "$VENV/bin/mkslides" ] ||
     fail "the virtualenv has no mkslides entry point after installing $UPSTREAM_VERSION"
@@ -216,21 +350,15 @@ fi
 
 # --- Deviation register claims ---------------------------------------------------
 #
-# COMPATIBILITY.md's register records what upstream does in its upstream column. This
-# stage reads the same facts back out of the release just installed, so a pin that
-# renamed a constant, moved a default or changed a template fails the parity run here
-# instead of leaving that column silently stale. Each check prints one line on stderr
-# naming its register row; a contradiction names the row, quotes the value the register
-# records and the value the installed package gives, and exits 1. The stage writes
-# nothing to disk and nothing to stdout, so target/parity/ still holds only venv, input,
-# upstream and the run lock.
+# Each check here reads one register row's claim back out of the release just installed
+# and prints one line on stderr naming that row; a contradiction names the row, quotes the
+# value the register records and the value the installed package gives, and exits 1. The
+# stage writes nothing to disk and nothing to stdout, so target/parity/ still holds only
+# venv, input, upstream and the run lock.
 #
-# Two rows are declared unreadable rather than settled, and the stage says so instead of
-# claiming them: DR-20 records the pin this project holds for its own MSRV, which
-# `cargo +1.85.0 build --locked` checks, and DR-24 records what upstream's own build does
-# with two producers of one site-relative path, which only a build of such an input shows
-# and which the collision cases in src/builder/mod.rs and tests/builder.rs check from
-# this side. The last check reads COMPATIBILITY.md's row list back, so a row that is
+# A row no read of the installed release settles is declared here rather than claimed:
+# UNREADABLE_ROWS is the single list of them, each with the check that settles it
+# elsewhere. The last check reads COMPATIBILITY.md's row list back, so a row that is
 # neither settled above nor declared unreadable — a new row landing without its check
 # included — fails the run naming that row.
 
@@ -488,9 +616,9 @@ def plugin_script(source, name):
 def jinja_named(template, name):
     """Return True when `template` names `name` inside a Jinja expression or statement.
 
-    A bare substring test is what this replaced: `title` survives in a `<title>` element
-    and in a `title="..."` attribute of a template that no longer interpolates it, so the
-    check passed on exactly the drift it exists to catch. Requiring a `{{ name` prefix
+    A bare substring test would pass on `title` inside a `<title>` element and inside a
+    `title="..."` attribute of a template that no longer interpolates it, so the check
+    would pass on exactly the drift it exists to catch. Requiring a `{{ name` prefix
     would be too strict in the other direction — the pinned 2.0.24 names `plugins`,
     `revealjs_config` and `markdown_data_options` only inside `{% if %}` and `{% for %}`
     statements — so the name is matched as a whole word inside any Jinja construct.
@@ -1157,8 +1285,9 @@ cp -R "$FIXTURE/." "$INPUT_DIR/" ||
     fail "could not copy the reference fixture into target/parity/input"
 
 # The front matter translation is a heredoc rather than a committed helper module: this
-# folder holds exactly the version pin and this script, and the program needs nothing
-# but the standard library, which the venv interpreter already provides.
+# folder holds only the version pin, the wheel digest record and this script, and the
+# program needs nothing but the standard library, which the venv interpreter already
+# provides.
 "$VENV/bin/python" - "$INPUT_DIR" <<'PY' || fail "the front matter translation failed"
 """Move each deck's flat front matter under upstream's `slides:` key.
 

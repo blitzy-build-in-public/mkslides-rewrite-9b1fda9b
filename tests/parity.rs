@@ -3,10 +3,10 @@
 //! This is the executable form of the deviation ledger's other half. `COMPATIBILITY.md` states every
 //! deliberate difference from upstream `mkslides`; this test builds the same reference fixture with
 //! both tools and proves that the differences the ledger does *not* list are absent. It runs
-//! `tests/parity/generate_upstream.sh`, which installs the version pinned in
-//! `tests/parity/UPSTREAM_VERSION` into `target/parity/venv` and builds upstream into
-//! `target/parity/upstream`, builds `tests/fixtures/reference/` with this binary into a temporary
-//! directory, and compares exactly the three things AAP 0.5.5 says must match:
+//! `tests/parity/generate_upstream.sh`, which installs into `target/parity/venv` the wheel whose sha256
+//! `tests/parity/UPSTREAM_SHA256` records for the version pinned in `tests/parity/UPSTREAM_VERSION`,
+//! builds upstream into `target/parity/upstream`, builds `tests/fixtures/reference/` with this binary
+//! into a temporary directory, and compares exactly the three things AAP 0.5.5 says must match:
 //!
 //! 1. the set of deck `.html` paths each build produced;
 //! 2. per deck, the Markdown embedded in `<textarea data-template>`, compared after normalising
@@ -26,15 +26,19 @@
 //! # Why it is ignored, and why it never skips
 //!
 //! The suite needs things `cargo test --all` must not depend on: CPython 3.13 or newer (upstream
-//! 2.0.24's own `requires-python`), network access for `pip install`, and a build of the Python
-//! tool. Left out of a default `cargo test` run for that reason, and run explicitly:
+//! 2.0.24's own `requires-python`), network access for the wheel download and the install, and a
+//! build of the Python tool. Left out of a default `cargo test` run for that reason, and run
+//! explicitly:
 //!
 //! ```text
 //! PARITY_PYTHON="$(command -v python3)" xvfb-run -a cargo test --test parity -- --ignored
 //! ```
 //!
 //! It fails — loudly, naming what is missing — rather than passing quietly when any of that is
-//! absent. A parity suite that skips itself reports agreement it never checked.
+//! absent. A pinned release `tests/parity/UPSTREAM_SHA256` records no digest for is one of those
+//! failures: its wheel cannot be verified, so it is not installed at all, and the run stops there
+//! instead of comparing against a wheel nothing in the repository vouches for. A parity suite that
+//! skips itself reports agreement it never checked.
 //!
 //! The run writes only under `target/parity/` (through the harness) and into a
 //! [`tempfile::TempDir`], so a checkout's tracked files are untouched by it.

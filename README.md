@@ -439,6 +439,9 @@ Elsewhere, drop the `xvfb-run -a` prefix; CI runs these three on Linux only. `te
 build with an upstream Python build of the same input, so it needs CPython 3.13 or newer — which upstream
 2.0.24 declares — installs that release into `target/parity/venv` through
 `tests/parity/generate_upstream.sh`, and fails rather than skipping when Python is missing or too old. The
+release is installed from a wheel whose sha256 `tests/parity/UPSTREAM_SHA256` records, so moving
+`tests/parity/UPSTREAM_VERSION` means recording the new wheel's digest in the same change, and a release the
+record does not cover fails the run rather than being installed. The
 window suite runs single-threaded because its scripted cases share one real window, which `tao` only permits
 on the thread it treats as the main one, and because the cases that inspect `serve`'s temporary `mkslides-*`
 directories must not see a directory a sibling case created. It is a convention rather than a correctness
@@ -464,7 +467,8 @@ accidental divergence fails the suite.
 |------|-------|
 | Version compared against | `2.0.24`, the latest release (published 2026-11-19) |
 | Where the pin lives | `tests/parity/UPSTREAM_VERSION` — the single source of truth for the version, read by the harness rather than repeated in it |
-| How it is installed | `tests/parity/generate_upstream.sh` creates the virtualenv `target/parity/venv` with CPython 3.13 or newer (upstream 2.0.24 declares `requires-python >= 3.13`) and installs the pinned release into it |
+| Where the wheel digest lives | `tests/parity/UPSTREAM_SHA256` — the sha256 of the wheel the harness installs, in `sha256sum` format: a digest, whitespace and a file name per row, one row per release, with blank lines and `#` comments ignored; the harness refuses any wheel whose digest is not the one recorded for it |
+| How it is installed | `tests/parity/generate_upstream.sh` creates the virtualenv `target/parity/venv` with CPython 3.13 or newer (upstream 2.0.24 declares `requires-python >= 3.13`), downloads the pinned release into `target/parity/artifact`, verifies the single wheel it finds there against the digest recorded for that file, installs only that verified wheel into the venv and removes the artifact directory once the install succeeds |
 | What the harness builds | the reference fixture copied into `target/parity/input/`, translated into upstream's front-matter schema and built by upstream into `target/parity/upstream`; `tests/parity.rs` then compares that build with the one this tool produces from the same fixture |
 | Where the claims were read | the installed distribution inside `target/parity/venv`: `mkslides/__main__.py`, `config.py`, `constants.py`, `markupgenerator.py` and the packaged templates |
 | Corroborating sources | the PyPI JSON metadata for 2.0.24, the GitHub release page for 2.0.24 and the upstream `README.md`; where a file is absent from the wheel, the upstream repository at `main` read on 2026-11-29, cited as `MartenBE/mkslides@main:<path>` |
