@@ -54,6 +54,15 @@ const WEBVIEW_GUIDANCE: &str = "install the Microsoft Edge WebView2 Evergreen Ru
 const WEBVIEW_GUIDANCE: &str =
     "install libwebkit2gtk-4.1-0 and libgtk-3-0 (Debian/Ubuntu) or webkit2gtk4.1 and gtk3 (Fedora)";
 
+/// The detail `D-16` carries when the preview's debug-build hook, not a runtime failure, is what
+/// refused the window (`AAP` 0.9.1).
+///
+/// Written out here for the same reason `WEBVIEW_GUIDANCE` is: it is a literal of the contract this
+/// case pins, not a value to take from the binary. It is also the case's discriminator — a genuine
+/// runtime failure carries the runtime's own detail instead — so the case fails if the hook stops
+/// being compiled in or stops being consulted.
+const NO_WEBVIEW_HOOK_DETAIL: &str = "MKSLIDES_NO_WEBVIEW is set";
+
 /// A `mkslides` invocation of the binary Cargo built for this test run.
 ///
 /// `CARGO_BIN_EXE_mkslides` is Cargo's own handle on that binary, so the suite always drives the
@@ -1034,6 +1043,203 @@ fn build_asset_outside_root_warns() {
     }
 }
 
+/// `D-11`: a referenced asset that is a symbolic link to a file outside `PATH`.
+///
+/// The link is the same escape as a lexical `../`, spelled the way the filesystem resolves it, so it
+/// is refused in the same words, its target's bytes are never published into the site, and `--strict`
+/// stops the run at that warning (`DR-23`, AAP 0.4.8). Unix only: creating a symbolic link needs a
+/// privilege Windows does not grant an ordinary test process.
+#[cfg(unix)]
+#[test]
+fn build_symlinked_asset_outside_root_warns() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().expect("a temporary directory");
+    let source = root.path().join("source");
+    copy_tree(&fixture_dir(), &source);
+
+    let target = root.path().join("outside.txt");
+    write(&target, "SYMLINK TARGET CONTENT OUTSIDE THE INPUT\n");
+    symlink(&target, source.join("linked.png")).expect("a link out of the input root");
+    let deck = source.join("link.md");
+    write(
+        &deck,
+        r#"# Linked
+
+![Linked](linked.png)
+"#,
+    );
+
+    let refusal = format!(
+        "asset 'linked.png' referenced from {} resolves outside {} and was not copied",
+        shown(&deck),
+        shown(&source)
+    );
+
+    in_workspace(&source)
+        .arg("build")
+        .arg(&source)
+        .args(["-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!("warning: {refusal}")));
+
+    let copied = source.join("site/linked.png");
+    assert!(
+        !copied.exists(),
+        "the link's target must not be published to {}",
+        shown(&copied)
+    );
+    assert_eq!(
+        read(&target),
+        "SYMLINK TARGET CONTENT OUTSIDE THE INPUT\n",
+        "{} must be left exactly as it was",
+        shown(&target)
+    );
+
+    in_workspace(&source)
+        .arg("build")
+        .arg(&source)
+        .args(["-d", "site", "-s"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(format!("error: {refusal}")));
+}
+
+/// `D-11`: `slides.favicon` naming a path outside the directory it resolves against.
+///
+/// The file is neither copied to the site root nor linked from any page, the warning names the config
+/// file the user has to edit, and `--strict` turns that warning into the run's failure (`DR-23`).
+#[test]
+fn build_favicon_outside_root_warns_and_links_nothing() {
+    let workspace = fixture_copy();
+    let config = workspace.path().join("mkslides.yml");
+    let outside = workspace.path().join("outside.png");
+    write(&outside, "an icon from outside the input tree\n");
+    write(&config, "slides:\n  favicon: ../outside.png\n");
+
+    // Two fragments rather than one joined predicate: `AndPredicate` is not `Clone`, and both the
+    // lenient and the strict run have to assert the same sentence.
+    let asset = "asset '../outside.png' referenced from ";
+    let rule = "resolves outside . and was not copied";
+
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("warning: ")
+                .and(predicate::str::contains(asset))
+                .and(predicate::str::contains(rule)),
+        );
+
+    let site = workspace.path().join("site");
+    let published = site.join("outside.png");
+    assert!(
+        !published.exists(),
+        "a file from outside the config directory must not reach {}",
+        shown(&published)
+    );
+    for page in ["index.html", "a.html"] {
+        assert!(
+            !read(&site.join(page)).contains("rel=\"icon\""),
+            "{page} must link no icon"
+        );
+    }
+    assert_eq!(
+        read(&outside),
+        "an icon from outside the input tree\n",
+        "{} must be left exactly as it was",
+        shown(&outside)
+    );
+
+    in_workspace(workspace.path())
+        .args(["build", ".", "-d", "site", "-s"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("error: ")
+                .and(predicate::str::contains(asset))
+                .and(predicate::str::contains(rule)),
+        );
+}
+
+/// The control for the case above: a favicon inside the config file's own directory is still copied
+/// to the site root under its own name and linked from every page (`FR-3`, AAP 0.4.4).
+#[test]
+fn build_favicon_inside_the_config_directory_is_copied_and_linked() {
+    let workspace = fixture_copy();
+    let config = workspace.path().join("mkslides.yml");
+    write(&config, "slides:\n  favicon: icon.png\n");
+    write(
+        &workspace.path().join("icon.png"),
+        "the author's own icon\n",
+    );
+
+    happy_path(in_workspace(workspace.path()).args(["build", ".", "-d", "site"]));
+
+    let site = workspace.path().join("site");
+    assert_eq!(
+        read(&site.join("icon.png")),
+        "the author's own icon\n",
+        "the favicon is copied to the site root under its own name"
+    );
+    for page in ["index.html", "a.html"] {
+        assert!(
+            read(&site.join(page)).contains("<link rel=\"icon\" href=\"icon.png\">"),
+            "{page} must link the copied favicon"
+        );
+    }
+}
+
+/// `D-12`: a custom template whose path leaves the directory the configuration names it in.
+///
+/// A template is read and then evaluated by `minijinja`, so an out-of-tree path is refused before
+/// anything is read, in `D-12`'s wording, with exit 1 and no site dir written (`DR-23`, AAP 0.4.7).
+#[test]
+fn build_template_outside_root_is_refused() {
+    let root = TempDir::new().expect("a temporary directory");
+    let workspace = root.path().join("workspace");
+    copy_tree(&fixture_dir(), &workspace);
+    let escaped = root.path().join("escaped.j2");
+    write(&escaped, "<title>{{ title }}</title>");
+    write(
+        &workspace.join("mkslides.yml"),
+        "slides:\n  template: ../escaped.j2\n",
+    );
+
+    in_workspace(&workspace)
+        .args(["build", ".", "-d", "site"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("error: template '")
+                .and(predicate::str::contains("line 1: "))
+                .and(predicate::str::contains(
+                    "resolves outside .; a template must stay inside the directory its path is \
+                     relative to",
+                )),
+        );
+
+    let site = workspace.join("site");
+    assert!(
+        !site.exists(),
+        "a refused template must leave {} unwritten",
+        shown(&site)
+    );
+    assert_eq!(
+        read(&escaped),
+        "<title>{{ title }}</title>",
+        "{} must be left exactly as it was",
+        shown(&escaped)
+    );
+}
+
 /// `D-12`: a template that does not parse, and one that reads an undefined variable.
 ///
 /// Both cases name the template and the line inside it. The config file is given with `-f` so the
@@ -1138,6 +1344,14 @@ fn build_site_dir_unwritable_exits_1() {
 /// why this is the only case that sets it. `D-16` is the one diagnostic covering two lines, and
 /// AAP 0.4.7 gives the second — the platform guidance sentence — no label of its own, so the shape
 /// is pinned here too, at the binary boundary.
+///
+/// The hook's own detail, `NO_WEBVIEW_HOOK_DETAIL`, is what tells the hook apart from a genuine
+/// runtime failure: on a display-less host, and in any build the hook is not compiled into,
+/// `serve` exits 1 with the same `error: no WebView runtime: ` prefix, the same guidance line and
+/// the same two-line shape, so a case asserting only those would still pass with the hook removed
+/// or bypassed. A display-less host is what this suite runs on in CI, so asserting the marker is
+/// what makes the case discriminating there; the header note above is why the row needs a hook to
+/// be reachable at all.
 #[test]
 fn serve_no_webview_runtime_exits_1() {
     let workspace = fixture_copy();
@@ -1148,13 +1362,16 @@ fn serve_no_webview_runtime_exits_1() {
         .code(1)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::starts_with("error: no WebView runtime: "))
+        .stderr(predicate::str::contains(NO_WEBVIEW_HOOK_DETAIL))
         .stderr(predicate::str::contains(WEBVIEW_GUIDANCE))
         .stderr(predicate::function(|stderr: &str| {
             let mut lines = stderr.lines();
             let first = lines.next();
             let second = lines.next();
-            first.is_some_and(|line| line.starts_with("error: no WebView runtime: "))
-                && second == Some(WEBVIEW_GUIDANCE)
+            first.is_some_and(|line| {
+                line.starts_with("error: no WebView runtime: ")
+                    && line.contains(NO_WEBVIEW_HOOK_DETAIL)
+            }) && second == Some(WEBVIEW_GUIDANCE)
                 && lines.next().is_none()
         }));
 }

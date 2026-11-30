@@ -17,7 +17,10 @@
 //! page the window is showing survived the rebuild — the URL hash survives a reload, so the current
 //! slide is preserved — and the index page when the rebuild deleted the deck being viewed (AAP
 //! 0.4.9). A failed rebuild keeps the last good page in place, prints the diagnostic on `stderr` and
-//! paints it into the in-window overlay, which the next successful rebuild clears. Neither the
+//! paints it into the in-window overlay, which the next successful rebuild clears. Which of those
+//! payloads a rebuild sends is `scripts_for`'s decision — a function of the outcome and the served
+//! tree alone — so the loop itself only sends what it returns, and the choreography is testable
+//! without a window (AAP 0.16.1). Neither the
 //! watcher thread nor the rebuild worker ever touches the WebView: the watcher sends a user event,
 //! and the worker puts its result on the channel this loop owns and then wakes the loop with
 //! [`CustomEvent::Rebuilt`], because a `tao` loop with nothing queued does not resume on a deadline.
@@ -595,6 +598,39 @@ pub fn reload_script(site_dir: &Path) -> String {
     )
 }
 
+/// The `evaluate_script` payloads one finished rebuild sends to the page, in the order it sends them
+/// (`FR-12`, AAP 0.4.9, 0.9.3).
+///
+/// This is the loop's whole decision about the window, written as a function of the rebuild outcome
+/// and the served tree and nothing else. A successful rebuild clears the overlay and then reloads the
+/// page: [`CLEAR_SCRIPT`] first, so the overlay the previous failure painted is gone before the page
+/// that replaces it arrives, and [`reload_script`]'s payload second, because only a build that has
+/// already written the site can say which pages it holds — the page the window is showing is reloaded
+/// in place while the rebuild kept it, and a page the rebuild deleted lands on the index instead of
+/// the protocol's `404` body (AAP 0.4.9). A failed rebuild sends [`overlay_script`]'s single call and
+/// nothing else: the last good page stays in place underneath the overlay, so there is nothing to
+/// reload, and a `location.reload()` after a build that wrote nothing would throw that page away
+/// (`FR-12`, AAP 0.4.9). A diagnostic that cannot be encoded as a JSON literal yields no script at
+/// all — an empty answer rather than a half-built call — and the terminal line the caller has already
+/// printed is then the only report, which is the fallback the inline version had (AAP 0.9.3's
+/// argument-encoding rule).
+///
+/// The outcome's variant is the only thing the choice depends on: every success gets exactly the
+/// clear-and-reload pair, whatever the rebuild before it did, and every failure gets exactly the
+/// overlay call. That is what lets "the next successful rebuild clears the overlay" need no state of
+/// its own — the clear is unconditional on success rather than conditional on a failure having
+/// happened — and it is why the decision lives here instead of inside [`Shell::apply`]: a choice that
+/// reads nothing but its arguments can be tested without a window (AAP 0.16.1), and the loop is left
+/// with the sending alone.
+fn scripts_for(result: &RebuildResult, site_dir: &Path) -> Vec<String> {
+    match result {
+        Ok(_) => vec![CLEAR_SCRIPT.to_owned(), reload_script(site_dir)],
+        // `None` is a message no JSON literal can carry, so there is nothing to evaluate; the caller
+        // has already printed it.
+        Err(message) => overlay_script(message).into_iter().collect(),
+    }
+}
+
 /// The site-root-absolute URL path of every page in `site_dir`, sorted, or the walk's failure.
 ///
 /// One recursive `std::fs` walk that never follows a symlink — a directory entry is judged by its own
@@ -967,39 +1003,37 @@ impl Shell {
 
     /// Applies a finished rebuild to the page: the only place anything scripts the WebView.
     ///
-    /// Success clears the overlay and sends [`reload_script`]'s payload: the page the window is on is
-    /// reloaded while the rebuild kept it — the URL hash keeps the current slide (`FR-12`, `FR-10`) —
-    /// and the index page is loaded when the rebuild deleted that deck (AAP 0.4.9). Before the page is
-    /// scripted, the paths that build read become the watcher's tracked set, so the custom template or
-    /// the referenced asset the configuration names only now is watched from here on (`FR-12`).
-    /// Failure prints the diagnostic on `stderr` — the same text the terminal shows for a `build` —
-    /// and paints it into the overlay over the intact page, and it retargets nothing: the last good
-    /// site, and the watch set that produced it, both stay.
+    /// Which payloads a rebuild sends is [`scripts_for`]'s decision, taken from the outcome and the
+    /// tree the rebuild left; this method orders the two side effects that are not payloads ahead of
+    /// sending them. Success retargets the watcher first, because the paths that build read become
+    /// the tracked set from here on, so the custom template or the referenced asset the configuration
+    /// names only now is watched (`FR-12`), and it prints nothing: a rebuild happens on every save,
+    /// and the reload is the feedback. Failure prints the diagnostic on `stderr` — the same text the
+    /// terminal shows for a `build` — and retargets nothing: the last good site, and the watch set
+    /// that produced it, both stay. The payloads then reach the page in the order [`scripts_for`] set,
+    /// which is what clears the overlay before the reloaded page arrives on success and paints it over
+    /// the intact page on failure (`FR-12`, AAP 0.4.9, 0.9.3).
     fn apply(&mut self, result: RebuildResult) {
         let Some(webview) = self.webview.as_ref() else {
             return;
         };
 
-        match result {
+        match &result {
             Ok(outcome) => {
                 // Only a build that succeeded describes the site being served, so only it retargets
                 // the watcher (`FR-12`).
                 if let Some(tracked) = &self.tracked {
                     tracked.retarget(&outcome.watch_paths);
                 }
-                // Silence on success: a rebuild happens on every save, and the reload is the
-                // feedback. Warnings the rebuild emitted have already printed themselves. The
-                // payload is built here, from the tree the rebuild just wrote, and only when there is
-                // a WebView to send it to.
-                let _ = webview.evaluate_script(CLEAR_SCRIPT);
-                let _ = webview.evaluate_script(&reload_script(&self.site_dir));
             }
-            Err(message) => {
-                report_error(&message);
-                if let Some(script) = overlay_script(&message) {
-                    let _ = webview.evaluate_script(&script);
-                }
-            }
+            Err(message) => report_error(message),
+        }
+
+        // A payload the platform refuses is dropped rather than allowed to stop the ones after it:
+        // the error belongs to that one call, and the reload behind a clear that failed to run is
+        // still worth sending.
+        for script in scripts_for(&result, &self.site_dir) {
+            let _ = webview.evaluate_script(&script);
         }
     }
 
@@ -1099,10 +1133,10 @@ fn spawn_auto_close(event_loop: &EventLoop<CustomEvent>) {
 #[cfg(test)]
 mod tests {
     // These cover the pure parts: the two script payloads this module builds — the overlay's, and the
-    // reload's page list — the display probe, the configuration reload every rebuild starts with, the
-    // outcomes a rebuild worker leaves behind, and the constants that pin the live-client contract.
-    // Everything else here needs a window, a display and a process that ends itself, which is
-    // `tests/webview_smoke.rs`'s job.
+    // reload's page list — which payloads a finished rebuild sends and in what order, the display
+    // probe, the configuration reload every rebuild starts with, the outcomes a rebuild worker leaves
+    // behind, and the constants that pin the live-client contract. Everything else here needs a
+    // window, a display and a process that ends itself, which is `tests/webview_smoke.rs`'s job.
 
     use super::*;
 
@@ -1214,6 +1248,133 @@ mod tests {
                 RELOAD_SCRIPT,
                 "{} cannot be walked, so the payload must stay the plain reload",
                 site.display()
+            );
+        }
+    }
+
+    /// The result a successful rebuild reports. Nothing in [`scripts_for`]'s answer depends on the
+    /// contents of a good outcome — every success gets the same pair of payloads — so the fields only
+    /// have to be present.
+    fn succeeded() -> RebuildResult {
+        Ok(BuildOutcome {
+            warnings_emitted: 0,
+            watch_paths: Vec::new(),
+            deck_count: 1,
+        })
+    }
+
+    /// Writes one minimal page per name under `site`, the way a build leaves a page it rendered.
+    fn write_pages(site: &Path, pages: &[&str]) {
+        for page in pages {
+            fs::write(site.join(page), "<!DOCTYPE html>").expect("the page is writable");
+        }
+    }
+
+    /// The choreography the loop runs after a good rebuild: the overlay is cleared and then the page
+    /// is reloaded, which is the order AAP 0.9.3's live-client contract fixes — the clear runs while
+    /// the document it was painted into is still the one the window shows, and the reload that
+    /// replaces that document follows (`FR-12`).
+    #[test]
+    fn a_successful_rebuild_clears_the_overlay_and_then_reloads() {
+        let site = tempfile::TempDir::new().expect("a temporary site dir");
+        write_pages(site.path(), &["index.html", "a.html"]);
+
+        let scripts = scripts_for(&succeeded(), site.path());
+
+        assert_eq!(
+            scripts,
+            vec![CLEAR_SCRIPT.to_owned(), reload_script(site.path())],
+            "exactly the clear call and then the reload payload, in that order"
+        );
+        assert!(
+            listed_pages(&scripts[1]).contains(&"/a.html".to_owned()),
+            "a page the rebuild kept is named in the reload payload: {}",
+            scripts[1]
+        );
+    }
+
+    /// The other half of the reload payload's contract, over the trees a rebuild can leave behind:
+    /// the page the rebuilt site still holds is named, so the window reloads in place on it, and the
+    /// page the rebuild deleted is not, which is what sends the window to the index instead of into
+    /// the protocol's `404` body (AAP 0.4.9). The rows differ only in the tree, so they share one
+    /// body.
+    #[test]
+    fn the_reload_payload_names_a_kept_page_and_drops_a_deleted_one() {
+        // Each row: the pages the rebuild served, the page it then removed, a page the payload must
+        // therefore name, and one it must not.
+        for (written, removed, listed, gone) in [
+            (
+                &["index.html", "a.html"][..],
+                None,
+                "/a.html",
+                "/never-written.html",
+            ),
+            (
+                &["index.html", "a.html", "b.html"][..],
+                Some("b.html"),
+                "/a.html",
+                "/b.html",
+            ),
+            (
+                &["index.html", "a.html", "b.html"][..],
+                Some("a.html"),
+                "/b.html",
+                "/a.html",
+            ),
+        ] {
+            let site = tempfile::TempDir::new().expect("a temporary site dir");
+            write_pages(site.path(), written);
+            if let Some(page) = removed {
+                fs::remove_file(site.path().join(page)).expect("the page is removable");
+            }
+
+            let scripts = scripts_for(&succeeded(), site.path());
+            let pages = listed_pages(&scripts[1]);
+
+            assert!(
+                pages.contains(&listed.to_owned()),
+                "{listed} is a page the rebuilt site serves, so the window reloads in place on it: \
+                 {pages:?}"
+            );
+            assert!(
+                !pages.contains(&gone.to_owned()),
+                "{gone} is not a page the rebuilt site serves, so the window falls through to the \
+                 index rather than a 404: {pages:?}"
+            );
+        }
+    }
+
+    /// The choreography the loop runs after a failed rebuild: the overlay call and nothing else. The
+    /// last good page stays in place underneath it, so no reload is sent and no clear is sent either —
+    /// the one that clears it belongs to the next success (`FR-12`, AAP 0.4.9). The message reaches
+    /// the page as one `serde_json` literal, so hostile or multi-line text stays an argument of the
+    /// call (AAP 0.9.3).
+    #[test]
+    fn a_failed_rebuild_sends_one_overlay_call_that_round_trips_its_message() {
+        let site = tempfile::TempDir::new().expect("a temporary site dir");
+        write_pages(site.path(), &["index.html", "a.html"]);
+
+        for message in [
+            "invalid YAML in b.md at line 3: did not find expected key",
+            "quote \" and backslash \\ and newline \n",
+            "\"); window.location='https://example.invalid/'; //",
+        ] {
+            let scripts = scripts_for(&Err(message.to_owned()), site.path());
+
+            assert_eq!(
+                scripts.len(),
+                1,
+                "one overlay call, with no reload and no clear: {scripts:?}"
+            );
+            assert_eq!(
+                decoded(&scripts[0]),
+                message,
+                "the diagnostic is the call's only argument"
+            );
+            assert!(
+                !scripts[0].contains(RELOAD_SCRIPT) && !scripts[0].contains(CLEAR_SCRIPT),
+                "the intact page is neither reloaded nor cleared: {}",
+                scripts[0]
             );
         }
     }

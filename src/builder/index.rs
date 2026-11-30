@@ -622,7 +622,9 @@ mod tests {
 
         let mut config = Config::default();
         config.index.template = Some(template_file);
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        // The template lives in `dir`, the directory the configuration names it in.
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
         let env = environment(&templates).expect("the user template parses");
         let ctx = index_context(
             "Slides",
@@ -748,7 +750,9 @@ mod tests {
 
         let mut config = Config::default();
         config.index.template = Some(template_file.clone());
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        // The template lives in `dir`, the directory the configuration names it in.
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
         let env = environment(&templates).expect("the user template parses");
         let ctx = index_context("Slides", None, "black", "monokai", Vec::new(), false);
 

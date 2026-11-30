@@ -172,8 +172,10 @@ fi
 # naming its register row; a contradiction names the row, quotes the value the register
 # records and the value the installed package gives, and exits 1. The stage writes
 # nothing to disk and nothing to stdout, so target/parity/ still holds only venv, input
-# and upstream. DR-20 is the one row no upstream read can settle — it records a pin this
-# project holds for its own MSRV, and README.md says what checks it instead.
+# and upstream. DR-20, DR-24 and DR-25 are the three rows no upstream read settles:
+# DR-20 records a pin this project holds for its own MSRV, DR-24 what upstream's own
+# build does with two producers of one site-relative path, and DR-25 a page-level
+# stylesheet decision, and README.md says what checks each of them instead.
 
 "$VENV/bin/python" - "$UPSTREAM_VERSION" <<'PY' || fail "the deviation register claims do not hold for mkslides $UPSTREAM_VERSION"
 """Re-read COMPATIBILITY.md's deviation register out of the installed upstream release.
@@ -190,6 +192,7 @@ as what must be corrected. Nothing is written to disk and stdout stays empty.
 import dataclasses
 import importlib.resources as resources
 import inspect
+import jinja2
 import json
 import os
 import sys
@@ -699,6 +702,66 @@ def check_theme_lists():
     confirm(row, recorded)
 
 
+def check_deck_katex_config():
+    """DR-26: the deck template sets no `katex` option and writes the author map through."""
+    row = "DR-26"
+    recorded = (
+        "the deck template sets no katex option and writes the author's revealjs map "
+        "into Reveal.initialize as written"
+    )
+    template = packaged_text("assets", "templates", "slideshow.html.jinja")
+    for setting in ('"katex"', "katex:", "katex.local"):
+        if setting in template:
+            contradict(row, recorded, "a deck template that sets %s" % setting)
+    if "revealjs_config.items()" not in collapsed(template):
+        contradict(row, recorded, "a deck template that does not iterate the revealjs map")
+    confirm(row, recorded)
+
+
+def check_custom_template_paths():
+    """DR-27: a custom template name is loaded from the current directory's Jinja2 loader."""
+    row = "DR-27"
+    recorded = 'a custom template name is loaded through FileSystemLoader(".")'
+    loader = upstream_constants.LOCAL_JINJA2_ENVIRONMENT.loader
+    if not isinstance(loader, jinja2.FileSystemLoader):
+        contradict(
+            row,
+            recorded,
+            "a Jinja2 environment whose loader is a %s" % type(loader).__name__,
+        )
+    same(row, recorded, ["."], list(loader.searchpath))
+    confirm(row, recorded)
+
+
+def check_favicon_output_path():
+    """DR-28: a relative favicon is linked where the source tree put it, a URL as written."""
+    row = "DR-28"
+    recorded = (
+        "a relative slides.favicon is linked under the site directory at its own path, "
+        "and a URL is linked as written"
+    )
+    source = collapsed(inspect.getsource(upstream_markupgenerator))
+    for snippet in (
+        "if get_url_type(favicon) != URLType.RELATIVE or (",
+        "(self.output_directory_path / favicon).relative_to(",
+    ):
+        if snippet not in source:
+            contradict(row, recorded, "no '%s' in markupgenerator" % snippet)
+    confirm(row, recorded)
+
+
+def check_shared_null_keys():
+    """Defaults audit: the three path-valued keys are accepted upstream and default to null."""
+    row = "defaults audit"
+    recorded = (
+        "index.template, slides.template and slides.favicon all default to null upstream"
+    )
+    same(row, recorded, None, upstream_config.Index().template)
+    same(row, recorded, None, upstream_config.Slides().template)
+    same(row, recorded, None, upstream_config.Slides().favicon)
+    confirm(row, recorded)
+
+
 def check_client_side_markdown():
     """A3: the deck template embeds the Markdown in `textarea data-template`."""
     row = "A3"
@@ -751,6 +814,10 @@ def main(argv):
     check_revealjs_default()
     check_asset_root()
     check_theme_lists()
+    check_deck_katex_config()
+    check_custom_template_paths()
+    check_favicon_output_path()
+    check_shared_null_keys()
     check_client_side_markdown()
 
 

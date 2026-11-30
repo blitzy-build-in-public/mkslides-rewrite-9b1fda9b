@@ -46,6 +46,40 @@ use crate::watcher;
 /// `std::env::temp_dir()`, so changing it silently disables that assertion.
 pub const TEMP_DIR_PREFIX: &str = "mkslides-";
 
+/// Creates the temporary site directory `serve` builds into, reachable only by its owner (`FR-2`).
+///
+/// The tree holds the author's own deck sources — every page carries its deck's Markdown in full,
+/// inside the `<textarea data-template>` reveal.js renders (`FR-6`) — so it belongs to the user
+/// running `serve` and to no other account, for as long as it exists: a tree that a signal-killed
+/// run leaves behind included, because the teardown that removes it runs only on the paths the
+/// product controls (`FR-2`, AAP 0.9.1). `tempfile` creates a temp directory with mode `0o777`
+/// before the process umask (its `Builder::permissions` documentation), never tightens it, and
+/// under the usual umask `0o022` the tree would land at `0o755` with `0o644` pages that any local
+/// account could list and read. `0o700` closes that at the directory, whose own mode is what
+/// bounds every other account's reach into anything written beneath it, and it is set as the
+/// directory is created rather than afterwards, so no instant exists in which the tree is wider.
+///
+/// Owner-only mode is a Unix notion, spelled through `std::os::unix::fs::PermissionsExt`: the
+/// permission is asked for on Unix alone, and elsewhere the platform's own default for a temporary
+/// directory stands exactly as `tempfile` chose it, which is what keeps the crate building on every
+/// target `NFR-5` names.
+///
+/// The context that turns a failure into a diagnostic stays with the caller, because that
+/// diagnostic is `serve`'s: no `D-` row covers a temporary directory that cannot be created.
+fn create_temp_site_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(TEMP_DIR_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // `tempfile` applies these bits through the creating syscall, so the umask can only narrow
+        // them: `0o700` under any umask that leaves the owner's own bits alone, never `0o755`.
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// The debounce `serve` arms its watcher with (`FR-12`).
 ///
 /// Fixed at 200 ms because `DR-9` removes the option that used to change it: `serve` has no
@@ -255,7 +289,8 @@ impl ServeOptions {
 ///    before the build — whose result could never be displayed here — and before the `tao` event
 ///    loop, which would abort before any diagnostic could be printed (see the module header of
 ///    `window.rs`).
-/// 2. A fresh temporary directory named with [`TEMP_DIR_PREFIX`] becomes the site dir. It is
+/// 2. A fresh temporary directory named with [`TEMP_DIR_PREFIX`] becomes the site dir, created
+///    owner-only by `create_temp_site_dir` because it holds the author's own deck sources. It is
 ///    removed before the process exits, by the window's teardown path (`FR-2`). Unless
 ///    `--no-reload` asked for no watcher at all, the state of every source is captured here
 ///    (`source_state`): the deck source tree, the config file, and the custom templates the
@@ -321,11 +356,9 @@ pub fn serve(options: &ServeOptions) -> Result<(), MkslidesError> {
     window::ensure_webview_available()?;
 
     // No `D-` row covers a temporary directory that cannot be created, so it is reported as an
-    // unexpected failure rather than given invented wording.
-    let temp_dir = tempfile::Builder::new()
-        .prefix(TEMP_DIR_PREFIX)
-        .tempdir()
-        .context("creating the temporary site directory")?;
+    // unexpected failure rather than given invented wording. The directory's owner-only mode is
+    // `create_temp_site_dir`'s; only the context that reports the failure is this call's.
+    let temp_dir = create_temp_site_dir().context("creating the temporary site directory")?;
     let site_dir = temp_dir.path().to_path_buf();
 
     // The custom templates the configuration names, resolved once for both snapshots below. They are
@@ -474,6 +507,40 @@ mod tests {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         assert!(name.starts_with("mkslides-"), "{name}");
+    }
+
+    /// The served tree carries the author's own deck sources, page text included, so the directory
+    /// `serve` builds into must be reachable only by the user running it, for as long as it exists —
+    /// a tree left behind by a signal-killed run included (`FR-2`). `tempfile`'s own default is
+    /// `0o777` before the umask and it never tightens that, so this pins the mode the helper asks
+    /// for rather than the crate's default. Pinning the directory is enough: a page inside it is
+    /// reached through the directory, so `0o700` on the tree is what a second account runs into
+    /// first, whatever the file modes beneath it happen to be.
+    ///
+    /// The name is pinned here too, because the smoke test recognises `serve`'s tree by
+    /// [`TEMP_DIR_PREFIX`] and this helper now creates it (AAP 0.9.1).
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_site_dir_is_reachable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_temp_site_dir().expect("a temporary directory is creatable");
+        let mode = fs::metadata(dir.path())
+            .expect("the temporary directory is statable")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "only the user running serve may reach the tree it serves"
+        );
+
+        let name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        assert!(name.starts_with(TEMP_DIR_PREFIX), "{name}");
     }
 
     /// `FR-12` fixes the debounce; `DR-9` guarantees no option can change it.

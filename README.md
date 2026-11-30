@@ -81,7 +81,7 @@ overlay in the window, and the next successful rebuild clears both.
 |-----------|------|--------|
 | `0` | The command succeeded, or `--help` or `--version` was printed. | stdout empty; any warnings on stderr. |
 | `1` | A user or config error: missing path, missing `-f` config file, invalid YAML, unknown plugin, template error, unwritable site dir, no Webview runtime. | an `error: …` line on stderr. |
-| `2` | An argument error from the parser: unknown sub-command, unknown option, missing option value, unexpected extra positional. | the parser's message and a usage line on stderr. |
+| `2` | An argument error from the parser: unknown sub-command, unknown option, missing option value, unexpected extra positional. | the parser's message on stderr, with a usage line for the cases that print one — an unknown sub-command or option and an unexpected extra positional — while a missing option value carries only `a value is required for '--site-dir <DIR>' but none was supplied` and the `For more information, try '--help'.` hint. |
 
 stdout is deliberately empty on a successful run, so the tool composes in scripts. Every diagnostic goes to
 stderr, one line each, prefixed `warning: ` or `error: `, and names the file, path, template or plugin you have
@@ -128,7 +128,8 @@ Three rules apply to the file as a whole:
 - A key the tool does not know is a warning naming the key and the config file; under `--strict` it is an error
   and the run stops there. The check covers the top level and the inside of `index` and `slides`.
 - A relative `index.template`, `slides.template` or `slides.favicon` resolves against the directory of the
-  config file, not the current working directory.
+  config file, not the current working directory, and has to stay inside it: a path that leaves it is refused
+  before the file is read — the favicon with a `D-11` warning that names it, a template with the `D-12` error.
 - A custom template replaces the embedded one completely; the two are never mixed.
 
 A complete `mkslides.yml`:
@@ -221,9 +222,14 @@ site-relative collisions included.
 its deck title. It is written even when no deck was found.
 
 Every local asset a deck references is copied to the same path relative to `PATH`: a relative path in a
-Markdown image or link, an HTML `src` or `href`, or a `data-background-*` attribute. Absolute URLs are left
-untouched. A referenced asset that does not exist is a warning naming the deck and the asset; one that resolves
-outside `PATH` is a warning and is not copied, because its destination would fall outside the site directory.
+Markdown image or link, an HTML `src` or `href`, or one of the four background attributes that name a file —
+`data-background`, `data-background-image`, `data-background-video` and `data-background-iframe`. The other
+`data-background-*` attributes (`-size`, `-color`, `-position`, `-repeat`, `-opacity`, `-transition`,
+`-gradient`, `-interactive`) carry CSS values rather than file paths and are not read as asset references, so
+`data-background-size="cover"` is never reported as a missing asset. Absolute URLs are left untouched. A
+referenced asset that does not exist is a warning naming the deck and the asset; one that resolves outside
+`PATH` — by its spelling, or through a symbolic link whose target leaves it — is a warning and is not
+copied, because its destination would fall outside the site directory.
 
 Every link a generated page carries is relative to the page itself, so a built site works from `file://`, from
 the preview window and from any static host, with no configuration.
@@ -343,11 +349,13 @@ request for a file it does not use and paints nothing differently.
 
 | Platform | Version floor | Runtime `serve` needs | Packages to build |
 |----------|---------------|-----------------------|-------------------|
-| Linux | Ubuntu 22.04 or newer, or any distribution with WebKitGTK 4.1 | `libwebkit2gtk-4.1` and `libgtk-3`; the window is built through `build_gtk`, so Wayland and X11 both work | `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `pkg-config` |
+| Linux | Ubuntu 22.04 or newer, or any distribution with WebKitGTK 4.1 | `libwebkit2gtk-4.1`, `libgtk-3` and an X11 or Wayland session (`DISPLAY` or `WAYLAND_DISPLAY`); the window is built through `build_gtk`, so either server works | `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `pkg-config` |
 | macOS | 11 or newer | The system WKWebView; nothing to install | Xcode command line tools |
 | Windows | 10 or newer | Microsoft Edge WebView2 Evergreen Runtime, preinstalled on Windows 11 | MSVC toolchain |
 
-Only `serve` needs a Webview runtime; `build` needs nothing beyond the binary on all three platforms. When the
+Only `serve` initialises a Webview runtime; `build` never does, so `build` opens no window and needs no
+display server. The linked libraries are a separate requirement: on Linux they load before `main` runs, so
+`build` needs `libwebkit2gtk-4.1` and `libgtk-3` installed too, as the Linux note below says. When the
 preview cannot start, the run prints `error: no WebView runtime: <detail>` followed by a guidance line naming
 what to install, and exits 1.
 
@@ -355,9 +363,15 @@ On Linux the binary links `libwebkit2gtk-4.1` and `libgtk-3` dynamically, so a m
 the dynamic loader before `main` runs and cannot print that guidance line. Install `libwebkit2gtk-4.1-0` and
 `libgtk-3-0` on Debian or Ubuntu, or `webkit2gtk4.1` and `gtk3` on Fedora, in that case.
 
-On a host with no DRI3-capable graphics device — a headless CI runner, or a container without `/dev/dri` —
-`serve`'s WebKitGTK and EGL stack writes these two lines to stderr while the window is being created, before any
-page appears:
+On Linux `serve` also needs a display server. A host where neither `DISPLAY` nor `WAYLAND_DISPLAY` names a
+running one — an unset or empty value names none — is refused before the window is created, and prints
+`error: no WebView runtime: no display server: neither DISPLAY nor WAYLAND_DISPLAY is set` followed by the
+same install guidance line, so on a headless machine check the display before installing the packages that
+line names.
+
+On a host with no DRI3-capable graphics device — a CI runner driving `serve` under `xvfb-run`, or a
+container without `/dev/dri` — `serve`'s WebKitGTK and EGL stack writes these two lines to stderr while the
+window is being created, before any page appears:
 
 ```text
 libEGL warning: DRI3 error: Could not get DRI3 device
@@ -425,8 +439,11 @@ Elsewhere, drop the `xvfb-run -a` prefix; CI runs these three on Linux only. `te
 build with an upstream Python build of the same input, so it needs CPython 3.13 or newer — which upstream
 2.0.24 declares — installs that release into `target/parity/venv` through
 `tests/parity/generate_upstream.sh`, and fails rather than skipping when Python is missing or too old. The
-window suite runs single-threaded because each of its tests opens a real window and edits the same reference
-fixture.
+window suite runs single-threaded because its scripted cases share one real window, which `tao` only permits
+on the thread it treats as the main one, and because the cases that inspect `serve`'s temporary `mkslides-*`
+directories must not see a directory a sibling case created. It is a convention rather than a correctness
+requirement: every case builds into a temporary directory of its own, and the harness holds an exclusive
+lock on the shared window for its whole run.
 
 ## Compatibility
 
@@ -455,15 +472,21 @@ accidental divergence fails the suite.
 
 ### How each claim is verified, and what happens when a check disagrees
 
-Every row of the register but two rests on a check run against the installed 2.0.24, never on recall, and the
+Every row of the register but three rests on a check run against the installed 2.0.24, never on recall, and the
 checks are executable: the deviation-register stage of `tests/parity/generate_upstream.sh` reads the release it
 has just installed and asserts each such row's upstream column against it. Each check prints one line on stderr
 naming its row, and a contradiction fails the run quoting the row, the value recorded in the register and the
-value the installed package actually gives. The two rows no upstream read settles are DR-20 and DR-24. DR-20
-records a pin this project holds for its own MSRV, and `cargo +1.85.0 build --locked` is what checks it. DR-24
-records what upstream's own build does with two producers of one site-relative path — the last writer wins —
-and only a build of such an input shows that, never a read of the package; the row is checked from this side
-instead, by the collision cases in `src/builder/mod.rs` and their end-to-end counterparts in `tests/builder.rs`.
+value the installed package actually gives. The three rows no upstream read settles are DR-20, DR-24 and DR-25.
+DR-20 records a pin this project holds for its own MSRV, and `cargo +1.85.0 build --locked` is what checks it.
+DR-24 records what upstream's own build does with two producers of one site-relative path — the last writer
+wins — and only a build of such an input shows that, never a read of the package; the row is checked from this
+side instead, by the collision cases in `src/builder/mod.rs` and their end-to-end counterparts in
+`tests/builder.rs`. DR-25 records a page-level decision this tool makes about the deck page's stylesheet set —
+the extra `revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link after the theme stylesheet — so no
+read of the installed package settles it; it is checked from this side by `tests/builder.rs`'s
+`every_deck_page_links_the_league_gothic_face_sheet`, which asserts that link on a root deck and on a nested
+deck, and by `tests/parity.rs`, whose `theme_stem` filter drops any sheet under `theme/fonts/`, so the theme
+comparison still means exactly one reveal.js theme.
 
 | Claim class | Check | If the check contradicts the register |
 |-------------|-------|----------------------------------------|
@@ -475,18 +498,23 @@ instead, by the collision cases in `src/builder/mod.rs` and their end-to-end cou
 | Template variables and index links (DR-14, DR-15, DR-16) | It reads the packaged `index.html.jinja` and `slideshow.html.jinja` and asserts every variable each row names, plus the `?showNotes=true`, `?print-pdf` and `?print-pdf&showNotes=separate-page` link suffixes. | The upstream column is corrected; the contract is unchanged. |
 | Preview transport (DR-10) | It checks that the installed `mkslides/serve.py` is built on `livereload`, a local HTTP server. | The upstream column is corrected; the contract is unchanged. The request's core objective and assumption A1 fix the Webview here. |
 | Markdown rendering location (assumption A3) | It reads the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it. | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
+| Deck page KaTeX configuration (DR-26) | It reads the packaged `slideshow.html.jinja`: no `katex` option is set and the author's `revealjs` map is iterated into `Reveal.initialize`, which is what leaves the math plugin on its own CDN base. | The upstream column is corrected; the page's `katex.local` default stays, because a `math` deck cannot typeset offline without it (`NFR-3`, DR-22). |
+| Custom template paths (DR-27) | It reads the loader the installed `constants.py` builds for a custom template, `FileSystemLoader(".")`, so a template name resolves from the process's current directory and never from the packaged templates. | The upstream column is corrected; the config-file-relative base stays, because it is the one base a build started from another directory can honour (`AAP` 0.4.4). |
+| Favicon output path (DR-28) | It checks `markupgenerator.py` for the favicon's URL passthrough and for the link it takes from `self.output_directory_path / favicon`, the path the general non-Markdown copy leaves the file at. | The upstream column is corrected; the site-root copy stays, because the index page has no directory of its own to reach back from (`AAP` 0.4.4). |
 | Deck page and site-path collisions (DR-24) | The collision cases in `src/builder/mod.rs` — `a_root_index_md_deck_is_refused_and_the_last_good_site_survives`, `a_single_file_path_named_index_md_is_refused_the_same_way`, `two_decks_that_map_to_one_page_are_refused_naming_both`, `an_asset_on_a_payload_path_warns_and_keeps_the_vendored_file` and `a_deck_on_a_payload_file_an_asset_on_a_page_and_a_favicon_collision_are_refused` — together with their end-to-end counterparts in `tests/builder.rs`, `a_deck_on_the_listing_page_is_refused_and_the_last_good_site_survives` and `two_decks_that_map_to_one_page_are_refused`. | A contradiction is a defect in the code, not a correction to the row: the refusals are the request's output layout (`FR-5`, `FR-7`, `FR-9`), `NFR-8` requires each to name what the user must change, and the row's upstream column records behaviour no check here re-reads. |
+| Deck page stylesheet set (DR-25) | The `tests/builder.rs` case `every_deck_page_links_the_league_gothic_face_sheet`, which asserts the `<page-relative base>revealjs/dist/theme/fonts/league-gothic/league-gothic.css` link on a root deck and on a nested deck, and the `theme_stem` filter in `tests/parity.rs`, which drops any stylesheet under `theme/fonts/` so the theme comparison still means exactly one reveal.js theme. | A contradiction is a defect in the code or in its tests, not a correction to the row: the link is what makes a face a vendored theme names actually render, and the row's upstream column records a decision no read of the installed package settles. |
 | `wry` and `tao` co-resolution (PA-7) | The `Check the wry/tao raw-window-handle resolution` step of `.github/workflows/ci.yml`, runnable locally as `cargo tree -i raw-window-handle --locked`, failing unless exactly one `raw-window-handle v` line appears and it lies in the 0.6 line. | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
 
-Every check but the last two is performed on every parity run —
-`PARITY_PYTHON="$(command -v python3)" cargo test --test parity --locked -- --ignored`, which the
-Ubuntu job in `.github/workflows/ci.yml` runs — because the harness runs the stage against the
-release it has just installed. The two it does not run are the collision row, whose cases live
-in the crate's own test targets, and the pairing gate, whose check is the `cargo tree` step.
+Every check in the table but the last three is performed by the deviation-register stage on every parity run —
+`PARITY_PYTHON="$(command -v python3)" cargo test --test parity --locked -- --ignored`, which the Ubuntu job in
+`.github/workflows/ci.yml` runs — because the harness runs the stage against the release it has just installed.
+The three the stage does not run are the collision row, whose cases live in the crate's own test targets; the
+deck page stylesheet row, whose `tests/builder.rs` case lives there too and whose `theme_stem` half runs with
+the comparison in `tests/parity.rs`; and the pairing gate, whose check is the `cargo tree` step.
 
-Apart from the Markdown row, a contradicting parity check corrects the upstream column of the
-register and nothing else: AAP A2 makes the request's contract authoritative, so the Rust
-implementation is never changed to follow upstream.
+Apart from the Markdown row and the two rows checked from this side, a contradicting parity check
+corrects the upstream column of the register and nothing else: AAP A2 makes the request's contract
+authoritative, so the Rust implementation is never changed to follow upstream.
 
 ### What the parity comparison normalises
 

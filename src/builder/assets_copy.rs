@@ -49,9 +49,15 @@
 //! that is what a relative path in the deck means (AAP 0.4.6), and its destination is its path
 //! relative to the input root, carried as path components: `b.md` referencing `img/pic.png` copies
 //! it to `img/pic.png`, and `sub/c.md` referencing `../img/pic.png` copies it to the same place. A
-//! reference that normalises outside the input root would land outside the site directory this
-//! tool owns, so it is reported (`D-11`, DR-23) and not copied — the user is told where it points
-//! and where that is relative to, instead of a file appearing somewhere nobody asked for.
+//! reference that resolves outside the input root would land outside the site directory this tool
+//! owns, so it is reported (`D-11`, DR-23) and not copied — the user is told where it points and
+//! where that is relative to, instead of a file appearing somewhere nobody asked for.
+//!
+//! Containment is decided in the shape the filesystem gives a path, not only in the shape the deck
+//! spelled: `![a](../../secret.png)` is refused for folding out of the root, and `![a](linked.png)`
+//! where `linked.png` is a symbolic link to the same file is refused for the same reason once the
+//! link is resolved. The two are one escape with two spellings and produce one `D-11` finding; a
+//! link whose target stays inside the root is copied like the file it names.
 //!
 //! The destination is a `PathBuf` from the moment it is derived to the moment the file is written
 //! (AAP 0.16.1: build every site-relative path with `Path`/`PathBuf` and convert to a URL only at
@@ -74,11 +80,15 @@
 //! pure function of the body string, which is what keeps the scanner's tests free of temporary
 //! files.
 //!
-//! Paths are folded lexically rather than through `fs::canonicalize`: a missing asset has to be
-//! reported by its intended location, canonicalising fails for a path that does not exist, and
-//! following symbolic links would compare a path as written against a path as resolved. No
-//! `regex` crate either — AAP 0.9.1 fixes the dependency list, and the scanning below is
-//! hand-written to stay inside it.
+//! The first containment test is the lexical fold and the second is the resolved one, in that
+//! order. A missing asset has to be reported by its intended location, and `fs::canonicalize`
+//! refuses a path that does not exist, so the spelling is what decides "not here" (`D-10`). The
+//! spelling cannot decide "inside" on its own, because a path that stays under the root as written
+//! may leave it once the filesystem follows a link; a candidate that resolves to a file is
+//! therefore also required to be inside the root in the shape `discover::is_inside_dir` compares —
+//! the crate's one answer to "which directory does this spelling name", which sees through a link
+//! exactly as the `D-14` guard does. No `regex` crate either — AAP 0.9.1 fixes the dependency list,
+//! and the scanning below is hand-written to stay inside it.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -88,7 +98,7 @@ use std::path::{Component, Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 
-use crate::builder::discover::{lexical_absolute, to_slash};
+use crate::builder::discover::{is_inside_dir, lexical_absolute, to_slash};
 use crate::config::schema::Config;
 
 /// Extension, without its dot, of a file that is a deck rather than an asset (FR-8).
@@ -162,10 +172,11 @@ pub enum AssetTarget {
         /// Its site-root-relative destination, as path components (AAP 0.16.1).
         dest_rel: PathBuf,
     },
-    /// The reference normalises to a path outside the root (`D-11`): skipped, never copied.
+    /// The reference resolves outside the root (`D-11`): skipped, never copied.
     OutsideRoot {
-        /// The lexically relative path from the root, which begins with `../` for the escape that
-        /// produced it and is what the message names.
+        /// The path the reference names, relative to the root: `../shared/logo.png` for a spelling
+        /// that folds out of it, and the reference's own site-relative path for a link whose target
+        /// leaves the root once it is resolved. Either way it is what the message names.
         dest_rel: String,
     },
     /// The reference resolves inside the root but the file is absent (`D-10`).
@@ -185,7 +196,9 @@ pub enum AssetTarget {
 /// The resolved site favicon.
 ///
 /// Derived from AAP 0.5.2, which gives this module the favicon copy alongside the deck assets but
-/// names no function for it.
+/// names no function for it. A configured path is confined to the directory it resolves against
+/// (`D-11`, DR-23), so a favicon can only ever be a file the user offered this tool along with the
+/// site, never one it was pointed at from somewhere else on the filesystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaviconTarget {
     /// No `slides.favicon` was configured, so no `<link>` is emitted.
@@ -203,6 +216,18 @@ pub enum FaviconTarget {
     /// A dead `<link rel="icon">` is worse than none, so the caller passes `None` to the template.
     Missing {
         /// The resolved path that was looked for.
+        path: PathBuf,
+    },
+    /// The configured favicon resolves outside the config file's directory (`D-11`, DR-23), so it
+    /// is neither copied nor linked.
+    ///
+    /// Copying it would publish a file the user never offered the tool, and the `<link rel="icon">`
+    /// would name it on every page. A link inside that directory whose target leaves it is refused
+    /// the same way, because the containment test resolves links rather than comparing spellings.
+    /// Reported before existence is even looked at, so the diagnostic states the rule instead of
+    /// "missing" (`D-11`, not `D-10`).
+    OutsideRoot {
+        /// The resolved path that escaped the directory it is confined to.
         path: PathBuf,
     },
 }
@@ -337,6 +362,17 @@ pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
     assets
 }
 
+/// The directory a configured `slides.favicon` is confined to (`D-11`, DR-23).
+///
+/// A relative `slides.favicon` resolves against the config file's directory (AAP 0.4.1), so that
+/// directory is the tree the favicon has to stay inside: it is where the user offered the file, and
+/// anything else on the filesystem is a file this tool was never given. With no config file there
+/// is nothing to resolve against and a relative path already stands against the working directory,
+/// so `.` is the base.
+pub(crate) fn favicon_base(config_dir: Option<&Path>) -> &Path {
+    config_dir.unwrap_or(Path::new("."))
+}
+
 /// Resolves `config.slides.favicon` against the config file's directory (AAP 0.4.1, AAP 0.5.2).
 ///
 /// A relative `slides.favicon` is resolved against the directory holding the config file, and
@@ -344,6 +380,13 @@ pub fn collect_deck_assets(deck: &Path, body: &str, root: &Path) -> DeckAssets {
 /// already resolved against the current working directory. The favicon is copied to the *site
 /// root* rather than mirroring a source tree, because both templates link it by a
 /// site-root-relative path and the index page has no directory of its own to reach back from.
+///
+/// That directory is also the boundary the configured path is held to (`D-11`, DR-23): a favicon
+/// spelled `../../etc/passwd`, or one naming an absolute path somewhere else, is answered with
+/// [`FaviconTarget::OutsideRoot`] rather than being read, copied to the site root and linked from
+/// every page. The containment test runs before the existence test, so the answer states the rule
+/// instead of "missing", and it compares resolved shapes, so a link that sits inside the directory
+/// while pointing out of it is refused as well.
 ///
 /// Derived from AAP 0.5.2, which gives this module the favicon copy alongside the deck assets but
 /// names no function for it.
@@ -355,6 +398,9 @@ pub fn favicon_target(config: &Config, config_dir: Option<&Path>) -> FaviconTarg
         Some(dir) if configured.is_relative() => dir.join(configured),
         _ => configured.to_path_buf(),
     };
+    if !is_inside_dir(favicon_base(config_dir), &resolved) {
+        return FaviconTarget::OutsideRoot { path: resolved };
+    }
     let file_name = match resolved.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
         None => return FaviconTarget::Missing { path: resolved },
@@ -454,7 +500,7 @@ pub fn copy(job: &CopyJob, site_dir: &Path) -> Result<(), CopyError> {
     Ok(())
 }
 
-/// One resolved candidate path, before its existence is known.
+/// One resolved candidate path, and where it lands relative to the root.
 enum Found {
     /// A copyable file inside the root, with its site-root-relative destination.
     Copyable {
@@ -470,18 +516,28 @@ enum Found {
         /// The site-root-relative path that was looked for.
         dest_rel: String,
     },
-    /// A path that normalises outside the root.
+    /// A path that resolves outside the root: a spelling that folds out of it, or a link inside it
+    /// whose target leaves it.
     Outside {
-        /// The path as seen from the root, `..` segments included.
+        /// The path as seen from the root: `..` segments for a spelling that escaped by folding, and
+        /// the reference's own site-relative path for a link that escaped once resolved.
         dest_rel: String,
     },
 }
 
 /// Resolves `target` against `deck_dir` and classifies where it lands relative to `root`.
 ///
-/// `root` and `deck_dir` are absolute and folded, so containment is a component-wise prefix test
-/// between two paths in the same shape — no substring matching on path text, and no
-/// `fs::canonicalize`, whose answers would depend on which parts of the tree happen to exist.
+/// `root` and `deck_dir` are absolute and folded, so the first containment decision is a
+/// component-wise prefix test between two paths in the same shape — no substring matching on path
+/// text, and no `fs::canonicalize` yet, whose answer would depend on which parts of the tree happen
+/// to exist. That test is what keeps a missing asset reported by its intended location (`D-10`).
+///
+/// It cannot be the only one. A path that stays inside the root as written may leave it once the
+/// filesystem resolves it, which is what a symbolic link inside the root pointing outside it does;
+/// following the link would copy a file from outside the tree the tool owns into the site it
+/// publishes. A candidate that resolves to a file is therefore also required to be inside the root
+/// in the shape `discover::is_inside_dir` compares, and one that is not is `D-11` — the same
+/// finding the lexical escape produces, because the two are one escape with two spellings (DR-23).
 ///
 /// A path that exists but cannot be read is reported as absent: it cannot be copied either way, and
 /// `D-10` is the diagnostic that names it to the user.
@@ -505,6 +561,11 @@ fn found_at(root: &Path, deck_dir: &Path, target: &str) -> Found {
     // which is what a message needs.
     let dest_rel = inside.to_path_buf();
     match fs::metadata(&candidate) {
+        // The spelling is inside the root, but a link may still lead out of it: the resolved shape
+        // is what the copy's containment rule is judged in (`D-11`, DR-23).
+        Ok(metadata) if metadata.is_file() && !is_inside_dir(root, &candidate) => Found::Outside {
+            dest_rel: relative_slash(root, &candidate),
+        },
         Ok(metadata) if metadata.is_file() => Found::Copyable {
             source: candidate,
             dest_rel,
@@ -518,9 +579,11 @@ fn found_at(root: &Path, deck_dir: &Path, target: &str) -> Found {
 
 /// Renders `target` relative to `root` as a `/`-joined string, `..` segments included.
 ///
-/// Only a path that escaped the root reaches here, so the result legitimately begins with `../`:
-/// that is what tells the user where the reference points and why it cannot be copied into a site
-/// directory confined to the root the tool owns (DR-23).
+/// Only a path that escaped the root reaches here, by its spelling or — inside the tree as written
+/// — through a link that left it, so the result legitimately begins with `../` in the first case
+/// and names the reference's own site-relative path in the second. Either way it is what tells the
+/// user where the reference points and why it cannot be copied into a site directory confined to
+/// the root the tool owns (DR-23).
 fn relative_slash(root: &Path, target: &Path) -> String {
     let root: Vec<Component<'_>> = root.components().collect();
     let target: Vec<Component<'_>> = target.components().collect();
@@ -1438,6 +1501,59 @@ mod tests {
         );
     }
 
+    /// A link that leaves the input root is the same escape as a lexical `../`, so it is refused the
+    /// same way and reaches no copy job: following it would republish a file from outside the tree
+    /// the build was given (`D-11`, DR-23).
+    #[cfg(unix)]
+    #[test]
+    fn a_reference_through_a_link_that_leaves_the_root_is_never_copied() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, root) = fixture();
+        let secret = directory.path().join("secret.png");
+        write(&secret, "outside bytes\n");
+        symlink(&secret, root.join("linked.png")).expect("a link out of the input root");
+
+        assert_eq!(
+            resolve_asset(&root.join("a.md"), "linked.png", &root),
+            AssetTarget::OutsideRoot {
+                dest_rel: "linked.png".to_owned(),
+            }
+        );
+
+        let assets = collect_deck_assets(&root.join("a.md"), "![a](linked.png)\n", &root);
+        assert!(assets.jobs.is_empty(), "{:?}", assets.jobs);
+        assert!(assets.missing.is_empty(), "{:?}", assets.missing);
+        assert_eq!(assets.outside_root, vec!["linked.png"]);
+    }
+
+    /// A link that stays inside the root names a file the build may publish, so it is resolved and
+    /// copied to the reference's own site-relative path exactly as a real file there would be.
+    #[cfg(unix)]
+    #[test]
+    fn a_reference_through_a_link_that_stays_inside_the_root_is_still_copied() {
+        use std::os::unix::fs::symlink;
+
+        let (_directory, root) = fixture();
+        symlink(root.join("img/pic.png"), root.join("img/alias.png"))
+            .expect("a link inside the input root");
+
+        assert_eq!(
+            resolve_asset(&root.join("a.md"), "img/alias.png", &root),
+            AssetTarget::File {
+                source: root.join("img/alias.png"),
+                dest_rel: PathBuf::from("img/alias.png"),
+            }
+        );
+        assert_eq!(
+            collect_deck_assets(&root.join("a.md"), "![a](img/alias.png)\n", &root).jobs,
+            vec![CopyJob {
+                source: root.join("img/alias.png"),
+                dest_rel: PathBuf::from("img/alias.png"),
+            }]
+        );
+    }
+
     #[test]
     fn collection_collapses_repeated_paths_on_every_list() {
         let (_directory, root) = fixture();
@@ -1512,6 +1628,60 @@ mod tests {
             favicon_target(&config, Some(&root)),
             FaviconTarget::Missing {
                 path: root.join("nope.png"),
+            }
+        );
+    }
+
+    /// A favicon outside the directory its config file sits in is refused before its existence is
+    /// even looked at, so the answer states the containment rule rather than "missing" (`D-11`,
+    /// DR-23): the copy would publish a file the config never offered the tool and link it from
+    /// every page.
+    #[test]
+    fn a_favicon_that_leaves_the_config_directory_is_refused() {
+        let (directory, root) = fixture();
+        let outside = directory.path().join("favicon.png");
+        write(&outside, "icon bytes\n");
+
+        let cases = [
+            // A `..` escape, and the absolute spelling of the same file.
+            (PathBuf::from("../favicon.png"), root.join("../favicon.png")),
+            (outside.clone(), outside.clone()),
+            // The rule is decided before existence, so an escaping path that is not there is this
+            // finding rather than `D-10`.
+            (PathBuf::from("../nope.png"), root.join("../nope.png")),
+        ];
+
+        for (configured, escaped) in cases {
+            let mut config = Config::default();
+            config.slides.favicon = Some(configured.clone());
+            assert_eq!(
+                favicon_target(&config, Some(&root)),
+                FaviconTarget::OutsideRoot { path: escaped },
+                "case: {}",
+                configured.display()
+            );
+        }
+    }
+
+    /// The containment test compares resolved shapes, so a link that sits inside the config
+    /// directory while pointing out of it is refused as the escape it really is (`D-11`, DR-23).
+    #[cfg(unix)]
+    #[test]
+    fn a_favicon_that_links_out_of_the_config_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, root) = fixture();
+        let secret = directory.path().join("secret.png");
+        write(&secret, "outside bytes\n");
+        symlink(&secret, root.join("favicon.png"))
+            .expect("a favicon link out of the config directory");
+
+        let mut config = Config::default();
+        config.slides.favicon = Some(PathBuf::from("favicon.png"));
+        assert_eq!(
+            favicon_target(&config, Some(&root)),
+            FaviconTarget::OutsideRoot {
+                path: root.join("favicon.png"),
             }
         );
     }

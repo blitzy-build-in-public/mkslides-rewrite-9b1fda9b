@@ -8,6 +8,17 @@
 //! parse, render or undefined-variable fault as D-12 (`template '<template>' line <n>: <detail>`,
 //! exit 1).
 //!
+//! # A user template stays inside the tree its path is named in
+//!
+//! `slides.template` and `index.template` resolve against the config file's directory — the working
+//! directory when the run has no config file — and a path that leaves that directory is refused with
+//! D-12 instead of read: lexically through `..`, as an absolute path elsewhere, or through a symbolic
+//! link whose target is outside. That is DR-23's discipline, which keeps every path-bearing surface
+//! inside the tree it is resolved against, applied to the one surface that reads a file and then
+//! evaluates it as a `minijinja` template (AAP 0.4.7). Refusing rather than falling back to the
+//! embedded template is what the author's own choice of path demands: the file they named either
+//! renders or is reported, and no page is written from a template nobody asked for.
+//!
 //! # What this module owns, and what it deliberately does not
 //!
 //! FR-6's embedding rule is here: a deck's Markdown reaches the page as text inside
@@ -62,6 +73,7 @@ use std::path::{Path, PathBuf};
 use minijinja::{AutoEscape, Environment, Error as MinijinjaError, UndefinedBehavior, Value};
 
 use crate::assets;
+use crate::builder::discover;
 use crate::config::frontmatter::DeckSettings;
 use crate::config::schema::{Config, PluginName, RevealjsMap};
 use crate::error::MkslidesError;
@@ -171,13 +183,21 @@ impl Templates {
     ///
     /// `slides.template` and `index.template` are optional; when one is absent its embedded
     /// template is used. A relative path is joined to `config_dir` — the config file's directory,
-    /// as `crate::config::load` reports it — and an absolute path is used as given, which is what
+    /// as `crate::config::load` reports it — and an absolute path is read where it is, which is what
     /// makes a template path mean the same thing from any working directory.
+    ///
+    /// Either spelling must stay inside `resolve_base` — that directory, or the working directory
+    /// when there is no config file. A path that leaves it is refused and never read, and it is never
+    /// answered with the embedded template either: the author named that file, so a template either
+    /// renders from it or is reported. Containment is `discover::is_inside_dir`'s, which compares
+    /// both sides in the filesystem's own shape, so a symbolic link inside the tree whose target is
+    /// outside is refused as well (DR-23, module documentation).
     ///
     /// # Errors
     ///
-    /// Returns [`MkslidesError::TemplateError`] when a named template cannot be read. It is D-12
-    /// because that is the only template-scoped row of AAP 0.4.7, and the run exits 1.
+    /// Returns [`MkslidesError::TemplateError`] when a named template resolves outside
+    /// `resolve_base`, or cannot be read. Both are D-12, the only template-scoped row of AAP 0.4.7,
+    /// and the run exits 1 during the plan phase, before the site dir is touched.
     pub fn resolve(config: &Config, config_dir: Option<&Path>) -> Result<Templates, MkslidesError> {
         Ok(Templates {
             slide: resolve_template(
@@ -213,6 +233,9 @@ impl Templates {
 }
 
 /// Resolves one configured template path, falling back to the embedded text.
+///
+/// A configured path is resolved and contained by [`contained_template`] before anything is read, so
+/// the D-12 refusal of a path outside [`resolve_base`] happens here rather than in the reader.
 fn resolve_template(
     requested: Option<&Path>,
     config_dir: Option<&Path>,
@@ -221,22 +244,67 @@ fn resolve_template(
 ) -> Result<TemplateSource, MkslidesError> {
     match requested {
         None => Ok(TemplateSource::embedded(embedded_name, embedded_source)),
-        Some(requested) => {
-            let resolved = resolve_against(requested, config_dir);
-            TemplateSource::user(&resolved)
-        }
+        Some(requested) => TemplateSource::user(&contained_template(requested, config_dir)?),
     }
+}
+
+/// The directory a configured template path is resolved against, and has to stay inside.
+///
+/// A relative `slides.template` or `index.template` is joined to the config file's directory, so that
+/// directory is the tree the author named the template in; an absolute path is read where it is, and
+/// this is the tree it must still be inside for the same reason. A run with no config file cannot name
+/// a template at all (nothing but the config file sets either key), and `None` then means the working
+/// directory, which is the base a relative path resolves against anyway.
+fn resolve_base(config_dir: Option<&Path>) -> &Path {
+    config_dir.unwrap_or(Path::new("."))
 }
 
 /// Joins a configured template path to the config file's directory unless it is absolute.
 ///
+/// This is the resolution rule on its own, and every caller that is about to read the file passes the
+/// result through [`contained_template`]: the join says which path was named, and containment is a
+/// separate question about it. `configured_template_paths` shares both, so the paths `serve` snapshots
+/// cannot drift from the ones a build resolves.
+///
 /// A run with no config file cannot name a template, so `None` leaves the path as the user wrote it
-/// rather than inventing a base directory.
+/// rather than inventing a base directory; the working directory is then what a relative path means,
+/// which is why [`resolve_base`] answers the same `None` with `.`.
 fn resolve_against(path: &Path, config_dir: Option<&Path>) -> PathBuf {
     match config_dir {
         Some(dir) if !path.is_absolute() => dir.join(path),
         _ => path.to_path_buf(),
     }
+}
+
+/// The path a build reads a configured template from, or the D-12 refusal when it leaves its base.
+///
+/// A template is the author's own choice of file, but it is read and then evaluated as a `minijinja`
+/// template, so it is confined to the tree the configuration names it in exactly as a referenced asset
+/// is confined to the input root (DR-23, D-11). [`discover::is_inside_dir`] compares both sides in the
+/// shape [`discover::resolved_location`] gives them, so the three spellings of one escape — `..`, an
+/// absolute path elsewhere, a symbolic link to a target outside — all end up refused, and a link that
+/// stays inside is not.
+///
+/// The refusal is D-12 rather than a warning: no file is read, so there is no page to write, and the
+/// run exits 1 during the plan phase. The detail names the base the path escaped, which is the value
+/// the author has to change.
+fn contained_template(
+    requested: &Path,
+    config_dir: Option<&Path>,
+) -> Result<PathBuf, MkslidesError> {
+    let base = resolve_base(config_dir);
+    let resolved = resolve_against(requested, config_dir);
+    if discover::is_inside_dir(base, &resolved) {
+        return Ok(resolved);
+    }
+    Err(MkslidesError::TemplateError {
+        template: resolved.display().to_string(),
+        line: 1,
+        detail: format!(
+            "resolves outside {}; a template must stay inside the directory its path is relative to",
+            base.display()
+        ),
+    })
 }
 
 /// The template files `config` names, resolved exactly as [`Templates::resolve`] resolves them
@@ -254,7 +322,9 @@ fn resolve_against(path: &Path, config_dir: Option<&Path>) -> PathBuf {
 ///
 /// The deck template comes first and the index template second, and a template the configuration does
 /// not name is absent rather than reported as its embedded counterpart: the embedded templates are
-/// compiled into the binary and cannot change on disk.
+/// compiled into the binary and cannot change on disk. A path `contained_template` refuses is absent
+/// for the same reason a missing or unreadable one is: the build that follows reports it as D-12, and a
+/// file no page is rendered from is not a source of the served site.
 pub fn configured_template_paths(config: &Config, config_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for requested in [
@@ -264,7 +334,9 @@ pub fn configured_template_paths(config: &Config, config_dir: Option<&Path>) -> 
     .into_iter()
     .flatten()
     {
-        paths.push(resolve_against(requested, config_dir));
+        if let Ok(resolved) = contained_template(requested, config_dir) {
+            paths.push(resolved);
+        }
     }
     paths
 }
@@ -586,6 +658,13 @@ mod tests {
         config
     }
 
+    /// A configuration that points `index.template` at `template`.
+    fn config_with_index_template(template: &Path) -> Config {
+        let mut config = Config::default();
+        config.index.template = Some(template.to_path_buf());
+        config
+    }
+
     /// Renders the embedded deck template with a context built from `body`.
     fn render_embedded_slide(
         config: &Config,
@@ -614,7 +693,10 @@ mod tests {
         let mut config = config.clone();
         config.slides.template = Some(template.clone());
         let settings = settings_for(&config, body);
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        // The template lives in `dir`, so that is the directory the configuration names it in: a
+        // build passes the config file's own directory here, never `None`.
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
         let env = environment(&templates).expect("the user template parses");
         let ctx = slide_context(&settings, &config, None, body, false).expect("the context builds");
         render_deck(&env, &templates, &ctx).expect("the deck page renders")
@@ -763,6 +845,152 @@ mod tests {
         );
     }
 
+    /// The `D-12` refusal of a configured template that resolves outside the directory the
+    /// configuration names it in, asserting the base it escaped is named and no byte of the file
+    /// reached the diagnostic.
+    ///
+    /// The refusal is what `Templates::resolve` returns, which is the step before any template is
+    /// read or rendered, so a page built from `SENTINEL` cannot exist: the contents below never leave
+    /// the file.
+    fn assert_refused_outside(
+        config: &Config,
+        config_dir: &Path,
+        requested: &Path,
+        expected_template: &Path,
+    ) {
+        let error = Templates::resolve(config, Some(config_dir))
+            .expect_err("a template outside the config directory must be refused");
+
+        match error {
+            MkslidesError::TemplateError {
+                template,
+                line,
+                detail,
+            } => {
+                assert_eq!(
+                    template,
+                    expected_template.display().to_string(),
+                    "the diagnostic must name the resolved path for `{}`",
+                    requested.display()
+                );
+                assert_eq!(line, 1, "a path that is refused has no template line");
+                assert!(
+                    detail.starts_with(&format!("resolves outside {}", config_dir.display())),
+                    "the detail must name the base that was escaped: {detail}"
+                );
+                assert!(
+                    detail.contains("must stay inside the directory its path is relative to"),
+                    "the detail must state the rule: {detail}"
+                );
+                assert!(
+                    !detail.contains("SENTINEL") && !detail.contains("failed to read"),
+                    "the refusal must precede the read: {detail}"
+                );
+            }
+            other => panic!("expected D-12, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deck_template_outside_the_config_directory_is_refused_with_the_d12_diagnostic() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let config_dir = dir.path().join("config");
+        fs::create_dir(&config_dir).expect("the config directory is created");
+        let outside = dir.path().join("escaped.html");
+        fs::write(&outside, "SENTINEL {{ title }}").expect("the outside template is written");
+
+        // Both spellings of one escape: a `..` segment, and an absolute path that names the same
+        // file. A build reads them from a config file in `config_dir`, which is what confines them.
+        for requested in [PathBuf::from("../escaped.html"), outside.clone()] {
+            let config = config_with_slide_template(&requested);
+            let expected = if requested.is_absolute() {
+                requested.clone()
+            } else {
+                config_dir.join(&requested)
+            };
+
+            assert_refused_outside(&config, &config_dir, &requested, &expected);
+        }
+
+        assert!(outside.exists(), "the refused template is left in place");
+    }
+
+    #[test]
+    fn an_index_template_outside_the_config_directory_is_refused_the_same_way() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let config_dir = dir.path().join("config");
+        fs::create_dir(&config_dir).expect("the config directory is created");
+        let outside = dir.path().join("escaped.html");
+        fs::write(&outside, "SENTINEL {{ title }}").expect("the outside template is written");
+
+        for requested in [PathBuf::from("../escaped.html"), outside.clone()] {
+            let config = config_with_index_template(&requested);
+            let expected = if requested.is_absolute() {
+                requested.clone()
+            } else {
+                config_dir.join(&requested)
+            };
+
+            assert_refused_outside(&config, &config_dir, &requested, &expected);
+        }
+
+        assert!(outside.exists(), "the refused template is left in place");
+    }
+
+    #[test]
+    fn an_in_tree_template_resolves_and_renders_however_its_path_is_spelled() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let template = dir.path().join("deck.html");
+        fs::write(&template, "<title>{{ title }}</title>").expect("the template is written");
+
+        // The two spellings containment must not disturb: a path relative to the config file's
+        // directory, and an absolute path inside it.
+        for requested in [PathBuf::from("deck.html"), template.clone()] {
+            let mut config = Config::default();
+            config.slides.template = Some(requested.clone());
+
+            let templates = Templates::resolve(&config, Some(dir.path()))
+                .expect("a template inside the config directory resolves");
+            assert_eq!(
+                templates.name(TemplateKind::Slide),
+                template.display().to_string(),
+                "`{}` did not resolve to the file itself",
+                requested.display()
+            );
+
+            let env = environment(&templates).expect("the in-tree template parses");
+            let settings = settings_for(&config, "# Deck\n");
+            let ctx = slide_context(&settings, &config, None, "# Deck\n", false)
+                .expect("the context builds");
+            assert_eq!(
+                render_deck(&env, &templates, &ctx).expect("the deck page renders"),
+                "<title>Deck</title>",
+                "`{}` did not render its page",
+                requested.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_config_directory_that_points_outside_it_is_refused() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let config_dir = dir.path().join("config");
+        fs::create_dir(&config_dir).expect("the config directory is created");
+        let outside = dir.path().join("escaped.html");
+        fs::write(&outside, "SENTINEL {{ title }}").expect("the outside template is written");
+        std::os::unix::fs::symlink(&outside, config_dir.join("deck.html"))
+            .expect("the link is created");
+        let config = config_with_slide_template(Path::new("deck.html"));
+
+        assert_refused_outside(
+            &config,
+            &config_dir,
+            Path::new("deck.html"),
+            &config_dir.join("deck.html"),
+        );
+    }
+
     #[test]
     fn configured_templates_are_the_ones_a_build_would_resolve_and_only_those() {
         assert!(
@@ -806,7 +1034,9 @@ mod tests {
         let missing = dir.path().join("absent.html");
         let config = config_with_slide_template(&missing);
 
-        let error = Templates::resolve(&config, None).expect_err("a missing template must fail");
+        // The file's own directory is the base, so containment holds and the read is what fails.
+        let error = Templates::resolve(&config, Some(dir.path()))
+            .expect_err("a missing template must fail");
 
         match error {
             MkslidesError::TemplateError {
@@ -829,7 +1059,8 @@ mod tests {
         fs::write(&template, "<p>{{ title }}</p><pre>{{ markdown }}</pre>")
             .expect("the template is written");
         let config = config_with_slide_template(&template);
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
         let env = environment(&templates).expect("the user template parses");
 
         let mut context: BTreeMap<&'static str, Value> = BTreeMap::new();
@@ -903,7 +1134,8 @@ mod tests {
         let template = dir.path().join("deck.html");
         fs::write(&template, "first line\n{{ missing }}\n").expect("the template is written");
         let config = config_with_slide_template(&template);
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
         let env = environment(&templates).expect("the user template parses");
         let empty: BTreeMap<&'static str, Value> = BTreeMap::new();
 
@@ -933,7 +1165,8 @@ mod tests {
         let template = dir.path().join("deck.html");
         fs::write(&template, "first line\n{% endif %}\n").expect("the template is written");
         let config = config_with_slide_template(&template);
-        let templates = Templates::resolve(&config, None).expect("the user template resolves");
+        let templates =
+            Templates::resolve(&config, Some(dir.path())).expect("the user template resolves");
 
         let error = environment(&templates).expect_err("an unparsable template must fail");
 

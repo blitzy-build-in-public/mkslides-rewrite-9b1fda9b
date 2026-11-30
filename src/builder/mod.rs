@@ -43,11 +43,11 @@
 //! # Diagnostic ownership
 //!
 //! This module emits the diagnostics of its own stages: `D-4` and `D-6` for front matter, `D-8` and
-//! `D-9` for the theme names, `D-10` and `D-11` for referenced assets, `D-12` for templates, `D-13`
-//! for the site dir, `D-14` for the guard and `D-15` for a deck-free input. Two rows belong to
-//! callers and are never raised here: `D-5` for an unknown config key is `src/cli.rs`'s (the config
-//! is already loaded when [`build_site`] is called, and a rebuild must not repeat it), and `D-17`
-//! for an unavailable watcher is `src/preview`'s.
+//! `D-9` for the theme names, `D-10` and `D-11` for referenced assets and for the configured
+//! favicon, `D-12` for templates, `D-13` for the site dir, `D-14` for the guard and `D-15` for a
+//! deck-free input. Two rows belong to callers and are never raised here: `D-5` for an unknown
+//! config key is `src/cli.rs`'s (the config is already loaded when [`build_site`] is called, and a
+//! rebuild must not repeat it), and `D-17` for an unavailable watcher is `src/preview`'s.
 //!
 //! The destination collisions of the plan half have no row in AAP 0.4.7 and so carry no D-number:
 //! two decks on one page, a deck on the listing page or on a payload file, an asset on a page, an
@@ -682,7 +682,10 @@ fn commit_site(
 /// would otherwise be split at the fragment and a name carrying `%` would not decode — and the copy
 /// the commit step performs, which keeps the raw name so the file is written under the name the user
 /// gave it. A configured favicon that does not exist is `D-10` reported against the config file, and
-/// yields no link at all: a dead `<link rel="icon">` is worse than none.
+/// one that resolves outside the config file's directory is `D-11` reported the same way; both yield
+/// no link at all, because a dead `<link rel="icon">` is worse than none and a file from outside the
+/// tree the build reads is not the user's to publish (DR-23). Under `--strict` that warning is the
+/// run's failure with its text unchanged and before the site dir is touched (`D-11`, AAP 0.4.8).
 fn resolve_favicon(
     options: &BuildOptions,
     diagnostics: &mut Diagnostics,
@@ -705,6 +708,25 @@ fn resolve_favicon(
             diagnostics.warn(Warning::MissingAsset {
                 asset,
                 deck: referrer,
+            })?;
+            Ok((None, None))
+        }
+        // A favicon outside the directory it resolves against is the favicon spelling of the escape
+        // `D-11` refuses for a deck asset, so it is reported in the same words: the copy would
+        // publish a file the user never offered this tool and link it from every page (DR-23). The
+        // configured spelling is what the message names, the config file is the reference the user
+        // must edit, and the boundary it escaped is the directory that config file sits in.
+        FaviconTarget::OutsideRoot { path } => {
+            let asset = options.config.slides.favicon.as_ref().map_or_else(
+                || path.display().to_string(),
+                |named| named.display().to_string(),
+            );
+            let referrer = options.config_file.clone().unwrap_or_else(|| path.clone());
+            let root = assets_copy::favicon_base(options.config_dir.as_deref()).to_path_buf();
+            diagnostics.warn(Warning::AssetOutsideRoot {
+                asset,
+                deck: referrer,
+                root,
             })?;
             Ok((None, None))
         }
@@ -786,16 +808,33 @@ fn read_deck(path: &Path, display: &Path) -> Result<String, MkslidesError> {
 ///
 /// The one place the pipeline deletes anything, and it sits after every fallible plan step so that a
 /// build which cannot succeed never destroys the site it would have replaced (FR-12, PF-2).
+///
+/// The directory that is created again carries the mode of the one it replaced, because the site
+/// dir is the caller's and its permissions are not the build's to change. `serve` builds into a
+/// temporary tree created owner-only, since that tree holds the author's own deck sources and must
+/// stay reachable only by the user running `serve` for as long as it exists (`FR-2`), and this step
+/// runs on the initial build and on every rebuild after it — a mode it widened here would stay
+/// widened for the rest of the preview. A `-d` site dir is the same question in another voice: a
+/// directory its owner narrowed to `0o700`, or gave a set-group bit, keeps it after a build. The
+/// default `0o777` before the umask that `create_dir_all` applies would widen all of them to
+/// `0o755`. The mode is restored before any page is written, so nothing the build emits ever sits
+/// in a tree another account can reach.
 fn empty_site_dir(site_dir: &Path, display: &Path) -> Result<(), MkslidesError> {
-    match fs::metadata(site_dir) {
+    let replaced_permissions = match fs::metadata(site_dir) {
         Ok(metadata) if metadata.is_dir() => {
+            let permissions = metadata.permissions();
             fs::remove_dir_all(site_dir).map_err(|_| not_writable(display))?;
+            Some(permissions)
         }
         Ok(_) => return Err(not_writable(display)),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(_) => return Err(not_writable(display)),
+    };
+    fs::create_dir_all(site_dir).map_err(|_| not_writable(display))?;
+    if let Some(permissions) = replaced_permissions {
+        fs::set_permissions(site_dir, permissions).map_err(|_| not_writable(display))?;
     }
-    fs::create_dir_all(site_dir).map_err(|_| not_writable(display))
+    Ok(())
 }
 
 /// Writes the planned pages, creating the directories they sit in.
@@ -1028,6 +1067,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `slides.favicon` naming a path outside the config file's directory is `D-11`: the file is
+    /// neither copied to the site root nor linked from any page, and under `--strict` the same
+    /// warning is the build's failure with its text unchanged (`D-11`, DR-23, AAP 0.4.8).
+    #[test]
+    fn a_favicon_outside_the_config_directory_is_reported_and_never_published() {
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+        write(
+            &workspace.path().join("favicon_out.png"),
+            "an icon from outside the input",
+        );
+        let config_file = input.join("mkslides.yml");
+        write(&config_file, "slides:\n  favicon: ../favicon_out.png\n");
+
+        let mut configured = options(&input, &site);
+        configured.config.slides.favicon = Some(PathBuf::from("../favicon_out.png"));
+        configured.config_file = Some(config_file.clone());
+        configured.config_dir = Some(input.clone());
+
+        let mut lenient = Diagnostics::new(false);
+        let outcome = build_site(&configured, &mut lenient).expect("a lenient run only warns");
+        assert_eq!(
+            outcome.warnings_emitted, 1,
+            "the escaping favicon is the build's only warning"
+        );
+        assert!(
+            !site.join("favicon_out.png").exists(),
+            "a file from outside the config directory is never republished"
+        );
+        for relative in ["index.html", "a.html"] {
+            let page = fs::read_to_string(site.join(relative)).expect("read the page");
+            assert_eq!(
+                icon_href(&page),
+                None,
+                "{relative} must link no icon: {page}"
+            );
+        }
+
+        let index_before = fs::read(site.join("index.html")).expect("read the first build");
+        let strict = build_site(&configured, &mut Diagnostics::new(true))
+            .expect_err("--strict escalates the warning");
+        match strict {
+            MkslidesError::EscalatedWarning(text) => assert_eq!(
+                text,
+                format!(
+                    "asset '../favicon_out.png' referenced from {} resolves outside {} and was not \
+                     copied",
+                    config_file.display(),
+                    input.display()
+                )
+            ),
+            other => panic!("expected an escalated warning, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(site.join("index.html")).expect("read the index after the refusal"),
+            index_before,
+            "a refused build leaves the last good site untouched"
+        );
     }
 
     #[test]
@@ -1295,6 +1396,38 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("site dir not writable: {}", site.display())
+        );
+    }
+
+    /// The site dir is the caller's directory: `serve` builds into an owner-only temporary tree
+    /// that holds the author's own deck sources (`FR-2`), and a `-d` directory may have been
+    /// narrowed by its owner too, so a build must hand the mode back rather than leave the default
+    /// `create_dir_all` applies.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_keeps_the_site_dirs_own_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = workspace();
+        let input = workspace.path().join("slides");
+        let site = workspace.path().join("site");
+        fixture(&input);
+        fs::create_dir_all(&site).expect("create the site directory");
+        fs::set_permissions(&site, fs::Permissions::from_mode(0o700))
+            .expect("narrow the site directory to its owner");
+
+        build_site(&options(&input, &site), &mut Diagnostics::new(false))
+            .expect("the build succeeds");
+
+        let mode = fs::metadata(&site)
+            .expect("the site directory is still there")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "the build keeps the mode it was given");
+        assert!(
+            site.join("index.html").is_file(),
+            "the site is still built into that directory"
         );
     }
 
