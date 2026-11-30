@@ -364,13 +364,26 @@ fn overlay_script(message: &str) -> String {
     format!("window.__mkslidesError({literal})")
 }
 
-/// The names under `std::env::temp_dir()` that `serve` could have created (`AAP` 0.9.1).
+/// The names under the host's `std::env::temp_dir()` that a `serve` could have created (`AAP` 0.9.1).
 ///
-/// [`TEMP_DIR_PREFIX`] is the contract this matches, and comparing sets before and after a run keeps
-/// a concurrent process of another agent from confusing the teardown assertion.
+/// [`TEMP_DIR_PREFIX`] is the contract this matches. Every `serve` on the machine writes its site
+/// directory into that one shared directory, so an entry here says nothing about which process
+/// created it: the set serves a **positive** identification only — searching the entries that were
+/// not there before for the page this run wrote ([`served_site_dir`]) — where a foreign entry costs
+/// nothing. A **negative** assertion ("no directory survived the run") cannot use it, because a
+/// process of another suite or agent would land in the same difference; that assertion reads
+/// [`serve_temp_dirs_in`] over a namespace only the run can write into (`AAP` 0.12.4).
 fn serve_temp_dirs() -> BTreeSet<String> {
-    let root = std::env::temp_dir();
-    let entries = fs::read_dir(&root)
+    serve_temp_dirs_in(&std::env::temp_dir())
+}
+
+/// The names under `root` that a `serve` could have created (`AAP` 0.9.1, 0.12.4).
+///
+/// [`TEMP_DIR_PREFIX`] is the contract this matches. `root` is the host's temp directory for the
+/// positive identification above, and a private namespace of the teardown case's own for the
+/// negative one — only there is a difference between two snapshots attributable to the run.
+fn serve_temp_dirs_in(root: &Path) -> BTreeSet<String> {
+    let entries = fs::read_dir(root)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", root.display()));
     entries
         .filter_map(Result::ok)
@@ -379,36 +392,79 @@ fn serve_temp_dirs() -> BTreeSet<String> {
         .collect()
 }
 
-/// Serialises every case that snapshots `serve`'s temporary directories.
+/// Serialises every case that starts a `serve` child and reads the directory it makes.
 ///
-/// Those snapshots are set differences, so a directory another case's `serve` creates between the two
-/// would look like a leak — and a case that has to recognise its own child's directory would be
-/// reading a sibling's. Holding this guard keeps `--test-threads=1` a convention rather than a
-/// requirement here too.
+/// [`await_serve_window`] and [`served_site_dir`] read the *host's* temp directory, where a sibling
+/// case's `serve` adds an entry of its own: without the guard that entry could satisfy the wait for
+/// this child's directory and the marker search would walk a sibling's site. The teardown case no
+/// longer shares that hazard — its child writes into a namespace of its own (`AAP` 0.12.4) — and
+/// still takes the guard so every case that starts a `serve` child does so in one order, which is
+/// what keeps `--test-threads=1` a convention rather than a requirement here.
 fn temp_dir_guard() -> MutexGuard<'static, ()> {
     static GUARD: Mutex<()> = Mutex::new(());
     GUARD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Spawns `mkslides serve` in `dir` with the debug-build auto-close hook armed.
+/// The `mkslides serve` command a Mechanism A case runs in `dir`, with the auto-close hook armed.
 ///
-/// Mechanism A needs the child's pid, which is why this spawns the binary with
-/// `std::process::Command` rather than through `assert_cmd`: the socket clause attributes listening
-/// sockets by pid and assert_cmd keeps its `Child` private. `dir` is the child's working directory,
-/// so `PATH` defaults to it and its `mkslides.yml` is the config file it reads (`PF-4`).
-/// `extra_args` are appended to `serve`, which is how a case runs the option under test — `--no-reload`
-/// here — instead of a build that only resembles it.
-fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Child {
-    let binary = env!("CARGO_BIN_EXE_mkslides");
-    Command::new(binary)
+/// Mechanism A needs the child's pid, which is why this builds a `std::process::Command` rather than
+/// going through `assert_cmd`: the socket clause attributes listening sockets by pid and assert_cmd
+/// keeps its `Child` private. `dir` is the child's working directory, so `PATH` defaults to it and
+/// its `mkslides.yml` is the config file it reads (`PF-4`). `extra_args` are appended to `serve`,
+/// which is how a case runs the option under test — `--no-reload` here — instead of a build that
+/// only resembles it.
+fn serve_command(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mkslides"));
+    command
         .arg("serve")
         .args(extra_args)
         .current_dir(dir)
         .env("MKSLIDES_CLOSE_AFTER_MS", close_after_ms.to_string())
         .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("cannot start {binary} serve in {}: {error}", dir.display()))
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Spawns `command` for a case whose working directory is `dir`, naming `dir` if it cannot start.
+fn spawn_command(mut command: Command, dir: &Path) -> Child {
+    command.spawn().unwrap_or_else(|error| {
+        panic!(
+            "cannot start {} serve in {}: {error}",
+            env!("CARGO_BIN_EXE_mkslides"),
+            dir.display()
+        )
+    })
+}
+
+/// Spawns `mkslides serve` in `dir` with the debug-build auto-close hook armed.
+///
+/// The child inherits the harness environment, so it resolves `std::env::temp_dir()` exactly as the
+/// harness does — normally the host's shared temp directory, which is why no case may assert a
+/// *negative* over [`serve_temp_dirs`]; [`spawn_serve_confined_to`] is the variant for that one.
+fn spawn_serve(dir: &Path, close_after_ms: u64, extra_args: &[&str]) -> Child {
+    spawn_command(serve_command(dir, close_after_ms, extra_args), dir)
+}
+
+/// Spawns the same `serve` as [`spawn_serve`], with its temp directory confined to `namespace`.
+///
+/// `std::env::temp_dir()` consults `TMPDIR`, `TEMP` and `TMP` — on Unix the first of them — so a
+/// child given all three creates its site directory inside `namespace` and nowhere else, which is
+/// what lets a case snapshot that namespace and assert that no directory of its own survived the run
+/// (`AAP` 0.12.4). Only the teardown case needs it: every other case identifies its own child's
+/// directory by a marker only this run writes, so a foreign entry in the shared temp directory
+/// cannot mislead it.
+fn spawn_serve_confined_to(
+    namespace: &Path,
+    dir: &Path,
+    close_after_ms: u64,
+    extra_args: &[&str],
+) -> Child {
+    let mut command = serve_command(dir, close_after_ms, extra_args);
+    command
+        .env("TMPDIR", namespace)
+        .env("TEMP", namespace)
+        .env("TMP", namespace);
+    spawn_command(command, dir)
 }
 
 /// Waits for `child` to end, failing the case — after stopping the child — if it outlives `timeout`.
@@ -442,13 +498,22 @@ fn take_stderr(child: &mut Child) -> String {
     text
 }
 
-/// Waits until `serve` has built its site and opened its window.
+/// Waits until `serve` has built its site into `root` and opened its window.
 ///
 /// `serve` creates its temporary site directory before the build and enters the window loop after it,
-/// so a directory that was not there before is the earliest moment at which the window can be up. A
-/// `serve` that exits instead is a failure here rather than something to wait out, and a host with no
+/// so a directory under `root` that was not there before is the earliest moment at which the window
+/// can be up. `root` is the host's shared temp directory for [`await_serve_window`], and a private
+/// namespace when the wait also has to prove that the child really did create its directory there:
+/// the teardown case makes this call against its own namespace, so a child that ignored `TMPDIR`
+/// fails here instead of leaving a later assertion with nothing to watch (`AAP` 0.12.4). A `serve`
+/// that exits instead is a failure here rather than something to wait out, and a host with no
 /// WebView runtime exits immediately with `D-16` — which is exactly the diagnostic this reports.
-fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: Duration) {
+fn await_serve_window_in(
+    root: &Path,
+    child: &mut Child,
+    baseline: &BTreeSet<String>,
+    timeout: Duration,
+) {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -461,7 +526,11 @@ fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: D
             Ok(None) => {}
             Err(error) => panic!("cannot wait for the preview process: {error}"),
         }
-        if serve_temp_dirs().difference(baseline).next().is_some() {
+        if serve_temp_dirs_in(root)
+            .difference(baseline)
+            .next()
+            .is_some()
+        {
             return;
         }
         if Instant::now() >= deadline {
@@ -471,6 +540,11 @@ fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: D
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Waits until `serve` has built its site under the host's temp directory and opened its window.
+fn await_serve_window(child: &mut Child, baseline: &BTreeSet<String>, timeout: Duration) {
+    await_serve_window_in(&std::env::temp_dir(), child, baseline, timeout);
 }
 
 /// A text no other run of a case can produce, so a served page that carries it is this run's.
@@ -1345,6 +1419,14 @@ fn sc3_window_opens_index_and_navigates() {
 /// process leaves from inside the event loop (`AAP` 0.9.1) — which means a process that closes its
 /// own window through `MKSLIDES_CLOSE_AFTER_MS` is the only way to observe it at all.
 ///
+/// The child's `std::env::temp_dir()` is a [`TempDir`] of this case's own, handed to it through
+/// `TMPDIR`, `TEMP` and `TMP`, so the two snapshots this asserts between can only differ by a
+/// directory the run itself created (`AAP` 0.12.4). The host's shared temp directory holds the site
+/// directory of every other `serve` on the machine, and an entry another process adds there says
+/// nothing about this teardown. The child's directory appears in the namespace before its window
+/// opens, which this waits for, so a child that ignored the namespace fails here rather than leaving
+/// the teardown assertion with nothing to see.
+///
 /// Needs a display and a WebView runtime, and on Linux a display server: run it with
 /// `xvfb-run -a cargo test --test webview_smoke -- --ignored --test-threads=1`.
 #[test]
@@ -1352,10 +1434,17 @@ fn sc3_window_opens_index_and_navigates() {
 fn sc3_window_close_exits_zero_and_removes_temp_dir() {
     let _serialised = temp_dir_guard();
     let fixture = fixture_copy();
-    let before = serve_temp_dirs();
+    let namespace = TempDir::new()
+        .unwrap_or_else(|error| panic!("a temp namespace only this run can write to: {error}"));
+    let before = serve_temp_dirs_in(namespace.path());
+    assert!(
+        before.is_empty(),
+        "the child's temp namespace must start empty, but it already holds {before:?}"
+    );
 
     let started = Instant::now();
-    let mut child = spawn_serve(fixture.path(), CLOSE_AFTER_MS, &[]);
+    let mut child = spawn_serve_confined_to(namespace.path(), fixture.path(), CLOSE_AFTER_MS, &[]);
+    await_serve_window_in(namespace.path(), &mut child, &before, SERVE_TIMEOUT);
     let (status, stderr) = wait_for_exit(&mut child, SERVE_TIMEOUT);
     let elapsed = started.elapsed();
 
@@ -1370,7 +1459,7 @@ fn sc3_window_close_exits_zero_and_removes_temp_dir() {
         "`serve` returned after {elapsed:?}, before the window could have closed; stderr: {stderr}"
     );
 
-    let after = serve_temp_dirs();
+    let after = serve_temp_dirs_in(namespace.path());
     let leaked: Vec<&String> = after.difference(&before).collect();
     assert!(
         leaked.is_empty(),
