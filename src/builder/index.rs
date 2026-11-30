@@ -175,7 +175,7 @@ pub fn index_context(
 /// Renders the index page from the configured index template (`FR-9`).
 ///
 /// The context is serialised into a `minijinja` value and rendered through
-/// [`render::render`](crate::builder::render::render) with the template `templates` resolved — the
+/// [`render::render`] with the template `templates` resolved — the
 /// embedded `templates/index.html.j2` unless `index.template` names another file — so a parse,
 /// render or undefined-variable fault is the `D-12` diagnostic `render` already produces, naming the
 /// template and its line. The rendered page is returned rather than written: the caller owns the
