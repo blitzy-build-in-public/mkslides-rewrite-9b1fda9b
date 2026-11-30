@@ -219,8 +219,12 @@ the preview window and from any static host, with no configuration.
 
 ## Offline payload and network behaviour
 
-A built site is self-contained: every deck page references only files inside the site directory, so it
-renders from `file://` with no network, and `mkslides serve` needs no network either.
+A built site is self-contained: every file `mkslides` writes lands inside the site directory, and
+every link a generated page carries is relative to the page, so a deck renders from `file://` with
+no network and `mkslides serve` needs no network either. The claim has one exception, inherited
+from the vendored payload rather than produced by the tool: eight of the fifteen bundled theme
+stylesheets carry top-level `@import` rules for `fonts.googleapis.com`, so a deck on one of those
+themes asks the reader's browser for a network resource.
 
 The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` and the vendored KaTeX
 0.16.47 tree written to `<site>/revealjs/katex/`, each mirrored exactly as it is committed under
@@ -237,13 +241,15 @@ The payload is the vendored reveal.js 5.2.1 tree written to `<site>/revealjs/` a
   `vendor/katex/dist/contrib/auto-render.min.js` is part of the payload for exactly that reason: the
   plugin requests it unconditionally and abandons typesetting when it cannot load.
 
-Eight of the bundled theme stylesheets — `beige`, `blood`, `league`, `moon`, `night`, `simple`, `sky`
-and `solarized` — carry the `@import url(https://fonts.googleapis.com/…)` rules that upstream
-reveal.js 5.2.1 ships, and every vendored theme stylesheet is committed byte-identical to that
-release. A deck using one of those eight themes therefore asks the reader's browser for Google
-Fonts; with no network the page still renders and text falls back to the font stack the theme itself
-declares. The other seven bundled themes make no external request, and no other file in a built site
-requests a network location when the shipped plugins are used as configured.
+Eight of the fifteen bundled theme stylesheets — `beige`, `blood`, `league`, `moon`, `night`,
+`simple`, `sky` and `solarized` — carry eleven top-level
+`@import url(https://fonts.googleapis.com/…)` rules between them, exactly as upstream reveal.js
+5.2.1 ships them. Every vendored stylesheet is committed byte-identical to that release and
+mirrored byte-identically into each site, so the imports cannot be rewritten without breaking that
+identity. A deck using one of those eight themes therefore asks the reader's browser for Google
+Fonts; with no network the page still renders, and text falls back to the font stack the theme
+itself declares. The other seven bundled themes make no external request, and no other file in a
+built site requests a network location when the shipped plugins are used as configured.
 
 ## Platform requirements
 
@@ -320,3 +326,47 @@ choice.
 `tests/parity.rs` makes the comparison executable: it builds the same fixture with both tools and compares the
 set of deck page paths, the Markdown embedded in each page and the theme names each page links, so an
 accidental divergence fails the suite.
+
+### What was compared, and where it was read
+
+| Item | Value |
+|------|-------|
+| Version compared against | `2.0.24`, the latest release (published 2026-11-19) |
+| Where the pin lives | `tests/parity/UPSTREAM_VERSION` — the single source of truth for the version, read by the harness rather than repeated in it |
+| How it is installed | `tests/parity/generate_upstream.sh` creates the virtualenv `target/parity/venv` with CPython 3.13 or newer (upstream 2.0.24 declares `requires-python >= 3.13`) and installs the pinned release into it |
+| What the harness builds | the reference fixture copied into `target/parity/input/`, translated into upstream's front-matter schema and built by upstream into `target/parity/upstream`; `tests/parity.rs` then compares that build with the one this tool produces from the same fixture |
+| Where the claims were read | the installed distribution inside `target/parity/venv`: `mkslides/__main__.py`, `config.py`, `constants.py`, `markupgenerator.py` and the packaged templates |
+| Corroborating sources | the PyPI JSON metadata for 2.0.24, the GitHub release page for 2.0.24 and the upstream `README.md`; where a file is absent from the wheel, the upstream repository at `main` read on 2026-11-29, cited as `MartenBE/mkslides@main:<path>` |
+| Read-only status | the upstream tree is reference material: nothing in this project writes to it, and the parity harness installs only into `target/parity/` |
+
+### How each claim is verified, and what happens when a check disagrees
+
+Every row of the register rests on a check run against the installed 2.0.24, never on recall.
+
+| Claim class | Check | If the check contradicts the register |
+|-------------|-------|----------------------------------------|
+| CLI surface and option defaults (DR-1, DR-9, DR-11, DR-12) | `mkslides --help`, `mkslides build --help` and `mkslides serve --help` from `target/parity/venv` | The upstream column of the affected rows is corrected. The Rust CLI does not change: the request's CLI table is the contract. |
+| Config keys and defaults (DR-2, DR-5, DR-6, DR-17, DR-18) | Reading `mkslides/config.py` in the installed package | The upstream column is corrected; the contract is unchanged. |
+| Front-matter keys (DR-7) | Reading `FRONTMATTER_ALLOWED_KEYS` and the merge path in the installed `config.py` and `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. If 2.0.24 accepts a flat `theme`, the harness drops its translation step and the decks are compared directly. |
+| Asset paths and payload version (DR-3, DR-13) | Reading `constants.py` (`OUTPUT_ASSETS_DIRNAME`, `REVEALJS_VERSION`) and the `reveal.js/package.json` inside the installed package | The upstream column is corrected; the contract is unchanged. |
+| Single-file output (DR-8) | Reading the destination assignment for the one-file case in `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. |
+| Markdown rendering location (assumption A3) | Reading the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
+| `wry` and `tao` co-resolution (PA-7) | `cargo tree -i raw-window-handle` after resolution, expecting a single 0.6 line reachable from both | Move to the nearest resolving pair and record the change in the register, in `Cargo.toml` and in the pin table, as one change. |
+
+Apart from the Markdown row, a contradicting check corrects the upstream column of the
+register and nothing else: AAP A2 makes the request's contract authoritative, so the Rust
+implementation is never changed to follow upstream.
+
+### Build-tool and pairing notes
+
+DR-20 records the one dependency held below its newest patch, and `notify-debouncer-full` 0.5.0
+depends on `notify ^8.0.0`, so the two move together as a single decision rather than two. The
+committed `Cargo.lock` carries the resolution that builds on the declared MSRV, and it is
+re-checked on 1.85 whenever a pin changes; a pin is never relaxed before the change is
+recorded in the register.
+
+The window pair is `wry` 0.53.5 with `tao` 0.34.8. It resolves through a single
+`raw-window-handle` 0.6 line — `raw-window-handle` 0.6.2 in the committed `Cargo.lock` — so the
+request's nearest-pair contingency is not triggered. The gate is `cargo tree -i raw-window-handle`
+after resolution (AAP 0.5.4, PA-7); if it ever shows two incompatible lines, the change is
+recorded in the register before the pins in `Cargo.toml` move.

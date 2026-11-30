@@ -2,18 +2,6 @@
 
 This tool reimplements the user-facing contract of the Python `mkslides` reference implementation (github.com/MartenBE/mkslides) as a single Rust binary, and it deliberately differs from that reference in the places recorded below. Where this document and upstream disagree, the contract stated here is the one the Rust tool implements. Anything not listed here is intended to match upstream; a difference that is not listed is a defect, not a design choice.
 
-## Provenance and how to re-verify
-
-| Item | Value |
-|------|-------|
-| Version compared against | `2.0.24`, the latest release (published 2026-11-19) |
-| Where the pin lives | `tests/parity/UPSTREAM_VERSION` — the single source of truth for the version, read by the harness rather than repeated in it |
-| How it is installed | `tests/parity/generate_upstream.sh` creates the virtualenv `target/parity/venv` with CPython 3.13 or newer (upstream 2.0.24 declares `requires-python >= 3.13`) and installs the pinned release into it |
-| What the harness builds | the reference fixture copied into `target/parity/input/`, translated into upstream's front-matter schema and built by upstream into `target/parity/upstream`; `tests/parity.rs` then compares that build with the one this tool produces from the same fixture |
-| Where the claims were read | the installed distribution inside `target/parity/venv`: `mkslides/__main__.py`, `config.py`, `constants.py`, `markupgenerator.py` and the packaged templates |
-| Corroborating sources | the PyPI JSON metadata for 2.0.24, the GitHub release page for 2.0.24 and the upstream `README.md`; where a file is absent from the wheel, the upstream repository at `main`, cited as `MartenBE/mkslides@main:<path>` |
-| Read-only status | the upstream tree is reference material: nothing in this project writes to it, and the parity harness installs only into `target/parity/` |
-
 ## Deviation register
 
 One row per difference. Rows are never merged, and a behaviour identical upstream gets no row.
@@ -41,31 +29,7 @@ One row per difference. Rows are never merged, and a behaviour identical upstrea
 | DR-19 | Strict-mode escalations | `--strict` escalates failures only for unresolvable relative links | Escalates every warning except `D-17` (watcher unavailable) | The request's stricter definition, less the one exemption AAP 0.4.8 justifies: under `serve` a preview without hot reload is still useful, while a preview that refuses to open is not. |
 | DR-20 | Build-tool pin | The latest patch of each dependency | `notify` pinned to 8.2.1, because 8.2.2 requires Rust 1.88, above the declared MSRV of 1.85 | Keeps `rust-version = "1.85"` in `Cargo.toml` truthful. |
 | DR-21 | `revealjs` default | `{history: true, slideNumber: "c/t"}` | `{history: true}` and nothing else | The request's config table. `history` is kept because a reload must preserve the current slide; `slideNumber` is a presentation choice the user can set under `revealjs` in the config or in a deck's front matter. |
-| DR-22 | `plugins` entry shape | `{name, extra_css, extra_javascript}` — arbitrary user-supplied assets per plugin | `{name, script, support_styles, support_scripts}`, where the support lists come from the built-in plugin mapping and are non-empty only for `math`, which needs the vendored KaTeX library and stylesheet | The request's `{name, script}` cannot express the typesetter the reveal.js math plugin delegates to; 5.2.1's `plugin/math/katex.js` is an ES module that cannot be loaded from a classic `<script>` tag; upstream's arbitrary-asset hook is out of scope, so the two lists are fixed by the mapping rather than user-supplied. The vendored build the lists name is marked in `vendor/katex/package.json`. |
+| DR-22 | `plugins` entry shape | `{name, extra_css, extra_javascript}` — arbitrary user-supplied assets per plugin | `{name, script, support_styles, support_scripts}`, where the support lists come from the built-in plugin mapping and are non-empty only for `math`, which needs the vendored KaTeX library and stylesheet | The request's `{name, script}` cannot express the typesetter the reveal.js math plugin delegates to; 5.2.1's `plugin/math/katex.js` is an ES module that cannot be loaded from a classic `<script>` tag; upstream's arbitrary-asset hook is out of scope, so the two lists are fixed by the mapping rather than user-supplied. The vendored build the lists name is marked in `vendor/katex/package.json`. The vendored KaTeX tree also ships `vendor/katex/dist/contrib/auto-render.min.js`, a file outside AAP 0.6.4's committed KaTeX subset: 5.2.1's `plugin/math/math.js` requests `dist/contrib/auto-render.min.js` relative to its `katex.local` base unconditionally and typesets nothing when it cannot load, so the file ships and is mirrored with the rest of the vendored tree rather than filtered out, which is what lets a `math` deck typeset offline. |
 | DR-23 | Assets outside the source root | Resolves every referenced asset against the source root and copies what it can | Warns (`D-11`) and skips the asset; under `--strict` the run exits 1 | The copy destination would fall outside the site directory the tool owns, so the asset would land outside the tree the protocol serves — a place the user never asked this tool to write to. |
 
-## Defaults audit
-
-No default escapes this register. `index.title` is DR-2. The `revealjs` map is DR-21. `slides.theme` (`black`) and `slides.highlight_theme` (`monokai`) are identical upstream and therefore need no entry. `slides.title` and the other upstream-only keys are DR-18. `plugins` is DR-5.
-
-## How each claim is verified, and what happens when a check disagrees
-
-Every row above rests on a check run against the installed 2.0.24, never on recall.
-
-| Claim class | Check | If the check contradicts this document |
-|-------------|-------|----------------------------------------|
-| CLI surface and option defaults (DR-1, DR-9, DR-11, DR-12) | `mkslides --help`, `mkslides build --help` and `mkslides serve --help` from `target/parity/venv` | The upstream column of the affected rows is corrected. The Rust CLI does not change: the request's CLI table is the contract. |
-| Config keys and defaults (DR-2, DR-5, DR-6, DR-17, DR-18) | Reading `mkslides/config.py` in the installed package | The upstream column is corrected; the contract is unchanged. |
-| Front-matter keys (DR-7) | Reading `FRONTMATTER_ALLOWED_KEYS` and the merge path in the installed `config.py` and `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. If 2.0.24 accepts a flat `theme`, the harness drops its translation step and the decks are compared directly. |
-| Asset paths and payload version (DR-3, DR-13) | Reading `constants.py` (`OUTPUT_ASSETS_DIRNAME`, `REVEALJS_VERSION`) and the `reveal.js/package.json` inside the installed package | The upstream column is corrected; the contract is unchanged. |
-| Single-file output (DR-8) | Reading the destination assignment for the one-file case in `markupgenerator.py` | The upstream column is corrected; the contract is unchanged. |
-| Markdown rendering location (assumption A3) | Reading the packaged `slideshow.html.jinja`: a body embedded in `textarea data-template` with no server-rendered HTML means the browser renders it | This is the one case where upstream outranks the request: server-side rendering upstream would force a Rust Markdown parser here, with a new dependency and a rendering contract to match. The check shows client-side rendering — the template embeds raw Markdown in `textarea data-template` — so no Rust Markdown parser exists in this crate. |
-| `wry` and `tao` co-resolution (PA-7) | `cargo tree -i raw-window-handle` after resolution, expecting a single 0.6 line reachable from both | Move to the nearest resolving pair and record the change here, in `Cargo.toml` and in the pin table, as one change. |
-
-Apart from the Markdown row, a contradicting check corrects the upstream column of this document and nothing else: AAP A2 makes the request's contract authoritative, so the Rust implementation is never changed to follow upstream.
-
-## Build-tool and pairing notes
-
-DR-20 records the one dependency held below its newest patch, and `notify-debouncer-full` 0.5.0 depends on `notify ^8.0.0`, so the two move together as a single decision rather than two. The committed `Cargo.lock` carries the resolution that builds on the declared MSRV, and it is re-checked on 1.85 whenever a pin changes; a pin is never relaxed before the change is recorded here.
-
-The window pair is `wry` 0.53.5 with `tao` 0.34.8. It resolves through a single `raw-window-handle` 0.6 line — `raw-window-handle` 0.6.2 in the committed `Cargo.lock` — so the request's nearest-pair contingency is not triggered. The gate is `cargo tree -i raw-window-handle` after resolution (AAP 0.5.4, PA-7); if it ever shows two incompatible lines, the change is recorded here before the pins in `Cargo.toml` move.
+No default escapes this register. `index.title` is DR-2. The `revealjs` map is DR-21. `slides.theme` (`black`) and `slides.highlight_theme` (`monokai`) are identical upstream and therefore need no entry. `slides.title` and the other upstream-only keys are DR-18. `plugins` is DR-5. The three `slides.separator*` defaults are DR-6.
